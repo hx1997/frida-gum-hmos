@@ -1030,8 +1030,7 @@ gum_interceptor_transaction_end (GumInterceptorTransaction * self)
             sizeof (GumThreadId));
 
         suspend_op.current_thread_id = gum_process_get_current_thread_id ();
-        _gum_process_enumerate_threads (gum_maybe_suspend_thread, &suspend_op,
-            GUM_THREAD_FLAGS_NONE);
+        _gum_process_enumerate_threads (gum_maybe_suspend_thread, &suspend_op);
       }
 
       for (cur = addresses; cur != NULL; cur = cur->next)

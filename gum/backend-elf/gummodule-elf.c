@@ -194,17 +194,19 @@ _gum_native_module_get_handle (GumNativeModule * self)
 
   if (!self->attempted_handle_creation)
   {
+    printf("attempted_handle_creation\n");
     self->attempted_handle_creation = TRUE;
 
     if (self->create_handle != NULL)
     {
+      printf("create_handle data %p\n", self->create_handle_data);
       self->cached_handle = self->create_handle (self,
           self->create_handle_data);
     }
   }
 
   GUM_NATIVE_MODULE_UNLOCK (self);
-
+  printf("cached_handle %p\n", self->cached_handle);
   return self->cached_handle;
 }
 
@@ -492,6 +494,7 @@ gum_native_module_find_export_by_name (GumModule * module,
 #endif
 
   handle = _gum_native_module_get_handle (self);
+  printf("mod handle %p\n", handle);
   if (handle == NULL)
     return 0;
 

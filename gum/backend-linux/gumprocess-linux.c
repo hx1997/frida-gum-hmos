@@ -1033,95 +1033,85 @@ gum_put_ack (gint fd,
   GUM_TEMP_FAILURE_RETRY (gum_libc_write (fd, &value, sizeof (value)));
 }
 
+
+static gchar *
+gum_thread_read_name (GumThreadId thread_id)
+{
+  gchar * name = NULL;
+  gchar * path;
+  gchar * comm = NULL;
+
+  path = g_strdup_printf ("/proc/self/task/%" G_GSIZE_FORMAT "/comm",
+      thread_id);
+  if (!g_file_get_contents (path, &comm, NULL, NULL))
+    goto beach;
+  name = g_strchomp (g_steal_pointer (&comm));
+
+beach:
+  g_free (comm);
+  g_free (path);
+
+  return name;
+}
+
+static gboolean
+gum_thread_read_state (GumThreadId tid,
+                       GumThreadState * state)
+{
+  gboolean success = FALSE;
+  gchar * path, * info = NULL;
+
+  path = g_strdup_printf ("/proc/self/task/%" G_GSIZE_FORMAT "/stat", tid);
+  if (g_file_get_contents (path, &info, NULL, NULL))
+  {
+    gchar * p;
+
+    p = strrchr (info, ')') + 2;
+
+    *state = gum_thread_state_from_proc_status_character (*p);
+    success = TRUE;
+  }
+
+  g_free (info);
+  g_free (path);
+
+  return success;
+}
+
 void
 _gum_process_enumerate_threads (GumFoundThreadFunc func,
-                                gpointer user_data,
-                                GumThreadFlags flags)
+                                gpointer user_data)
 {
-  GArray * entries;
-  const GumLinuxPThreadSpec * spec;
-  GumLinuxPThreadIter iter;
-  pthread_t thread;
-  guint i;
+  GDir * dir;
+  const gchar * name;
+  gboolean carry_on = TRUE;
 
-  entries = g_array_new (FALSE, FALSE, sizeof (GumThreadDetails));
+  dir = g_dir_open ("/proc/self/task", 0, NULL);
+  g_assert (dir != NULL);
 
-  spec = gum_linux_query_pthread_spec ();
-
-  gum_linux_lock_pthread_list (spec);
-
-  gum_linux_pthread_iter_init (&iter, spec);
-  while (gum_linux_pthread_iter_next (&iter, &thread))
+  while (carry_on && (name = g_dir_read_name (dir)) != NULL)
   {
-    GumThreadDetails entry = { 0, };
-    gpointer start_routine;
+    GumThreadDetails details;
+    gchar * thread_name;
 
-    entry.id = gum_linux_query_pthread_tid (thread, spec);
+    details.id = atoi (name);
 
-    start_routine = gum_linux_query_pthread_start_routine (thread, spec);
-    if (start_routine != NULL)
+    thread_name = gum_thread_read_name (details.id);
+    details.name = thread_name;
+
+    if (gum_thread_read_state (details.id, &details.state))
     {
-      if ((flags & GUM_THREAD_FLAGS_ENTRYPOINT_ROUTINE) != 0)
+      if (gum_process_modify_thread (details.id, gum_store_cpu_context,
+            &details.cpu_context, GUM_MODIFY_THREAD_FLAGS_ABORT_SAFELY))
       {
-        entry.entrypoint.routine = GUM_ADDRESS (start_routine);
-        entry.flags |= GUM_THREAD_FLAGS_ENTRYPOINT_ROUTINE;
-      }
-
-      if ((flags & GUM_THREAD_FLAGS_ENTRYPOINT_PARAMETER) != 0)
-      {
-        entry.entrypoint.parameter = GUM_ADDRESS (
-            gum_linux_query_pthread_start_parameter (thread, spec));
-        entry.flags |= GUM_THREAD_FLAGS_ENTRYPOINT_PARAMETER;
+        carry_on = func (&details, user_data);
       }
     }
 
-    g_array_append_val (entries, entry);
+    g_free (thread_name);
   }
 
-  gum_linux_unlock_pthread_list (spec);
-
-  for (i = 0; i != entries->len; i++)
-  {
-    GumThreadDetails * entry;
-    gchar * name = NULL;
-    gboolean carry_on = TRUE;
-
-    entry = &g_array_index (entries, GumThreadDetails, i);
-
-    if ((flags & GUM_THREAD_FLAGS_NAME) != 0)
-    {
-      name = gum_linux_query_thread_name (entry->id);
-      if (name != NULL)
-      {
-        entry->name = name;
-        entry->flags |= GUM_THREAD_FLAGS_NAME;
-      }
-    }
-
-    if ((flags & GUM_THREAD_FLAGS_STATE) != 0)
-    {
-      if (!gum_linux_query_thread_state (entry->id, &entry->state))
-        goto skip;
-      entry->flags |= GUM_THREAD_FLAGS_STATE;
-    }
-
-    if ((flags & GUM_THREAD_FLAGS_CPU_CONTEXT) != 0)
-    {
-      if (!gum_linux_query_thread_cpu_context (entry->id, &entry->cpu_context))
-        goto skip;
-      entry->flags |= GUM_THREAD_FLAGS_CPU_CONTEXT;
-    }
-
-    carry_on = func (entry, user_data);
-
-skip:
-    g_free (name);
-
-    if (!carry_on)
-      break;
-  }
-
-  g_array_unref (entries);
+  g_dir_close (dir);
 }
 
 gboolean
