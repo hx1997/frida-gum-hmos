@@ -151,7 +151,7 @@ gum_exceptor_backend_class_init (GumExceptorBackendClass * klass)
 
 #if defined (HAVE_DARWIN)
   gum_original_signal = gum_resolve_symbol ("signal", module_candidates);
-#elif defined (HAVE_ANDROID)
+#elif defined (HAVE_ANDROID) || defined (__OHOS__)
   gum_original_signal = gum_try_resolve_symbol ("signal", module_candidates);
   if (gum_original_signal == NULL)
     gum_original_signal = gum_resolve_symbol ("bsd_signal", module_candidates);
