@@ -466,6 +466,50 @@ G_LOCK_DEFINE_STATIC (gum_dumpable);
 static gint gum_dumpable_refcount = 0;
 static gint gum_dumpable_previous = 0;
 
+static gchar *
+gum_thread_read_name (GumThreadId thread_id)
+{
+  gchar * name = NULL;
+  gchar * path;
+  gchar * comm = NULL;
+
+  path = g_strdup_printf ("/proc/self/task/%" G_GSIZE_FORMAT "/comm",
+      thread_id);
+  if (!g_file_get_contents (path, &comm, NULL, NULL))
+    goto beach;
+  name = g_strchomp (g_steal_pointer (&comm));
+
+beach:
+  g_free (comm);
+  g_free (path);
+
+  return name;
+}
+
+static gboolean
+gum_thread_read_state (GumThreadId tid,
+                       GumThreadState * state)
+{
+  gboolean success = FALSE;
+  gchar * path, * info = NULL;
+
+  path = g_strdup_printf ("/proc/self/task/%" G_GSIZE_FORMAT "/stat", tid);
+  if (g_file_get_contents (path, &info, NULL, NULL))
+  {
+    gchar * p;
+
+    p = strrchr (info, ')') + 2;
+
+    *state = gum_thread_state_from_proc_status_character (*p);
+    success = TRUE;
+  }
+
+  g_free (info);
+  g_free (path);
+
+  return success;
+}
+
 static gboolean
 gum_try_resolve_dynamic_symbol (const gchar * name,
                                 Dl_info * info)
@@ -1033,50 +1077,6 @@ gum_put_ack (gint fd,
   GUM_TEMP_FAILURE_RETRY (gum_libc_write (fd, &value, sizeof (value)));
 }
 
-
-static gchar *
-gum_thread_read_name (GumThreadId thread_id)
-{
-  gchar * name = NULL;
-  gchar * path;
-  gchar * comm = NULL;
-
-  path = g_strdup_printf ("/proc/self/task/%" G_GSIZE_FORMAT "/comm",
-      thread_id);
-  if (!g_file_get_contents (path, &comm, NULL, NULL))
-    goto beach;
-  name = g_strchomp (g_steal_pointer (&comm));
-
-beach:
-  g_free (comm);
-  g_free (path);
-
-  return name;
-}
-
-static gboolean
-gum_thread_read_state (GumThreadId tid,
-                       GumThreadState * state)
-{
-  gboolean success = FALSE;
-  gchar * path, * info = NULL;
-
-  path = g_strdup_printf ("/proc/self/task/%" G_GSIZE_FORMAT "/stat", tid);
-  if (g_file_get_contents (path, &info, NULL, NULL))
-  {
-    gchar * p;
-
-    p = strrchr (info, ')') + 2;
-
-    *state = gum_thread_state_from_proc_status_character (*p);
-    success = TRUE;
-  }
-
-  g_free (info);
-  g_free (path);
-
-  return success;
-}
 
 void
 _gum_process_enumerate_threads (GumFoundThreadFunc func,
