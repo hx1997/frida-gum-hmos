@@ -13,6 +13,13 @@
 #include <unistd.h>
 #include <sys/mman.h>
 
+#ifdef __OHOS__
+# include <errno.h>
+# include <sys/prctl.h>
+
+# define GUM_PRCTL_SET_JITFORT 0x6a6974
+#endif
+
 typedef struct _GumAllocNearContext GumAllocNearContext;
 typedef struct _GumEnumerateFreeRangesContext GumEnumerateFreeRangesContext;
 
@@ -282,7 +289,23 @@ gum_allocate_page_aligned (gpointer address,
   }
 #endif
 
+#ifdef __OHOS__
+  if ((prot & PROT_EXEC) != 0)
+    prctl (GUM_PRCTL_SET_JITFORT, 0UL, 0UL, 0UL, 0UL);
+#endif
+
   result = mmap (address, size, prot, base_flags | region_flags, -1, 0);
+
+#ifdef __OHOS__
+  if ((prot & PROT_EXEC) != 0)
+  {
+    gint saved_errno = errno;
+
+    prctl (GUM_PRCTL_SET_JITFORT, 0UL, 1UL, 0UL, 0UL);
+
+    errno = saved_errno;
+  }
+#endif
 
 #if defined (HAVE_FREEBSD) && GLIB_SIZEOF_VOID_P == 8
   if (result == MAP_FAILED && (region_flags & MAP_32BIT) != 0)

@@ -20,6 +20,13 @@
 #include <sys/syscall.h>
 #include <sys/uio.h>
 
+#ifdef __OHOS__
+# include <errno.h>
+# include <sys/prctl.h>
+
+# define GUM_PRCTL_SET_JITFORT 0x6a6974
+#endif
+
 #if defined (HAVE_I386) && GLIB_SIZEOF_VOID_P == 4
 # define GUM_SYS_PROCESS_VM_READV   347
 # define GUM_SYS_PROCESS_VM_WRITEV  348
@@ -220,7 +227,23 @@ gum_try_mprotect (gpointer address,
       (1 + ((address + size - 1 - aligned_address) / page_size)) * page_size;
   posix_prot = _gum_page_protection_to_posix (prot);
 
+#ifdef __OHOS__
+  if ((posix_prot & PROT_EXEC) != 0)
+    prctl (GUM_PRCTL_SET_JITFORT, 0UL, 0UL, 0UL, 0UL);
+#endif
+
   result = mprotect (aligned_address, aligned_size, posix_prot);
+
+#ifdef __OHOS__
+  if ((posix_prot & PROT_EXEC) != 0)
+  {
+    gint saved_errno = errno;
+
+    prctl (GUM_PRCTL_SET_JITFORT, 0UL, 1UL, 0UL, 0UL);
+
+    errno = saved_errno;
+  }
+#endif
 
   return result == 0;
 }
