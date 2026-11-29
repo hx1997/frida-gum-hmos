@@ -132,6 +132,7 @@ _gum_module_registry_enumerate_loaded_modules (GumFoundModuleFunc func,
     g_once_init_leave (&iterate_phdr_value, GPOINTER_TO_SIZE (impl) + 1);
   }
 
+  // hmos fix
   //iterate_phdr = GSIZE_TO_POINTER (iterate_phdr_value - 1);
   //if (iterate_phdr != NULL)
   //  gum_enumerate_modules_using_libc (iterate_phdr, func, user_data);
@@ -328,6 +329,7 @@ gum_create_module_handle (GumNativeModule * module,
   return NULL;
 #else
   void *handle = NULL;
+  // frida-gum-hmos fix: libc path
   if (strcmp(module->path, "/system/lib/ld-musl-x86_64.so.1") == 0 ||
       strcmp(module->path, "/system/lib/ld-musl-aarch64.so.1") == 0) {
     handle = dlopen ("libc.so", RTLD_LAZY | RTLD_NOLOAD);

@@ -37,7 +37,12 @@ _gum_module_registry_activate (GumModuleRegistry * self)
 
   _gum_module_registry_enumerate_loaded_modules (gum_register_module, self);
 
-
+// hmos fix
+/*
+  gum_interceptor_begin_transaction (gum_rtld_interceptor);
+  _gum_module_registry_enumerate_rtld_notifiers (gum_hook_rtld_notifier, self);
+  gum_interceptor_end_transaction (gum_rtld_interceptor);
+*/
   /*
    * Ideally we'd want to hook the notifiers first, and then add the initial
    * modules, given that we're holding the registry lock, so any call to a

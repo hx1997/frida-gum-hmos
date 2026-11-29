@@ -1078,6 +1078,99 @@ gum_put_ack (gint fd,
 }
 
 
+/*
+void
+_gum_process_enumerate_threads (GumFoundThreadFunc func,
+                                gpointer user_data,
+                                GumThreadFlags flags)
+{
+  GArray * entries;
+  const GumLinuxPThreadSpec * spec;
+  GumLinuxPThreadIter iter;
+  pthread_t thread;
+  guint i;
+
+  entries = g_array_new (FALSE, FALSE, sizeof (GumThreadDetails));
+
+  spec = gum_linux_query_pthread_spec ();
+
+  gum_linux_lock_pthread_list (spec);
+
+  gum_linux_pthread_iter_init (&iter, spec);
+  while (gum_linux_pthread_iter_next (&iter, &thread))
+  {
+    GumThreadDetails entry = { 0, };
+    gpointer start_routine;
+
+    entry.id = gum_linux_query_pthread_tid (thread, spec);
+
+    start_routine = gum_linux_query_pthread_start_routine (thread, spec);
+    if (start_routine != NULL)
+    {
+      if ((flags & GUM_THREAD_FLAGS_ENTRYPOINT_ROUTINE) != 0)
+      {
+        entry.entrypoint.routine = GUM_ADDRESS (start_routine);
+        entry.flags |= GUM_THREAD_FLAGS_ENTRYPOINT_ROUTINE;
+      }
+
+      if ((flags & GUM_THREAD_FLAGS_ENTRYPOINT_PARAMETER) != 0)
+      {
+        entry.entrypoint.parameter = GUM_ADDRESS (
+            gum_linux_query_pthread_start_parameter (thread, spec));
+        entry.flags |= GUM_THREAD_FLAGS_ENTRYPOINT_PARAMETER;
+      }
+    }
+
+    g_array_append_val (entries, entry);
+  }
+
+  gum_linux_unlock_pthread_list (spec);
+
+  for (i = 0; i != entries->len; i++)
+  {
+    GumThreadDetails * entry;
+    gchar * name = NULL;
+    gboolean carry_on = TRUE;
+
+    entry = &g_array_index (entries, GumThreadDetails, i);
+
+    if ((flags & GUM_THREAD_FLAGS_NAME) != 0)
+    {
+      name = gum_linux_query_thread_name (entry->id);
+      if (name != NULL)
+      {
+        entry->name = name;
+        entry->flags |= GUM_THREAD_FLAGS_NAME;
+      }
+    }
+
+    if ((flags & GUM_THREAD_FLAGS_STATE) != 0)
+    {
+      if (!gum_linux_query_thread_state (entry->id, &entry->state))
+        goto skip;
+      entry->flags |= GUM_THREAD_FLAGS_STATE;
+    }
+
+    if ((flags & GUM_THREAD_FLAGS_CPU_CONTEXT) != 0)
+    {
+      if (!gum_linux_query_thread_cpu_context (entry->id, &entry->cpu_context))
+        goto skip;
+      entry->flags |= GUM_THREAD_FLAGS_CPU_CONTEXT;
+    }
+
+    carry_on = func (entry, user_data);
+
+skip:
+    g_free (name);
+
+    if (!carry_on)
+      break;
+  }
+
+  g_array_unref (entries);
+}
+*/
+
 void
 _gum_process_enumerate_threads (GumFoundThreadFunc func,
                                 gpointer user_data)
@@ -3939,7 +4032,7 @@ gum_detect_pthread_internals (GumLinuxPThreadSpec * spec)
   insn = cs_malloc (capstone);
 
   code += gum_interceptor_detect_hook_size (code, capstone, insn);
-  size = 1624;
+  size = 1624; //1024;
   addr = GPOINTER_TO_SIZE (code);
 
 #if defined (HAVE_I386)
@@ -4142,6 +4235,43 @@ gum_detect_pthread_internals (GumLinuxPThreadSpec * spec)
 
           break;
         }
+        /*
+        case ARM64_INS_ADRP:
+        {
+          const cs_arm64_op * dst = &arm64->operands[0];
+          const cs_arm64_op * val = &arm64->operands[1];
+
+          g_hash_table_insert (regvals, GUINT_TO_POINTER (dst->reg),
+              GSIZE_TO_POINTER (val->imm));
+
+          break;
+        }
+        case ARM64_INS_ADD:
+        {
+          const cs_arm64_op * dst = &arm64->operands[0];
+          const cs_arm64_op * n = &arm64->operands[1];
+          const cs_arm64_op * m = &arm64->operands[2];
+          gsize old_val, new_val;
+
+          old_val = GPOINTER_TO_SIZE (
+              g_hash_table_lookup (regvals, GUINT_TO_POINTER (n->reg)));
+
+          if (m->type == ARM64_OP_IMM)
+          {
+            new_val = old_val + m->imm;
+          }
+          else
+          {
+            new_val = old_val + GPOINTER_TO_SIZE (
+                g_hash_table_lookup (regvals, GUINT_TO_POINTER (m->reg)));
+          }
+
+          g_hash_table_insert (regvals, GUINT_TO_POINTER (dst->reg),
+              GSIZE_TO_POINTER (new_val));
+
+          break;
+        }
+        */
         case ARM64_INS_ADR:
         {
           const cs_arm64_op * dst = &arm64->operands[0];
