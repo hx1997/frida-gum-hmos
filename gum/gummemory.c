@@ -208,7 +208,7 @@ gum_query_is_rwx_supported (void)
 GumRwxSupport
 gum_query_rwx_support (void)
 {
-#if defined (HAVE_DARWIN) && !defined (HAVE_I386)
+#if defined (__OHOS__) || (defined (HAVE_DARWIN) && !defined (HAVE_I386))
   return GUM_RWX_NONE;
 #else
   return GUM_RWX_FULL;
