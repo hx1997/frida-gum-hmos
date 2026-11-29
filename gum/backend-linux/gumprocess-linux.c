@@ -4177,6 +4177,14 @@ gum_detect_pthread_internals (GumLinuxPThreadSpec * spec)
 
           break;
         }
+        case ARM64_INS_ADR:
+        {
+          const cs_arm64_op * dst = &arm64->operands[0];
+          const cs_arm64_op * n = &arm64->operands[1];
+          g_hash_table_insert (regvals, GUINT_TO_POINTER (dst->reg),
+              GSIZE_TO_POINTER (n->imm));
+          break;
+        }
         case ARM64_INS_CSEL:
         {
           const cs_arm64_op * n = &arm64->operands[1];
