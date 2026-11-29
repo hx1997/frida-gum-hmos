@@ -328,7 +328,8 @@ gum_create_module_handle (GumNativeModule * module,
   return NULL;
 #else
   void *handle = NULL;
-  if (strcmp(module->path, "/system/lib/ld-musl-x86_64.so.1") == 0) {
+  if (strcmp(module->path, "/system/lib/ld-musl-x86_64.so.1") == 0 ||
+      strcmp(module->path, "/system/lib/ld-musl-aarch64.so.1") == 0) {
     handle = dlopen ("libc.so", RTLD_LAZY | RTLD_NOLOAD);
   } else {
     handle = dlopen (module->path, RTLD_LAZY | RTLD_NOLOAD);
