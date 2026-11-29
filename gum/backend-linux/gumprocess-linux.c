@@ -3939,7 +3939,7 @@ gum_detect_pthread_internals (GumLinuxPThreadSpec * spec)
   insn = cs_malloc (capstone);
 
   code += gum_interceptor_detect_hook_size (code, capstone, insn);
-  size = 1024;
+  size = 1624;
   addr = GPOINTER_TO_SIZE (code);
 
 #if defined (HAVE_I386)
@@ -4142,41 +4142,6 @@ gum_detect_pthread_internals (GumLinuxPThreadSpec * spec)
 
           break;
         }
-        case ARM64_INS_ADRP:
-        {
-          const cs_arm64_op * dst = &arm64->operands[0];
-          const cs_arm64_op * val = &arm64->operands[1];
-
-          g_hash_table_insert (regvals, GUINT_TO_POINTER (dst->reg),
-              GSIZE_TO_POINTER (val->imm));
-
-          break;
-        }
-        case ARM64_INS_ADD:
-        {
-          const cs_arm64_op * dst = &arm64->operands[0];
-          const cs_arm64_op * n = &arm64->operands[1];
-          const cs_arm64_op * m = &arm64->operands[2];
-          gsize old_val, new_val;
-
-          old_val = GPOINTER_TO_SIZE (
-              g_hash_table_lookup (regvals, GUINT_TO_POINTER (n->reg)));
-
-          if (m->type == ARM64_OP_IMM)
-          {
-            new_val = old_val + m->imm;
-          }
-          else
-          {
-            new_val = old_val + GPOINTER_TO_SIZE (
-                g_hash_table_lookup (regvals, GUINT_TO_POINTER (m->reg)));
-          }
-
-          g_hash_table_insert (regvals, GUINT_TO_POINTER (dst->reg),
-              GSIZE_TO_POINTER (new_val));
-
-          break;
-        }
         case ARM64_INS_ADR:
         {
           const cs_arm64_op * dst = &arm64->operands[0];
@@ -4187,8 +4152,8 @@ gum_detect_pthread_internals (GumLinuxPThreadSpec * spec)
         }
         case ARM64_INS_CSEL:
         {
-          const cs_arm64_op * n = &arm64->operands[1];
-          const cs_arm64_op * m = &arm64->operands[2];
+          const cs_arm64_op * m = &arm64->operands[1];
+          const cs_arm64_op * n = &arm64->operands[2];
 
           spec->start_impl =
               g_hash_table_lookup (regvals, GUINT_TO_POINTER (n->reg));
