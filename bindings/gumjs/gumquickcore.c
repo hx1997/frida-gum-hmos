@@ -4865,7 +4865,12 @@ GUMJS_DEFINE_CONSTRUCTOR (gumjs_native_callback_construct)
     abi = FFI_DEFAULT_ABI;
   }
 
+#ifdef __OHOS__
+  cb->closure = gum_alloc_n_pages (1, GUM_PAGE_RW);
+  ptr->value = cb->closure;
+#else
   cb->closure = ffi_closure_alloc (sizeof (ffi_closure), &ptr->value);
+#endif
   if (cb->closure == NULL)
     goto alloc_failed;
 
@@ -4875,6 +4880,12 @@ GUMJS_DEFINE_CONSTRUCTOR (gumjs_native_callback_construct)
   if (ffi_prep_closure_loc (cb->closure, &cb->cif,
       gum_quick_native_callback_invoke, cb, ptr->value) != FFI_OK)
     goto prepare_failed;
+
+#ifdef __OHOS__
+  gum_clear_cache (ptr->value, sizeof (ffi_closure));
+  if (!gum_try_mprotect (cb->closure, gum_query_page_size (), GUM_PAGE_RX))
+    goto prepare_failed;
+#endif
 
   JS_SetOpaque (wrapper, cb);
   JS_DefinePropertyValue (ctx, wrapper,
@@ -4924,7 +4935,12 @@ GUMJS_DEFINE_FINALIZER (gumjs_native_callback_finalize)
 static void
 gum_quick_native_callback_finalize (GumQuickNativeCallback * callback)
 {
+#ifdef __OHOS__
+  if (callback->closure != NULL)
+    gum_free_pages (callback->closure);
+#else
   ffi_closure_free (callback->closure);
+#endif
 
   while (callback->data != NULL)
   {
