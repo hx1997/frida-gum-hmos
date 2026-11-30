@@ -228,8 +228,17 @@ gum_try_mprotect (gpointer address,
   posix_prot = _gum_page_protection_to_posix (prot);
 
 #ifdef __OHOS__
-  if ((posix_prot & PROT_EXEC) != 0)
-    prctl (GUM_PRCTL_SET_JITFORT, 0UL, 0UL, 0UL, 0UL);
+  if ((posix_prot & PROT_EXEC) != 0 &&
+      prctl (GUM_PRCTL_SET_JITFORT, 0UL, 0UL, 0UL, 0UL) != 0)
+  {
+    gint refused_errno = errno;
+
+    g_warning ("Unable to enter the JITFORT window before mprotect (%s); this "
+        "process may not be allowed to allocate executable memory",
+        g_strerror (refused_errno));
+
+    errno = refused_errno;
+  }
 #endif
 
   result = mprotect (aligned_address, aligned_size, posix_prot);
@@ -239,7 +248,9 @@ gum_try_mprotect (gpointer address,
   {
     gint saved_errno = errno;
 
-    prctl (GUM_PRCTL_SET_JITFORT, 0UL, 1UL, 0UL, 0UL);
+    if (prctl (GUM_PRCTL_SET_JITFORT, 0UL, 1UL, 0UL, 0UL) != 0)
+      g_warning ("Unable to leave the JITFORT window after mprotect: %s",
+          g_strerror (errno));
 
     errno = saved_errno;
   }
