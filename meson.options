@@ -49,7 +49,7 @@ option('quickjs',
 
 option('v8',
   type: 'feature',
-  value: 'auto',
+  value: 'disabled',
   description: 'Build JavaScript bindings with V8 runtime included'
 )
 
