@@ -16,6 +16,27 @@
 # include <gum/gumdarwinmapper.h>
 #endif
 
+#ifdef __OHOS__
+# include <sys/prctl.h>
+# define GUM_PRCTL_SET_JITFORT 0x6a6974
+#endif
+
+static void
+gum_cmodule_enter_jitfort (void)
+{
+#ifdef __OHOS__
+  prctl (GUM_PRCTL_SET_JITFORT, 0UL, 0UL, 0UL, 0UL);
+#endif
+}
+
+static void
+gum_cmodule_leave_jitfort (void)
+{
+#ifdef __OHOS__
+  prctl (GUM_PRCTL_SET_JITFORT, 0UL, 1UL, 0UL, 0UL);
+#endif
+}
+
 #ifdef HAVE_TINYCC
 static GumCModule * gum_tcc_cmodule_new (const gchar * source,
     const GumCModuleOptions * options, GError ** error);
@@ -526,7 +547,9 @@ gum_tcc_cmodule_link_pre (GumCModule * cm,
 
   tcc_set_error_func (state, error_messages, gum_append_tcc_error);
 
+  gum_cmodule_enter_jitfort ();
   res = tcc_relocate (state, NULL);
+  gum_cmodule_leave_jitfort ();
   if (res == -1)
     return FALSE;
 
@@ -543,8 +566,13 @@ gum_tcc_cmodule_link_at (GumCModule * cm,
 {
   GumTccCModule * self = GUM_TCC_CMODULE (cm);
 
+  gum_cmodule_enter_jitfort ();
   if (tcc_relocate (self->state, base) == -1)
+  {
+    gum_cmodule_leave_jitfort ();
     return FALSE;
+  }
+  gum_cmodule_leave_jitfort ();
 
   gum_memory_mark_code (base, self->size);
 
