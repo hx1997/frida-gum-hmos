@@ -132,11 +132,10 @@ _gum_module_registry_enumerate_loaded_modules (GumFoundModuleFunc func,
     g_once_init_leave (&iterate_phdr_value, GPOINTER_TO_SIZE (impl) + 1);
   }
 
-  // hmos fix
-  //iterate_phdr = GSIZE_TO_POINTER (iterate_phdr_value - 1);
-  //if (iterate_phdr != NULL)
-  //  gum_enumerate_modules_using_libc (iterate_phdr, func, user_data);
-  //else
+  iterate_phdr = GSIZE_TO_POINTER (iterate_phdr_value - 1);
+  if (iterate_phdr != NULL)
+    gum_enumerate_modules_using_libc (iterate_phdr, func, user_data);
+  else
     gum_enumerate_modules_using_proc_maps (func, user_data);
 }
 
