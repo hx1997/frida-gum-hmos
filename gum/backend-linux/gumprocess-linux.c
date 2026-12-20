@@ -1184,19 +1184,22 @@ _gum_process_enumerate_threads (GumFoundThreadFunc func,
 
   while (carry_on && (name = g_dir_read_name (dir)) != NULL)
   {
-    GumThreadDetails details;
+    GumThreadDetails details = { 0, };
     gchar * thread_name;
 
     details.id = atoi (name);
 
     thread_name = gum_thread_read_name (details.id);
     details.name = thread_name;
+    if (thread_name != NULL)
+      details.flags |= GUM_THREAD_FLAGS_NAME;
 
     if (gum_thread_read_state (details.id, &details.state))
     {
       if (gum_process_modify_thread (details.id, gum_store_cpu_context,
             &details.cpu_context, GUM_MODIFY_THREAD_FLAGS_ABORT_SAFELY))
       {
+        details.flags |= GUM_THREAD_FLAGS_STATE | GUM_THREAD_FLAGS_CPU_CONTEXT;
         carry_on = func (&details, user_data);
       }
     }
