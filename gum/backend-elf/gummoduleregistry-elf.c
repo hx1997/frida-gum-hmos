@@ -175,7 +175,7 @@ gum_module_registry_synchronize_modules (void)
   {
     GumModule * current = g_hash_table_lookup (modules, base_address);
 
-    /* 不同库可能复用刚卸载库的地址，必须同时更新模块身份。 */
+    /* A different library may reuse the address of an unloaded module. */
     if (current == NULL ||
         gum_module_get_range (current)->size != gum_module_get_range (module)->size ||
         g_strcmp0 (gum_module_get_path (current), gum_module_get_path (module)) != 0)

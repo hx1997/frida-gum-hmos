@@ -843,7 +843,8 @@ gum_linux_do_modify_thread (gpointer data)
   gum_await_ack (fd, GUM_ACK_READY, NULL);
 
 #ifdef __OHOS__
-  /* 使用显式 ptrace stop，避免 SIGSTOP 被并发 SIGCONT 抵消后永久等待。 */
+  /* Use an explicit ptrace stop to avoid waiting indefinitely if a concurrent
+   * SIGCONT cancels SIGSTOP. */
   res = gum_libc_ptrace (PTRACE_SEIZE, ctx->thread_id, NULL, NULL);
 #else
   res = gum_libc_ptrace (PTRACE_ATTACH, ctx->thread_id, NULL, NULL);
