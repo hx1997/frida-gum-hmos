@@ -169,7 +169,7 @@ gum_emit_module_from_phdr (struct dl_phdr_info * info,
   gboolean carry_on;
 
   gum_compute_elf_range_from_phdrs (info->dlpi_phdr, sizeof (ElfW(Phdr)),
-      info->dlpi_phnum, 0, &range);
+      info->dlpi_phnum, info->dlpi_addr, &range);
 
   named_range = g_hash_table_lookup (ctx->named_ranges,
       GSIZE_TO_POINTER (range.base_address));
