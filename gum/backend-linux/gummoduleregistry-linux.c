@@ -347,6 +347,18 @@ _gum_module_registry_enumerate_rtld_notifiers (GumFoundRtldNotifierFunc func,
   struct r_debug * dbg = NULL;
   GumRtldNotifierDetails notifier;
 
+#ifdef __OHOS__
+  /* HarmonyOS loader does not reliably expose a usable r_debug notifier. */
+  notifier.location = dlsym (RTLD_DEFAULT, "dlopen");
+  notifier.point_cut = GUM_POINT_LEAVE;
+  if (notifier.location != NULL)
+    func (&notifier, user_data);
+  notifier.location = dlsym (RTLD_DEFAULT, "dlclose");
+  if (notifier.location != NULL)
+    func (&notifier, user_data);
+  return;
+#endif
+
   _gum_module_registry_enumerate_loaded_modules (gum_find_r_debug, &dbg);
   if (dbg == NULL)
     return;
@@ -393,8 +405,18 @@ void
 _gum_module_registry_handle_rtld_notification (GumSynchronizeModulesFunc sync,
                                                GumInvocationContext * ic)
 {
+#ifdef __OHOS__
+  static GPrivate synchronizing = G_PRIVATE_INIT (NULL);
+
+  if (g_private_get (&synchronizing) != NULL)
+    return;
+  g_private_set (&synchronizing, GINT_TO_POINTER (1));
+  sync ();
+  g_private_set (&synchronizing, NULL);
+#else
   if (gum_r_debug->r_state == RT_CONSISTENT)
     sync ();
+#endif
 }
 
 static const GumProgramModules *

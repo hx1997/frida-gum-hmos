@@ -842,10 +842,20 @@ gum_linux_do_modify_thread (gpointer data)
 
   gum_await_ack (fd, GUM_ACK_READY, NULL);
 
+#ifdef __OHOS__
+  /* 使用显式 ptrace stop，避免 SIGSTOP 被并发 SIGCONT 抵消后永久等待。 */
+  res = gum_libc_ptrace (PTRACE_SEIZE, ctx->thread_id, NULL, NULL);
+#else
   res = gum_libc_ptrace (PTRACE_ATTACH, ctx->thread_id, NULL, NULL);
-  if (res == -1)
+#endif
+  if (res < 0)
     goto failed_to_attach;
   attached = TRUE;
+#ifdef __OHOS__
+  res = gum_libc_ptrace (PTRACE_INTERRUPT, ctx->thread_id, NULL, NULL);
+  if (res < 0)
+    goto failed_to_stop;
+#endif
 
   wait_result = gum_libc_waitpid (ctx->thread_id, &status, __WALL);
 
@@ -993,7 +1003,11 @@ gum_linux_do_modify_thread (gpointer data)
   }
 
   res = gum_libc_ptrace (PTRACE_DETACH, ctx->thread_id, NULL,
+#ifdef __OHOS__
+      NULL);
+#else
       GINT_TO_POINTER (SIGCONT));
+#endif
 
   attached = FALSE;
   if (res == -1)

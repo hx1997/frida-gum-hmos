@@ -37,12 +37,9 @@ _gum_module_registry_activate (GumModuleRegistry * self)
 
   _gum_module_registry_enumerate_loaded_modules (gum_register_module, self);
 
-// hmos fix
-/*
   gum_interceptor_begin_transaction (gum_rtld_interceptor);
   _gum_module_registry_enumerate_rtld_notifiers (gum_hook_rtld_notifier, self);
   gum_interceptor_end_transaction (gum_rtld_interceptor);
-*/
   /*
    * Ideally we'd want to hook the notifiers first, and then add the initial
    * modules, given that we're holding the registry lock, so any call to a
@@ -165,14 +162,23 @@ gum_module_registry_synchronize_modules (void)
   g_hash_table_iter_init (&iter, modules);
   while (g_hash_table_iter_next (&iter, &base_address, (gpointer *) &module))
   {
-    if (!g_hash_table_contains (gum_current_modules, base_address))
+    GumModule * previous = g_hash_table_lookup (gum_current_modules, base_address);
+
+    if (previous == NULL ||
+        gum_module_get_range (previous)->size != gum_module_get_range (module)->size ||
+        g_strcmp0 (gum_module_get_path (previous), gum_module_get_path (module)) != 0)
       g_queue_push_tail (&added, g_object_ref (module));
   }
 
   g_hash_table_iter_init (&iter, gum_current_modules);
-  while (g_hash_table_iter_next (&iter, &base_address, NULL))
+  while (g_hash_table_iter_next (&iter, &base_address, (gpointer *) &module))
   {
-    if (!g_hash_table_contains (modules, base_address))
+    GumModule * current = g_hash_table_lookup (modules, base_address);
+
+    /* 不同库可能复用刚卸载库的地址，必须同时更新模块身份。 */
+    if (current == NULL ||
+        gum_module_get_range (current)->size != gum_module_get_range (module)->size ||
+        g_strcmp0 (gum_module_get_path (current), gum_module_get_path (module)) != 0)
       g_queue_push_tail (&removed, base_address);
   }
 
