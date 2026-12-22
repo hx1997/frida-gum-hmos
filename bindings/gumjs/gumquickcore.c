@@ -5110,9 +5110,9 @@ gum_quick_native_callback_finalize (GumQuickNativeCallback * callback)
 {
 #ifdef __OHOS__
   if (callback->closure != NULL)
-    gum_free_pages (callback->closure);
+    g_clear_pointer (&callback->closure, gum_free_pages);
 #else
-  ffi_closure_free (callback->closure);
+  g_clear_pointer (&callback->closure, ffi_closure_free);
 #endif
 
   while (callback->data != NULL)
