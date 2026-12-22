@@ -5039,7 +5039,8 @@ GUMJS_DEFINE_CONSTRUCTOR (gumjs_native_callback_construct)
   }
 
 #ifdef __OHOS__
-  cb->closure = gum_alloc_n_pages (1, GUM_PAGE_RW);
+  cb->closure = gum_memory_allocate (NULL, gum_query_page_size (),
+      gum_query_page_size (), GUM_PAGE_RW);
   ptr->value = cb->closure;
 #else
   cb->closure = ffi_closure_alloc (sizeof (ffi_closure), &ptr->value);
@@ -5110,7 +5111,10 @@ gum_quick_native_callback_finalize (GumQuickNativeCallback * callback)
 {
 #ifdef __OHOS__
   if (callback->closure != NULL)
-    g_clear_pointer (&callback->closure, gum_free_pages);
+  {
+    gum_memory_free (callback->closure, gum_query_page_size ());
+    callback->closure = NULL;
+  }
 #else
   g_clear_pointer (&callback->closure, ffi_closure_free);
 #endif

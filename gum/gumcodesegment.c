@@ -37,10 +37,8 @@ gum_code_segment_new (gsize size, const GumAddressSpec * spec)
   guint num_pages = (size + page_size - 1) / page_size;
   gpointer data;
 
-  if (spec != NULL)
-    data = gum_try_alloc_n_pages_near (num_pages, GUM_PAGE_RW, spec);
-  else
-    data = gum_alloc_n_pages (num_pages, GUM_PAGE_RW);
+  data = gum_memory_allocate_near (spec, num_pages * page_size, page_size,
+      GUM_PAGE_RW);
   if (data == NULL)
     return NULL;
 
@@ -55,7 +53,7 @@ gum_code_segment_new (gsize size, const GumAddressSpec * spec)
 void
 gum_code_segment_free (GumCodeSegment * segment)
 {
-  gum_free_pages (segment->data);
+  gum_memory_free (segment->data, segment->virtual_size);
   g_free (segment);
 }
 

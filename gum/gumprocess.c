@@ -319,7 +319,7 @@ gum_process_enumerate_threads (GumFoundThreadFunc func,
 
   ctx.func = func;
   ctx.user_data = user_data;
-  _gum_process_enumerate_threads (gum_emit_thread_if_not_cloaked, &ctx);
+  _gum_process_enumerate_threads (gum_emit_thread_if_not_cloaked, &ctx, flags);
 }
 
 static gboolean

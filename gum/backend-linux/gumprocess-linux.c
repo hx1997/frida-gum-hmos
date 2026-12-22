@@ -1279,7 +1279,8 @@ _gum_process_enumerate_threads (GumFoundThreadFunc func,
 
 void
 _gum_process_enumerate_threads (GumFoundThreadFunc func,
-                                gpointer user_data)
+                                gpointer user_data,
+                                GumThreadFlags flags)
 {
   GDir * dir;
   const gchar * name;
@@ -1295,20 +1296,25 @@ _gum_process_enumerate_threads (GumFoundThreadFunc func,
 
     details.id = atoi (name);
 
-    thread_name = gum_thread_read_name (details.id);
-    details.name = thread_name;
-    if (thread_name != NULL)
-      details.flags |= GUM_THREAD_FLAGS_NAME;
-
-    if (gum_thread_read_state (details.id, &details.state))
+    thread_name = NULL;
+    if ((flags & GUM_THREAD_FLAGS_NAME) != 0)
     {
-      if (gum_process_modify_thread (details.id, gum_store_cpu_context,
-            &details.cpu_context, GUM_MODIFY_THREAD_FLAGS_ABORT_SAFELY))
-      {
-        details.flags |= GUM_THREAD_FLAGS_STATE | GUM_THREAD_FLAGS_CPU_CONTEXT;
-        carry_on = func (&details, user_data);
-      }
+      thread_name = gum_thread_read_name (details.id);
+      details.name = thread_name;
+      if (thread_name != NULL)
+        details.flags |= GUM_THREAD_FLAGS_NAME;
     }
+
+    if ((flags & GUM_THREAD_FLAGS_STATE) != 0 &&
+        gum_thread_read_state (details.id, &details.state))
+      details.flags |= GUM_THREAD_FLAGS_STATE;
+
+    if ((flags & GUM_THREAD_FLAGS_CPU_CONTEXT) != 0 &&
+        gum_process_modify_thread (details.id, gum_store_cpu_context,
+            &details.cpu_context, GUM_MODIFY_THREAD_FLAGS_ABORT_SAFELY))
+      details.flags |= GUM_THREAD_FLAGS_CPU_CONTEXT;
+
+    carry_on = func (&details, user_data);
 
     g_free (thread_name);
   }
