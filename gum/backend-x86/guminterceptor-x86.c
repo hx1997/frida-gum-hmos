@@ -1,7 +1,9 @@
 /*
- * Copyright (C) 2008-2025 Ole André Vadla Ravnås <oleavr@nowsecure.com>
+ * Copyright (C) 2008-2026 Ole André Vadla Ravnås <oleavr@nowsecure.com>
  * Copyright (C) 2008 Christian Berentsen <jc.berentsen@gmail.com>
  * Copyright (C) 2024 Yannis Juglaret <yjuglaret@mozilla.com>
+ * Copyright (C) 2025 Francesco Tamagni <mrmacete@protonmail.ch>
+ * Copyright (C) 2026 Håvard Sørbø <havard@hsorbo.no>
  *
  * Licence: wxWindows Library Licence, Version 3.1
  */
@@ -46,21 +48,27 @@ struct _GumInterceptorBackend
 
 struct _GumX86FunctionContextData
 {
+  gpointer hook_address;
   guint redirect_code_size;
   gpointer push_to_shadow_stack;
+  guint available_space;
 };
 
 G_STATIC_ASSERT (sizeof (GumX86FunctionContextData)
     <= sizeof (GumFunctionContextBackendData));
 
-static void gum_interceptor_backend_create_thunks (
+static gpointer gum_skip_ibt_landing_pad (gpointer address);
+static gboolean gum_interceptor_backend_write_custom_redirect (
+    GumInterceptorBackend * self, GumFunctionContext * ctx, gpointer target);
+static gboolean gum_interceptor_backend_create_thunks (
     GumInterceptorBackend * self);
 static void gum_interceptor_backend_destroy_thunks (
     GumInterceptorBackend * self);
 
-static void gum_emit_enter_thunk (GumX86Writer * cw);
+static void gum_emit_enter_thunk (GumX86Writer * cw, GumAddress base_pc);
 static void gum_emit_leave_thunk (GumX86Writer * cw);
 
+static void gum_emit_ibt_landing_pad (GumX86Writer * cw);
 static void gum_emit_prolog (GumX86Writer * cw, gssize stack_displacement);
 static void gum_emit_epilog (GumX86Writer * cw, GumPointCut point_cut);
 
@@ -76,9 +84,18 @@ _gum_interceptor_backend_create (GRecMutex * mutex,
   gum_x86_writer_init (&backend->writer, NULL);
   gum_x86_relocator_init (&backend->relocator, NULL, &backend->writer);
 
-  gum_interceptor_backend_create_thunks (backend);
+  if (!gum_interceptor_backend_create_thunks (backend))
+    goto thunk_allocation_failed;
 
   return backend;
+
+thunk_allocation_failed:
+  {
+    gum_x86_relocator_clear (&backend->relocator);
+    gum_x86_writer_clear (&backend->writer);
+    g_slice_free (GumInterceptorBackend, backend);
+    return NULL;
+  }
 }
 
 void
@@ -101,18 +118,30 @@ _gum_interceptor_backend_claim_grafted_trampoline (GumInterceptorBackend * self,
 
 static gboolean
 gum_interceptor_backend_prepare_trampoline (GumInterceptorBackend * self,
-                                            GumFunctionContext * ctx)
+                                            GumFunctionContext * ctx,
+                                            gboolean force,
+                                            GumInstrumentationError * error)
 {
   GumX86FunctionContextData * data = GUM_FCDATA (ctx);
+  guint relocatable = 0;
+  GumRelocationScenario scenario =
+      (ctx->scenario == GUM_INTERCEPTOR_SCENARIO_OFFLINE)
+      ? GUM_SCENARIO_OFFLINE
+      : GUM_SCENARIO_ONLINE;
+
+  data->hook_address = gum_skip_ibt_landing_pad (ctx->function_address);
+
 #if GLIB_SIZEOF_VOID_P == 4
   data->redirect_code_size = GUM_INTERCEPTOR_NEAR_REDIRECT_SIZE;
 
   ctx->trampoline_slice = gum_code_allocator_alloc_slice (self->allocator);
+  if (ctx->trampoline_slice == NULL)
+    goto policy_violation;
 #else
   GumAddressSpec spec;
   gsize default_alignment = 0;
 
-  spec.near_address = ctx->function_address;
+  spec.near_address = _gum_interceptor_backend_get_function_address (ctx);
   spec.max_distance = GUM_X86_JMP_MAX_DISTANCE;
 
   /*
@@ -143,6 +172,8 @@ gum_interceptor_backend_prepare_trampoline (GumInterceptorBackend * self,
     data->redirect_code_size = GUM_INTERCEPTOR_FULL_REDIRECT_SIZE;
 
     ctx->trampoline_slice = gum_code_allocator_alloc_slice (self->allocator);
+    if (ctx->trampoline_slice == NULL)
+      goto policy_violation;
   }
   else
   {
@@ -150,12 +181,47 @@ gum_interceptor_backend_prepare_trampoline (GumInterceptorBackend * self,
   }
 #endif
 
-  if (!gum_x86_relocator_can_relocate (ctx->function_address,
-        data->redirect_code_size, NULL))
+  if (ctx->write_redirect != NULL)
+  {
+    guint scan_bytes;
+
+    scan_bytes = (ctx->redirect_space_hint != 0)
+        ? ctx->redirect_space_hint
+        : GUM_INTERCEPTOR_MAX_REDIRECT_SIZE;
+    gum_x86_relocator_can_relocate (
+        _gum_interceptor_backend_get_function_address (ctx), scan_bytes,
+        scenario, &data->available_space);
+    if (ctx->redirect_space_hint != 0 &&
+        data->available_space > ctx->redirect_space_hint)
+      data->available_space = ctx->redirect_space_hint;
+    if (data->available_space == 0)
+    {
+      *error = GUM_INSTRUMENTATION_ERROR_INVALID_INSTRUCTION;
+      goto not_enough_space;
+    }
+
+    ctx->redirect_code = g_malloc (data->available_space);
+
+    return TRUE;
+  }
+
+  if (!force && !gum_x86_relocator_can_relocate (
+        _gum_interceptor_backend_get_function_address (ctx),
+        data->redirect_code_size, scenario, &relocatable))
+  {
+    *error = (relocatable == 0)
+        ? GUM_INSTRUMENTATION_ERROR_INVALID_INSTRUCTION
+        : GUM_INSTRUMENTATION_ERROR_WRONG_SIGNATURE;
     goto not_enough_space;
+  }
 
   return TRUE;
 
+policy_violation:
+  {
+    *error = GUM_INSTRUMENTATION_ERROR_POLICY_VIOLATION;
+    return FALSE;
+  }
 not_enough_space:
   {
     gum_code_slice_unref (ctx->trampoline_slice);
@@ -164,32 +230,52 @@ not_enough_space:
   }
 }
 
+static gpointer
+gum_skip_ibt_landing_pad (gpointer address)
+{
+  static const guint8 endbr64[] = { 0xf3, 0x0f, 0x1e, 0xfa };
+  static const guint8 endbr32[] = { 0xf3, 0x0f, 0x1e, 0xfb };
+  guint8 * code = address;
+
+  if (memcmp (code, endbr64, sizeof (endbr64)) == 0 ||
+      memcmp (code, endbr32, sizeof (endbr32)) == 0)
+    return code + sizeof (endbr64);
+
+  return code;
+}
+
 gboolean
 _gum_interceptor_backend_create_trampoline (GumInterceptorBackend * self,
-                                            GumFunctionContext * ctx)
+                                            GumFunctionContext * ctx,
+                                            gboolean force,
+                                            GumInstrumentationError * error)
 {
   GumX86Writer * cw = &self->writer;
   GumX86Relocator * rl = &self->relocator;
   GumX86FunctionContextData * data = GUM_FCDATA (ctx);
   GumAddress function_ctx_ptr;
-  gpointer after_push_to_shadow_stack;
+  GumAddress after_push_to_shadow_stack;
   guint reloc_bytes;
 
-  if (!gum_interceptor_backend_prepare_trampoline (self, ctx))
+  if (!gum_interceptor_backend_prepare_trampoline (self, ctx, force, error))
     return FALSE;
 
   gum_x86_writer_reset (cw, ctx->trampoline_slice->data);
+  cw->pc = GUM_ADDRESS (ctx->trampoline_slice->pc);
 
   if (ctx->type != GUM_INTERCEPTOR_TYPE_FAST)
   {
-    function_ctx_ptr = GUM_ADDRESS (gum_x86_writer_cur (cw));
+    function_ctx_ptr =
+        GUM_ADDRESS (ctx->trampoline_slice->pc) + gum_x86_writer_offset (cw);
     gum_x86_writer_put_bytes (cw, (guint8 *) &ctx,
         sizeof (GumFunctionContext *));
 
-    ctx->on_enter_trampoline = gum_x86_writer_cur (cw);
+    ctx->on_enter_trampoline =
+        (guint8 *) ctx->trampoline_slice->pc + gum_x86_writer_offset (cw);
 
+    gum_emit_ibt_landing_pad (cw);
     gum_x86_writer_put_push_near_ptr (cw, function_ctx_ptr);
-    gum_x86_writer_put_jmp_address (cw, GUM_ADDRESS (self->enter_thunk->data));
+    gum_x86_writer_put_jmp_address (cw, GUM_ADDRESS (self->enter_thunk->pc));
 
     if ((cw->cpu_features & GUM_CPU_CET_SS) != 0)
     {
@@ -199,35 +285,54 @@ _gum_interceptor_backend_create_trampoline (GumInterceptorBackend * self,
        * return to. Then it will jump back through XAX.
        */
 
-      after_push_to_shadow_stack = gum_x86_writer_cur (cw);
+      after_push_to_shadow_stack =
+          GUM_ADDRESS (ctx->trampoline_slice->pc) + gum_x86_writer_offset (cw);
 
       gum_x86_writer_put_lea_reg_reg_offset (cw, GUM_X86_XSP,
           GUM_X86_XSP, (gssize) sizeof (gpointer));
 
       gum_x86_writer_put_jmp_reg (cw, GUM_X86_XAX);
 
-      data->push_to_shadow_stack = gum_x86_writer_cur (cw);
+      data->push_to_shadow_stack =
+          (guint8 *) ctx->trampoline_slice->pc + gum_x86_writer_offset (cw);
 
-      gum_x86_writer_put_call_address (cw,
-          GUM_ADDRESS (after_push_to_shadow_stack));
+      gum_emit_ibt_landing_pad (cw);
+      gum_x86_writer_put_call_address (cw, after_push_to_shadow_stack);
     }
 
-    ctx->on_leave_trampoline = gum_x86_writer_cur (cw);
+    ctx->on_leave_trampoline =
+        (guint8 *) ctx->trampoline_slice->pc + gum_x86_writer_offset (cw);
 
     gum_x86_writer_put_push_near_ptr (cw, function_ctx_ptr);
-    gum_x86_writer_put_jmp_address (cw, GUM_ADDRESS (self->leave_thunk->data));
+    gum_x86_writer_put_jmp_address (cw, GUM_ADDRESS (self->leave_thunk->pc));
 
     gum_x86_writer_flush (cw);
     g_assert (gum_x86_writer_offset (cw) <= ctx->trampoline_slice->size);
   }
 
-  ctx->on_invoke_trampoline = gum_x86_writer_cur (cw);
-  gum_x86_relocator_reset (rl, (guint8 *) ctx->function_address, cw);
+  ctx->on_invoke_trampoline =
+      (guint8 *) ctx->trampoline_slice->pc + gum_x86_writer_offset (cw);
+  gum_emit_ibt_landing_pad (cw);
+  gum_x86_relocator_reset (rl,
+      _gum_interceptor_backend_get_function_address (ctx), cw);
+
+  if (ctx->write_redirect != NULL)
+  {
+    gpointer redirect_target;
+
+    redirect_target = (ctx->type == GUM_INTERCEPTOR_TYPE_FAST)
+        ? ctx->replacement_function
+        : ctx->on_enter_trampoline;
+    if (!gum_interceptor_backend_write_custom_redirect (self, ctx,
+          redirect_target))
+      goto redirect_declined;
+  }
 
   do
   {
     reloc_bytes = gum_x86_relocator_read_one (rl, NULL);
-    g_assert (reloc_bytes != 0);
+    if (reloc_bytes == 0)
+      reloc_bytes = data->redirect_code_size;
   }
   while (reloc_bytes < data->redirect_code_size);
   gum_x86_relocator_write_all (rl);
@@ -235,16 +340,56 @@ _gum_interceptor_backend_create_trampoline (GumInterceptorBackend * self,
   if (!gum_x86_relocator_eoi (rl))
   {
     gum_x86_writer_put_jmp_address (cw,
-        GUM_ADDRESS (ctx->function_address) + reloc_bytes);
+        GUM_ADDRESS (_gum_interceptor_backend_get_function_address (ctx)) +
+        reloc_bytes);
   }
 
   gum_x86_writer_flush (cw);
   g_assert (gum_x86_writer_offset (cw) <= ctx->trampoline_slice->size);
 
   ctx->overwritten_prologue_len = reloc_bytes;
-  gum_memcpy (ctx->overwritten_prologue, ctx->function_address, reloc_bytes);
+  ctx->overwritten_prologue = g_malloc (reloc_bytes);
+  gum_memcpy (ctx->overwritten_prologue,
+      _gum_interceptor_backend_get_function_address (ctx), reloc_bytes);
 
   return TRUE;
+
+redirect_declined:
+  {
+    *error = GUM_INSTRUMENTATION_ERROR_WRONG_SIGNATURE;
+    gum_code_slice_unref (ctx->trampoline_slice);
+    ctx->trampoline_slice = NULL;
+    return FALSE;
+  }
+}
+
+static gboolean
+gum_interceptor_backend_write_custom_redirect (GumInterceptorBackend * self,
+                                               GumFunctionContext * ctx,
+                                               gpointer target)
+{
+  GumX86FunctionContextData * data = GUM_FCDATA (ctx);
+  GumRedirectWriteResult result;
+  GumX86Writer rw;
+  GumRedirectWriteDetails details;
+
+  gum_x86_writer_init (&rw, ctx->redirect_code);
+  rw.pc = GUM_ADDRESS (_gum_interceptor_backend_get_function_address (ctx));
+
+  details.writer = &rw;
+  details.target = target;
+  details.scratch_register = ctx->scratch_register;
+  details.capacity = data->available_space;
+
+  result = ctx->write_redirect (&details, ctx->write_redirect_data);
+
+  gum_x86_writer_flush (&rw);
+  data->redirect_code_size = gum_x86_writer_offset (&rw);
+  gum_x86_writer_clear (&rw);
+
+  g_assert (data->redirect_code_size <= data->available_space);
+
+  return result == GUM_REDIRECT_WRITTEN;
 }
 
 void
@@ -261,12 +406,18 @@ _gum_interceptor_backend_activate_trampoline (GumInterceptorBackend * self,
                                               gpointer prologue)
 {
   GumX86Writer * cw = &self->writer;
+  GumX86FunctionContextData * data = GUM_FCDATA (ctx);
   guint padding;
 
   gum_x86_writer_reset (cw, prologue);
-  cw->pc = GPOINTER_TO_SIZE (ctx->function_address);
+  cw->pc = GPOINTER_TO_SIZE (
+      _gum_interceptor_backend_get_function_address (ctx));
 
-  if (ctx->type == GUM_INTERCEPTOR_TYPE_FAST)
+  if (ctx->write_redirect != NULL)
+  {
+    gum_x86_writer_put_bytes (cw, ctx->redirect_code, data->redirect_code_size);
+  }
+  else if (ctx->type == GUM_INTERCEPTOR_TYPE_FAST)
   {
     gum_x86_writer_put_jmp_address (cw,
         GUM_ADDRESS (ctx->replacement_function));
@@ -278,7 +429,7 @@ _gum_interceptor_backend_activate_trampoline (GumInterceptorBackend * self,
   }
 
   gum_x86_writer_flush (cw);
-  g_assert (gum_x86_writer_offset (cw) <= GUM_FCDATA (ctx)->redirect_code_size);
+  g_assert (gum_x86_writer_offset (cw) <= data->redirect_code_size);
   g_assert (gum_x86_writer_offset (cw) <= ctx->overwritten_prologue_len);
 
   padding = ctx->overwritten_prologue_len - gum_x86_writer_offset (cw);
@@ -298,7 +449,7 @@ _gum_interceptor_backend_deactivate_trampoline (GumInterceptorBackend * self,
 gpointer
 _gum_interceptor_backend_get_function_address (GumFunctionContext * ctx)
 {
-  return ctx->function_address;
+  return GUM_FCDATA (ctx)->hook_address;
 }
 
 gpointer
@@ -369,22 +520,36 @@ _gum_interceptor_backend_detect_hook_size (gconstpointer code,
   return hook_size;
 }
 
-static void
+static gboolean
 gum_interceptor_backend_create_thunks (GumInterceptorBackend * self)
 {
   GumX86Writer * cw = &self->writer;
 
   self->enter_thunk = gum_code_allocator_alloc_slice (self->allocator);
+  if (self->enter_thunk == NULL)
+    goto allocation_failed;
   gum_x86_writer_reset (cw, self->enter_thunk->data);
-  gum_emit_enter_thunk (cw);
+  cw->pc = GUM_ADDRESS (self->enter_thunk->pc);
+  gum_emit_enter_thunk (cw, cw->pc);
   gum_x86_writer_flush (cw);
   g_assert (gum_x86_writer_offset (cw) <= self->enter_thunk->size);
 
   self->leave_thunk = gum_code_allocator_alloc_slice (self->allocator);
+  if (self->leave_thunk == NULL)
+    goto allocation_failed;
   gum_x86_writer_reset (cw, self->leave_thunk->data);
+  cw->pc = GUM_ADDRESS (self->leave_thunk->pc);
   gum_emit_leave_thunk (cw);
   gum_x86_writer_flush (cw);
   g_assert (gum_x86_writer_offset (cw) <= self->leave_thunk->size);
+
+  return TRUE;
+
+allocation_failed:
+  {
+    g_clear_pointer (&self->enter_thunk, gum_code_slice_unref);
+    return FALSE;
+  }
 }
 
 static void
@@ -396,7 +561,8 @@ gum_interceptor_backend_destroy_thunks (GumInterceptorBackend * self)
 }
 
 static void
-gum_emit_enter_thunk (GumX86Writer * cw)
+gum_emit_enter_thunk (GumX86Writer * cw,
+                      GumAddress base_pc)
 {
   const gssize return_address_stack_displacement = 0;
   const gchar * prepare_trap_on_leave = "prepare_trap_on_leave";
@@ -404,6 +570,7 @@ gum_emit_enter_thunk (GumX86Writer * cw)
       ? GUM_X86_R12
       : GUM_X86_XDI;
 
+  gum_emit_ibt_landing_pad (cw);
   gum_emit_prolog (cw, return_address_stack_displacement);
 
   gum_x86_writer_put_lea_reg_reg_offset (cw, GUM_X86_XSI,
@@ -429,7 +596,8 @@ gum_emit_enter_thunk (GumX86Writer * cw)
     gum_x86_writer_put_jcc_short_label (cw, X86_INS_JNE, prepare_trap_on_leave,
         GUM_NO_HINT);
 
-    epilog = gum_x86_writer_cur (cw);
+    epilog = GSIZE_TO_POINTER (base_pc + gum_x86_writer_offset (cw));
+    gum_emit_ibt_landing_pad (cw);
     gum_emit_epilog (cw, GUM_POINT_ENTER);
 
     gum_x86_writer_put_label (cw, prepare_trap_on_leave);
@@ -449,6 +617,7 @@ gum_emit_leave_thunk (GumX86Writer * cw)
 {
   const gssize next_hop_stack_displacement = -((gssize) sizeof (gpointer));
 
+  gum_emit_ibt_landing_pad (cw);
   gum_emit_prolog (cw, next_hop_stack_displacement);
 
   gum_x86_writer_put_lea_reg_reg_offset (cw, GUM_X86_XSI,
@@ -467,6 +636,15 @@ gum_emit_leave_thunk (GumX86Writer * cw)
 }
 
 static void
+gum_emit_ibt_landing_pad (GumX86Writer * cw)
+{
+  if ((cw->cpu_features & GUM_CPU_CET_IBT) == 0)
+    return;
+
+  gum_x86_writer_put_endbr (cw);
+}
+
+static void
 gum_emit_prolog (GumX86Writer * cw,
                  gssize stack_displacement)
 {
@@ -481,11 +659,13 @@ gum_emit_prolog (GumX86Writer * cw,
    * [cpu_flags]
    * [cpu_context] <-- xbx points to the start of the cpu_context
    * [alignment_padding]
-   * [extended_context]
+   * [extended_context] <-- cpu_context.xmm points into the fxsave image here
    */
   gum_x86_writer_put_pushfx (cw);
   gum_x86_writer_put_cld (cw); /* C ABI mandates this */
-  gum_x86_writer_put_pushax (cw); /* all of GumCpuContext except for xip */
+  gum_x86_writer_put_sub_reg_imm (cw, GUM_X86_XSP,
+      sizeof (((GumCpuContext *) NULL)->xmm)); /* GumCpuContext.xmm */
+  gum_x86_writer_put_pushax (cw); /* all of GumCpuContext except for xip/xmm */
   gum_x86_writer_put_lea_reg_reg_offset (cw, GUM_X86_XSP,
       GUM_X86_XSP, -((gssize) sizeof (gpointer))); /* GumCpuContext.xip */
 
@@ -500,6 +680,12 @@ gum_emit_prolog (GumX86Writer * cw,
   gum_x86_writer_put_and_reg_u32 (cw, GUM_X86_XSP, (guint32) ~(16 - 1));
   gum_x86_writer_put_sub_reg_imm (cw, GUM_X86_XSP, 512);
   gum_x86_writer_put_bytes (cw, fxsave, sizeof (fxsave));
+
+  gum_x86_writer_put_lea_reg_reg_offset (cw, GUM_X86_XAX,
+      GUM_X86_XSP, GUM_FXSAVE_OFFSET_XMM);
+  gum_x86_writer_put_mov_reg_offset_ptr_reg (cw,
+      GUM_X86_XBX, G_STRUCT_OFFSET (GumCpuContext, xmm),
+      GUM_X86_XAX);
 }
 
 static void
@@ -517,6 +703,8 @@ gum_emit_epilog (GumX86Writer * cw,
       GUM_X86_XSP, sizeof (gpointer)); /* discard
                                           GumCpuContext.xip */
   gum_x86_writer_put_popax (cw);
+  gum_x86_writer_put_lea_reg_reg_offset (cw, GUM_X86_XSP, GUM_X86_XSP,
+      sizeof (((GumCpuContext *) NULL)->xmm)); /* discard GumCpuContext.xmm */
   gum_x86_writer_put_popfx (cw);
 
   if (point_cut == GUM_POINT_LEAVE)

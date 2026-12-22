@@ -1,5 +1,5 @@
 /*
- * Copyright (C) 2008-2025 Ole André Vadla Ravnås <oleavr@nowsecure.com>
+ * Copyright (C) 2008-2026 Ole André Vadla Ravnås <oleavr@nowsecure.com>
  * Copyright (C) 2008 Christian Berentsen <jc.berentsen@gmail.com>
  * Copyright (C) 2009 Haakon Sporsheim <haakon.sporsheim@gmail.com>
  *
@@ -76,9 +76,11 @@
 #endif
 #define SYSTEM_MODULE_NAME test_util_get_system_module_name ()
 #if defined (HAVE_WINDOWS)
-# define SYSTEM_MODULE_EXPORT "Sleep"
+# define SYSTEM_MODULE_EXPORT "NtClose"
 #elif defined (HAVE_QNX)
 # define SYSTEM_MODULE_EXPORT "bt_get_backtrace"
+#elif defined (HAVE_PROSPERO)
+# define SYSTEM_MODULE_EXPORT "fopen"
 #else
 # define SYSTEM_MODULE_EXPORT "sendto"
 #endif
@@ -90,14 +92,46 @@
 # define TRICKY_MODULE_EXPORT SYSTEM_MODULE_EXPORT
 #endif
 
+#if defined (HAVE_WINDOWS)
+# define GUM_TESTS_CODE_SECTION_NAME ".text"
+# ifdef _MSC_VER
+#  define STALKED_CODE GUM_NOINLINE __declspec (code_seg (".stalked"))
+# else
+#  define STALKED_CODE GUM_NOINLINE __attribute__ ((section (".stalked")))
+# endif
+#elif defined (HAVE_DARWIN)
+# define GUM_TESTS_CODE_SECTION_NAME "__text"
+# define STALKED_CODE GUM_NOINLINE \
+    __attribute__ ((section ("__TEXT,__stalked,regular,pure_instructions")))
+#else
+# define GUM_TESTS_CODE_SECTION_NAME ".text"
+# define STALKED_CODE GUM_NOINLINE __attribute__ ((section (".stalked")))
+#endif
+
 #ifdef HAVE_DARWIN
 # define GUM_HOOK_TARGET GUM_NOINLINE \
     __attribute__ ((section ("__TEXT,__hook_targets"), aligned (16384)))
 #else
-# define GUM_HOOK_TARGET GUM_NOINLINE
+# define GUM_HOOK_TARGET STALKED_CODE
 #endif
 
 G_BEGIN_DECLS
+
+typedef struct _TestUtilWorkloadArena TestUtilWorkloadArena;
+#if defined (HAVE_I386) || defined (HAVE_ARM) || defined (HAVE_ARM64)
+typedef struct _TestOutsideDetour TestOutsideDetour;
+
+struct _TestOutsideDetour
+{
+  gpointer function;
+  guint8 original[16];
+  guint size;
+  gpointer code;
+#ifdef HAVE_ARM
+  gboolean is_thumb;
+#endif
+};
+#endif
 
 G_GNUC_INTERNAL void _test_util_init (void);
 G_GNUC_INTERNAL void _test_util_deinit (void);
@@ -116,12 +150,37 @@ gchar * test_util_diff_xml (const gchar * expected_xml,
     const gchar * actual_xml);
 
 gchar * test_util_get_data_dir (void);
+gchar * test_util_make_temp_dir (const gchar * tmpl);
+void test_util_remove_temp_dir (const gchar * path);
+gchar ** test_util_list_dir (const gchar * path);
+void test_util_set_file_contents (const gchar * path, const gchar * contents,
+    gssize length);
+#ifdef HAVE_QNX
+gboolean test_util_loader_keeps_file_identity (const gchar * path);
+#endif
 const gchar * test_util_get_system_module_name (void);
+gboolean test_util_is_running_under_rosetta (void);
 #ifdef HAVE_ANDROID
 const gchar * test_util_get_android_java_vm_module_name (void);
 #endif
 
 const GumHeapApiList * test_util_heap_apis (void);
+
+void test_util_exclude_runner_code (GumStalker * stalker);
+gconstpointer test_util_get_workload_allocator (void);
+TestUtilWorkloadArena * test_util_workload_arena_new (void);
+void test_util_workload_arena_free (TestUtilWorkloadArena * self);
+gconstpointer test_util_workload_arena_get_allocator (
+    TestUtilWorkloadArena * self);
+void test_util_workload_arena_reset (TestUtilWorkloadArena * self);
+void test_util_await_thread_parked (GumThreadId thread_id);
+#if defined (HAVE_I386) || defined (HAVE_ARM) || defined (HAVE_ARM64)
+void test_util_add_outside_detour (TestOutsideDetour * detour,
+    gpointer function);
+void test_util_add_outside_detour_at (TestOutsideDetour * detour,
+    gpointer function, gpointer code);
+void test_util_remove_outside_detour (TestOutsideDetour * detour);
+#endif
 
 gboolean gum_is_debugger_present (void);
 guint8 gum_try_read_and_write_at (guint8 * a, guint i,

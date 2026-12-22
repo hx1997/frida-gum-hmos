@@ -1,5 +1,7 @@
 /*
- * Copyright (C) 2015-2022 Ole André Vadla Ravnås <oleavr@nowsecure.com>
+ * Copyright (C) 2015-2026 Ole André Vadla Ravnås <oleavr@nowsecure.com>
+ * Copyright (C) 2025 Francesco Tamagni <mrmacete@protonmail.ch>
+ * Copyright (C) 2026 Kaz Wolfe <root@kazwolfe.io>
  *
  * Licence: wxWindows Library Licence, Version 3.1
  */
@@ -11,6 +13,7 @@
 
 #include <errno.h>
 #include <fcntl.h>
+#include <signal.h>
 #include <stdio.h>
 #include <string.h>
 #include <sys/mman.h>
@@ -47,15 +50,51 @@ gum_memory_is_writable (gconstpointer address,
 }
 
 gboolean
-gum_memory_query_protection (gconstpointer address,
-                             GumPageProtection * prot)
+gum_memory_query_region (gconstpointer address,
+                         GumMemoryRange * range,
+                         GumPageProtection * prot)
 {
-  gsize size;
+  gboolean found = FALSE;
+  gint fd, res G_GNUC_UNUSED;
+  procfs_mapinfo * mapinfos;
+  gint num_mapinfos, i;
 
-  if (!gum_memory_get_protection (address, 1, &size, prot))
-    return FALSE;
+  fd = open ("/proc/self/as", O_RDONLY);
+  g_assert (fd != -1);
 
-  return size >= 1;
+  res = devctl (fd, DCMD_PROC_PAGEDATA, 0, 0, &num_mapinfos);
+  g_assert (res == 0);
+
+  mapinfos = g_malloc (num_mapinfos * sizeof (procfs_mapinfo));
+
+  res = devctl (fd, DCMD_PROC_PAGEDATA, mapinfos,
+      sizeof (procfs_mapinfo) * num_mapinfos, &num_mapinfos);
+  g_assert (res == 0);
+
+  for (i = 0; i != num_mapinfos; i++)
+  {
+    gpointer start, end;
+
+    start = GSIZE_TO_POINTER (mapinfos[i].vaddr & 0xffffffff);
+    end = start + mapinfos[i].size;
+
+    if (start > address)
+      break;
+
+    if (address < end)
+    {
+      range->base_address = GUM_ADDRESS (start);
+      range->size = mapinfos[i].size;
+      *prot = _gum_page_protection_from_posix (mapinfos[i].flags);
+      found = TRUE;
+      break;
+    }
+  }
+
+  g_free (mapinfos);
+  close (fd);
+
+  return found;
 }
 
 guint8 *
@@ -89,6 +128,30 @@ gum_memory_read (gconstpointer address,
 }
 
 gboolean
+_gum_memory_read_page_into (gconstpointer address,
+                            gsize len,
+                            guint8 * buffer)
+{
+  gboolean success = FALSE;
+  gint saved_errno = errno;
+  int fd;
+
+  fd = open ("/proc/self/as", O_RDONLY);
+  if (fd == -1)
+    goto beach;
+
+  if (lseek (fd, GPOINTER_TO_SIZE (address), SEEK_SET) != -1)
+    success = read (fd, buffer, len) == (gssize) len;
+
+  close (fd);
+
+beach:
+  errno = saved_errno;
+
+  return success;
+}
+
+gboolean
 gum_memory_write (gpointer address,
                   const guint8 * bytes,
                   gsize len)
@@ -116,6 +179,31 @@ gum_memory_write (gpointer address,
 }
 
 gboolean
+gum_memory_can_remap_writable (void)
+{
+  return FALSE;
+}
+
+gboolean
+gum_memory_can_alias_writable (void)
+{
+  return FALSE;
+}
+
+gpointer
+gum_memory_try_remap_writable_pages (gpointer first_page,
+                                     guint n_pages)
+{
+  return NULL;
+}
+
+void
+gum_memory_dispose_writable_pages (gpointer first_page,
+                                   guint n_pages)
+{
+}
+
+gboolean
 gum_try_mprotect (gpointer address,
                   gsize size,
                   GumPageProtection prot)
@@ -133,6 +221,10 @@ gum_try_mprotect (gpointer address,
       GPOINTER_TO_SIZE (address) & ~(page_size - 1));
   aligned_size =
       (1 + ((address + size - 1 - aligned_address) / page_size)) * page_size;
+
+  if (_gum_memory_is_protection_hooked ())
+    return _gum_memory_protect_via_hooks (aligned_address, aligned_size, prot);
+
   posix_prot = _gum_page_protection_to_posix (prot);
 
   result = mprotect (aligned_address, aligned_size, posix_prot);
@@ -141,8 +233,9 @@ gum_try_mprotect (gpointer address,
   {
     int fd = -1;
     char * buffer;
+    gsize total_read_count = 0;
+    sigset_t all_signals, saved_signals;
     gpointer address_mmapped G_GNUC_UNUSED;
-    gint total_read_count = 0;
 
     fd = open ("/proc/self/as", O_RDONLY);
     g_assert (fd != -1);
@@ -154,22 +247,32 @@ gum_try_mprotect (gpointer address,
 
     while (total_read_count < aligned_size)
     {
-      gint read_count = read (fd, &buffer[total_read_count],
+      gssize read_count = read (fd, &buffer[total_read_count],
           aligned_size - total_read_count);
+      if (read_count <= 0)
+        break;
       total_read_count += read_count;
     }
 
-    ThreadCtl (_NTO_TCTL_THREADS_HOLD, 0);
+    if (total_read_count == aligned_size)
+    {
+      sigfillset (&all_signals);
+      pthread_sigmask (SIG_SETMASK, &all_signals, &saved_signals);
+      ThreadCtl (_NTO_TCTL_THREADS_HOLD, 0);
 
-    address_mmapped = mmap (aligned_address, aligned_size,
-        PROT_READ | PROT_WRITE | PROT_EXEC, MAP_PRIVATE | MAP_FIXED, NOFD, 0);
-    g_assert (address_mmapped == aligned_address);
+      address_mmapped = mmap (aligned_address, aligned_size,
+          PROT_READ | PROT_WRITE | PROT_EXEC, MAP_PRIVATE | MAP_FIXED, NOFD,
+          0);
+      g_assert (address_mmapped == aligned_address);
 
-    memcpy (aligned_address, buffer, aligned_size);
+      memcpy (aligned_address, buffer, aligned_size);
+      gum_clear_cache (aligned_address, aligned_size);
 
-    result = mprotect (aligned_address, aligned_size, posix_prot);
+      result = mprotect (aligned_address, aligned_size, posix_prot);
 
-    ThreadCtl (_NTO_TCTL_THREADS_CONT, 0);
+      ThreadCtl (_NTO_TCTL_THREADS_CONT, 0);
+      pthread_sigmask (SIG_SETMASK, &saved_signals, NULL);
+    }
 
     close (fd);
   }
@@ -191,11 +294,7 @@ gum_memory_get_protection (gconstpointer address,
                            GumPageProtection * prot)
 {
   gboolean success;
-  gint fd, res G_GNUC_UNUSED;
-  procfs_mapinfo * mapinfos;
-  gint num_mapinfos;
-  gpointer start, end;
-  gint i;
+  GumMemoryRange range;
 
   if (size == NULL || prot == NULL)
   {
@@ -245,41 +344,10 @@ gum_memory_get_protection (gconstpointer address,
     return success;
   }
 
-  success = FALSE;
-  *size = 0;
-  *prot = GUM_PAGE_NO_ACCESS;
-
-  fd = open ("/proc/self/as", O_RDONLY);
-  g_assert (fd != -1);
-
-  res = devctl (fd, DCMD_PROC_PAGEDATA, 0, 0, &num_mapinfos);
-  g_assert (res == 0);
-
-  mapinfos = g_malloc (num_mapinfos * sizeof (procfs_mapinfo));
-
-  res = devctl (fd, DCMD_PROC_PAGEDATA, mapinfos,
-      sizeof (procfs_mapinfo) * num_mapinfos, &num_mapinfos);
-  g_assert (res == 0);
-
-  for (i = 0; i != num_mapinfos; i++)
-  {
-    start = GSIZE_TO_POINTER (mapinfos[i].vaddr & 0xffffffff);
-    end = start + mapinfos[i].size;
-
-    if (start > address)
-      break;
-    else if (address >= start && address + n - 1 < end)
-    {
-      success = TRUE;
-      *size = 1;
-
-      *prot = _gum_page_protection_from_posix (mapinfos[i].flags);
-      break;
-    }
-  }
-
-  g_free (mapinfos);
-  close (fd);
+  success = gum_memory_query_region (address, &range, prot);
+  *size = success ? 1 : 0;
+  if (!success)
+    *prot = GUM_PAGE_NO_ACCESS;
 
   return success;
 }

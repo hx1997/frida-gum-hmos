@@ -1,5 +1,5 @@
 /*
- * Copyright (C) 2025 Ole André Vadla Ravnås <oleavr@nowsecure.com>
+ * Copyright (C) 2025-2026 Ole André Vadla Ravnås <oleavr@nowsecure.com>
  *
  * Licence: wxWindows Library Licence, Version 3.1
  */
@@ -40,6 +40,7 @@ _gum_thread_registry_activate (GumThreadRegistry * self)
 {
   GumLinuxPThreadIter iter;
   pthread_t thread;
+  GumAttachOptions options = { .ignorability = GUM_INVOCATION_UNIGNORABLE };
 
   gum_registry = self;
   gum_pthread = gum_linux_query_pthread_spec ();
@@ -60,18 +61,18 @@ _gum_thread_registry_activate (GumThreadRegistry * self)
   gum_linux_lock_pthread_list (gum_pthread);
 
   gum_interceptor_attach (gum_thread_interceptor, gum_pthread->start_impl,
-      gum_start_handler, NULL, GUM_ATTACH_FLAGS_UNIGNORABLE);
+      gum_start_handler, &options);
   if (gum_pthread->start_c11_impl != NULL)
   {
     gum_interceptor_attach (gum_thread_interceptor, gum_pthread->start_c11_impl,
-        gum_start_handler, NULL, GUM_ATTACH_FLAGS_UNIGNORABLE);
+        gum_start_handler, &options);
   }
   gum_interceptor_attach (gum_thread_interceptor, gum_pthread->terminate_impl,
-      gum_terminate_handler, NULL, GUM_ATTACH_FLAGS_UNIGNORABLE);
+      gum_terminate_handler, &options);
   if (gum_pthread->set_name != NULL)
   {
     gum_interceptor_attach (gum_thread_interceptor, gum_pthread->set_name,
-        gum_rename_handler, NULL, GUM_ATTACH_FLAGS_UNIGNORABLE);
+        gum_rename_handler, &options);
   }
 
   gum_interceptor_end_transaction (gum_thread_interceptor);
@@ -84,7 +85,7 @@ _gum_thread_registry_activate (GumThreadRegistry * self)
 
     gum_compute_thread_details_from_pthread (thread, gum_pthread, &t, &storage);
 
-    _gum_thread_registry_register (self, &t);
+    gum_thread_registry_register (self, &t);
 
     g_free (storage);
   }
@@ -104,12 +105,26 @@ _gum_thread_registry_deactivate (GumThreadRegistry * self)
 
   for (i = 0; i != G_N_ELEMENTS (handlers); i++)
   {
+    if (*handlers[i] != NULL)
+      gum_interceptor_detach (gum_thread_interceptor, *handlers[i]);
+  }
+
+  for (i = 0; i != G_N_ELEMENTS (handlers); i++)
+  {
+    if (*handlers[i] == NULL)
+      continue;
+
+    while (!gum_interceptor_flush_listener (gum_thread_interceptor,
+          *handlers[i]))
+      g_thread_yield ();
+  }
+
+  for (i = 0; i != G_N_ELEMENTS (handlers); i++)
+  {
     GumInvocationListener ** handler = handlers[i];
 
     if (*handler != NULL)
     {
-      gum_interceptor_detach (gum_thread_interceptor, *handler);
-
       g_object_unref (*handler);
       *handler = NULL;
     }
@@ -129,7 +144,7 @@ gum_thread_registry_on_pthread_start (GumInvocationContext * ic,
   gum_compute_thread_details_from_pthread (pthread_self (), gum_pthread,
       &thread, &storage);
 
-  _gum_thread_registry_register (registry, &thread);
+  gum_thread_registry_register (registry, &thread);
 
   g_free (storage);
 }
@@ -140,7 +155,7 @@ gum_thread_registry_on_pthread_terminate (GumInvocationContext * ic,
 {
   GumThreadRegistry * registry = user_data;
 
-  _gum_thread_registry_unregister (registry,
+  gum_thread_registry_unregister (registry,
       gum_process_get_current_thread_id ());
 }
 
@@ -156,7 +171,7 @@ gum_thread_registry_on_pthread_setname (GumInvocationContext * ic,
       GUM_PTHREAD_FROM_PTR (gum_invocation_context_get_nth_argument (ic, 0));
   name = gum_invocation_context_get_nth_argument (ic, 1);
 
-  _gum_thread_registry_rename (registry,
+  gum_thread_registry_rename (registry,
       gum_linux_query_pthread_tid (pthread, gum_pthread), name);
 }
 

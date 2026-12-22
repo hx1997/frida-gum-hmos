@@ -1,10 +1,11 @@
 /*
- * Copyright (C) 2015-2020 Ole André Vadla Ravnås <oleavr@nowsecure.com>
+ * Copyright (C) 2015-2026 Ole André Vadla Ravnås <oleavr@nowsecure.com>
  * Copyright (C) 2020 Marcus Mengs <mame8282@googlemail.com>
  *
  * Licence: wxWindows Library Licence, Version 3.1
  */
 
+#include "gumdefs.h"
 #include "gumffi.h"
 
 #include <stdint.h>
@@ -94,11 +95,12 @@ static const GumFFITypeMapping gum_ffi_type_mappings[] =
 
 static const GumFFIABIMapping gum_ffi_abi_mappings[] =
 {
-  { "default", FFI_DEFAULT_ABI },
+  { "default", GUM_DEFAULT_FFI_ABI },
 #if defined (X86_WIN64)
   { "win64", FFI_WIN64 },
 #elif defined (X86_ANY) && GLIB_SIZEOF_VOID_P == 8
   { "unix64", FFI_UNIX64 },
+  { "win64", FFI_EFI64 },
 #elif defined (X86_ANY) && GLIB_SIZEOF_VOID_P == 4
   { "sysv", FFI_SYSV },
   { "stdcall", FFI_STDCALL },
@@ -115,101 +117,16 @@ static const GumFFIABIMapping gum_ffi_abi_mappings[] =
 #endif
 };
 
-void
-gum_ffi_arg_to_ret (const ffi_type * type,
-                    GumFFIArg * arg,
-                    GumFFIRet * ret)
+GumFFIArg *
+gum_ffi_ret_value (const ffi_type * type,
+                   gpointer ret)
 {
-  if (type == &ffi_type_void)
-  {
-    ret->v_pointer = arg->v_pointer;
-  }
-  else if (type == &ffi_type_pointer)
-  {
-    ret->v_pointer = arg->v_pointer;
-  }
-  else if (type == &ffi_type_sint8)
-  {
-    ret->v_sint8 = arg->v_sint8;
-  }
-  else if (type == &ffi_type_uint8)
-  {
-    ret->v_uint8 = arg->v_uint8;
-  }
-  else if (type == &ffi_type_sint16)
-  {
-    ret->v_sint16 = arg->v_sint16;
-  }
-  else if (type == &ffi_type_uint16)
-  {
-    ret->v_uint16 = arg->v_uint16;
-  }
-  else if (type == &ffi_type_sint32)
-  {
-    ret->v_sint32 = arg->v_sint32;
-  }
-  else if (type == &ffi_type_uint32)
-  {
-    ret->v_uint32 = arg->v_uint32;
-  }
-  else if (type == &ffi_type_sint64)
-  {
-    ret->v_sint64 = arg->v_sint64;
-  }
-  else if (type == &ffi_type_uint64)
-  {
-    ret->v_uint64 = arg->v_uint64;
-  }
-  else if (type == &gum_ffi_type_size_t)
-  {
-    switch (type->size)
-    {
-      case 8:
-        ret->v_uint64 = arg->v_uint64;
-        break;
-      case 4:
-        ret->v_uint32 = arg->v_uint32;
-        break;
-      case 2:
-        ret->v_uint16 = arg->v_uint16;
-        break;
-      default:
-        g_assert_not_reached ();
-    }
-  }
-  else if (type == &gum_ffi_type_ssize_t)
-  {
-    switch (type->size)
-    {
-      case 8:
-        ret->v_sint64 = arg->v_sint64;
-        break;
-      case 4:
-        ret->v_sint32 = arg->v_sint32;
-        break;
-      case 2:
-        ret->v_sint16 = arg->v_sint16;
-        break;
-      default:
-        g_assert_not_reached ();
-    }
-  }
-  else if (type == &ffi_type_float)
-  {
-    ret->v_float = arg->v_float;
-  }
-  else if (type == &ffi_type_double)
-  {
-    ret->v_double = arg->v_double;
-  }
-  else if (type->type == FFI_TYPE_STRUCT)
-  {
-    g_assert_not_reached ();
-  }
-  else
-  {
-    g_assert_not_reached ();
-  }
+#if G_BYTE_ORDER == G_BIG_ENDIAN
+  if (type->type != FFI_TYPE_STRUCT && type->size < sizeof (ffi_arg))
+    return (GumFFIArg *) ((guint8 *) ret + sizeof (ffi_arg) - type->size);
+#endif
+
+  return ret;
 }
 
 gboolean

@@ -1,5 +1,6 @@
 /*
- * Copyright (C) 2025 Ole André Vadla Ravnås <oleavr@nowsecure.com>
+ * Copyright (C) 2025-2026 Ole André Vadla Ravnås <oleavr@nowsecure.com>
+ * Copyright (C) 2026 Håvard Sørbø <havard@hsorbo.no>
  *
  * Licence: wxWindows Library Licence, Version 3.1
  */
@@ -7,93 +8,115 @@
 #include "gummoduleregistry-priv.h"
 
 #include "gummodule-windows.h"
+#include "gumprocess-priv.h"
 #include "gum/guminterceptor.h"
 
 #include <psapi.h>
+#include <winternl.h>
 
-typedef struct _GumLdrLoadDllInvocation GumLdrLoadDllInvocation;
-typedef struct _GumLdrUnloadDllInvocation GumLdrUnloadDllInvocation;
+#define GUM_DLL_NOTIFICATION_REASON_LOADED 1
+#define GUM_DLL_NOTIFICATION_REASON_UNLOADED 2
 
-struct _GumLdrLoadDllInvocation
+typedef struct _GumDllNotificationData GumDllNotificationData;
+typedef void (CALLBACK * GumDllNotificationFunc) (ULONG reason,
+    const GumDllNotificationData * data, PVOID context);
+typedef NTSTATUS (NTAPI * GumLdrRegisterDllNotificationFunc) (ULONG flags,
+    GumDllNotificationFunc func, PVOID context, PVOID * cookie);
+typedef NTSTATUS (NTAPI * GumLdrUnregisterDllNotificationFunc) (PVOID cookie);
+
+struct _GumDllNotificationData
 {
-  HMODULE * module_handle;
+  ULONG flags;
+  PCUNICODE_STRING full_dll_name;
+  PCUNICODE_STRING base_dll_name;
+  PVOID dll_base;
+  ULONG size_of_image;
 };
 
-struct _GumLdrUnloadDllInvocation
-{
-  HMODULE module_handle;
-};
-
-static void gum_register_existing_modules (GumModuleRegistry * registry);
+static void gum_subscribe_to_loader (GumModuleRegistry * registry);
+static void gum_unsubscribe_from_loader (void);
+static void CALLBACK gum_module_registry_on_dll_notification (ULONG reason,
+    const GumDllNotificationData * data, PVOID context);
 static void gum_hook_loader (GumModuleRegistry * registry);
 static void gum_unhook_loader (void);
-static void gum_module_registry_load_dll_on_enter (GumInvocationContext * ic,
+static void gum_module_registry_on_loader_leave (GumInvocationContext * ic,
     gpointer user_data);
-static void gum_module_registry_load_dll_on_leave (GumInvocationContext * ic,
-    gpointer user_data);
-static void gum_module_registry_unload_dll_on_enter (GumInvocationContext * ic,
-    gpointer user_data);
-static void gum_module_registry_unload_dll_on_leave (GumInvocationContext * ic,
-    gpointer user_data);
+static void gum_module_registry_synchronize_modules (
+    GumModuleRegistry * registry);
+static GPtrArray * gum_snapshot_loaded_modules (void);
+static void gum_module_registry_add_module (GumModuleRegistry * registry,
+    HMODULE handle);
+static void gum_module_registry_remove_module (GumModuleRegistry * registry,
+    HMODULE handle);
 
 static GHashTable * gum_current_modules;
 
+static gpointer gum_loader_subscription;
+
 static GumInterceptor * gum_ldr_interceptor;
-static GumInvocationListener * gum_load_handler;
-static GumInvocationListener * gum_unload_handler;
+static GumInvocationListener * gum_loader_handler;
 
 void
 _gum_module_registry_activate (GumModuleRegistry * self)
 {
   gum_current_modules = g_hash_table_new (NULL, NULL);
 
+  gum_subscribe_to_loader (self);
   gum_hook_loader (self);
-  gum_register_existing_modules (self);
+  gum_module_registry_synchronize_modules (self);
 }
 
 void
 _gum_module_registry_deactivate (GumModuleRegistry * self)
 {
+  if (gum_loader_subscription != NULL)
+    gum_unsubscribe_from_loader ();
   gum_unhook_loader ();
 
   g_clear_pointer (&gum_current_modules, g_hash_table_unref);
 }
 
 static void
-gum_register_existing_modules (GumModuleRegistry * registry)
+gum_subscribe_to_loader (GumModuleRegistry * registry)
 {
-  HANDLE this_process;
-  HMODULE first_module;
-  DWORD modules_size = 0;
-  HMODULE * modules = NULL;
-  guint mod_idx;
+  GumLdrRegisterDllNotificationFunc register_impl;
 
-  this_process = GetCurrentProcess ();
+  register_impl = (GumLdrRegisterDllNotificationFunc) GetProcAddress (
+      GetModuleHandleW (L"ntdll.dll"), "LdrRegisterDllNotification");
+  if (register_impl == NULL)
+    return;
 
-  if (!EnumProcessModules (this_process, &first_module, sizeof (first_module),
-      &modules_size))
-    goto beach;
+  register_impl (0, gum_module_registry_on_dll_notification, registry,
+      &gum_loader_subscription);
+}
 
-  modules = g_malloc (modules_size);
+static void
+gum_unsubscribe_from_loader (void)
+{
+  GumLdrUnregisterDllNotificationFunc unregister_impl;
 
-  if (!EnumProcessModules (this_process, modules, modules_size, &modules_size))
-    goto beach;
+  unregister_impl = (GumLdrUnregisterDllNotificationFunc) GetProcAddress (
+      GetModuleHandleW (L"ntdll.dll"), "LdrUnregisterDllNotification");
 
-  for (mod_idx = 0; mod_idx != modules_size / sizeof (HMODULE); mod_idx++)
-  {
-    GumNativeModule * module;
+  unregister_impl (gum_loader_subscription);
+  gum_loader_subscription = NULL;
+}
 
-    g_hash_table_add (gum_current_modules, modules[mod_idx]);
+static void CALLBACK
+gum_module_registry_on_dll_notification (ULONG reason,
+                                         const GumDllNotificationData * data,
+                                         PVOID context)
+{
+  GumModuleRegistry * registry = context;
+  HMODULE handle = data->dll_base;
 
-    module = _gum_native_module_make (modules[mod_idx]);
+  if (_gum_windows_is_process_terminating ())
+    return;
 
-    _gum_module_registry_register (registry, GUM_MODULE (module));
-
-    g_object_unref (module);
-  }
-
-beach:
-  g_free (modules);
+  if (reason == GUM_DLL_NOTIFICATION_REASON_LOADED)
+    gum_module_registry_add_module (registry, handle);
+  else
+    gum_module_registry_remove_module (registry, handle);
 }
 
 static void
@@ -101,6 +124,7 @@ gum_hook_loader (GumModuleRegistry * registry)
 {
   HMODULE ntdll;
   gpointer load_impl, unload_impl;
+  GumAttachOptions options = { .ignorability = GUM_INVOCATION_UNIGNORABLE };
 
   ntdll = GetModuleHandleW (L"ntdll.dll");
   load_impl = GetProcAddress (ntdll, "LdrLoadDll");
@@ -109,119 +133,139 @@ gum_hook_loader (GumModuleRegistry * registry)
     g_error ("Unsupported Windows version; please file a bug");
 
   gum_ldr_interceptor = gum_interceptor_obtain ();
-  gum_load_handler = gum_make_call_listener (
-      gum_module_registry_load_dll_on_enter,
-      gum_module_registry_load_dll_on_leave,
-      registry, NULL);
-  gum_unload_handler = gum_make_call_listener (
-      gum_module_registry_unload_dll_on_enter,
-      gum_module_registry_unload_dll_on_leave,
-      registry, NULL);
+  gum_loader_handler = gum_make_call_listener (NULL,
+      gum_module_registry_on_loader_leave, registry, NULL);
 
   gum_interceptor_begin_transaction (gum_ldr_interceptor);
-  gum_interceptor_attach (gum_ldr_interceptor, load_impl, gum_load_handler,
-      NULL, GUM_ATTACH_FLAGS_UNIGNORABLE);
-  gum_interceptor_attach (gum_ldr_interceptor, unload_impl, gum_unload_handler,
-      NULL, GUM_ATTACH_FLAGS_UNIGNORABLE);
+  gum_interceptor_attach (gum_ldr_interceptor, load_impl, gum_loader_handler,
+      &options);
+  gum_interceptor_attach (gum_ldr_interceptor, unload_impl, gum_loader_handler,
+      &options);
   gum_interceptor_end_transaction (gum_ldr_interceptor);
 }
 
 static void
 gum_unhook_loader (void)
 {
-  if (gum_load_handler == NULL)
-    return;
+  gum_interceptor_detach (gum_ldr_interceptor, gum_loader_handler);
 
-  gum_interceptor_begin_transaction (gum_ldr_interceptor);
-  gum_interceptor_detach (gum_ldr_interceptor, gum_unload_handler);
-  gum_interceptor_detach (gum_ldr_interceptor, gum_load_handler);
-  gum_interceptor_end_transaction (gum_ldr_interceptor);
-
-  g_object_unref (gum_unload_handler);
-  g_object_unref (gum_load_handler);
+  g_object_unref (gum_loader_handler);
   g_object_unref (gum_ldr_interceptor);
-  gum_unload_handler = NULL;
-  gum_load_handler = NULL;
+  gum_loader_handler = NULL;
   gum_ldr_interceptor = NULL;
 }
 
 static void
-gum_module_registry_load_dll_on_enter (GumInvocationContext * ic,
-                                       gpointer user_data)
+gum_module_registry_on_loader_leave (GumInvocationContext * ic,
+                                     gpointer user_data)
 {
-  GumLdrLoadDllInvocation * invocation =
-      GUM_IC_GET_INVOCATION_DATA (ic, GumLdrLoadDllInvocation);
-  invocation->module_handle = gum_invocation_context_get_nth_argument (ic, 3);
+  gum_module_registry_synchronize_modules (user_data);
 }
 
 static void
-gum_module_registry_load_dll_on_leave (GumInvocationContext * ic,
-                                       gpointer user_data)
+gum_module_registry_synchronize_modules (GumModuleRegistry * registry)
 {
-  GumModuleRegistry * self = user_data;
-  NTSTATUS status;
-  GumLdrLoadDllInvocation * invocation;
-  HMODULE handle;
+  GPtrArray * handles;
+  GHashTable * modules;
+  guint i;
+  GHashTableIter iter;
+  gpointer handle;
+  GQueue removed = G_QUEUE_INIT;
 
-  status = GPOINTER_TO_SIZE (gum_invocation_context_get_return_value (ic));
-  if (status != 0)
-    return;
+  gum_module_registry_lock (registry);
 
-  invocation = GUM_IC_GET_INVOCATION_DATA (ic, GumLdrLoadDllInvocation);
+  handles = gum_snapshot_loaded_modules ();
+  if (handles == NULL)
+    goto beach;
 
-  handle = *invocation->module_handle;
+  modules = g_hash_table_new (NULL, NULL);
+  for (i = 0; i != handles->len; i++)
+    g_hash_table_add (modules, g_ptr_array_index (handles, i));
 
-  gum_module_registry_lock (self);
-
-  if (!g_hash_table_contains (gum_current_modules, handle))
+  g_hash_table_iter_init (&iter, gum_current_modules);
+  while (g_hash_table_iter_next (&iter, &handle, NULL))
   {
-    GumNativeModule * module;
-
-    g_hash_table_add (gum_current_modules, handle);
-
-    module = _gum_native_module_make (handle);
-
-    _gum_module_registry_register (self, GUM_MODULE (module));
-
-    g_object_unref (module);
+    if (!g_hash_table_contains (modules, handle))
+      g_queue_push_tail (&removed, handle);
   }
 
-  gum_module_registry_unlock (self);
+  while ((handle = g_queue_pop_head (&removed)) != NULL)
+    gum_module_registry_remove_module (registry, handle);
+
+  for (i = 0; i != handles->len; i++)
+    gum_module_registry_add_module (registry, g_ptr_array_index (handles, i));
+
+  g_hash_table_unref (modules);
+  g_ptr_array_unref (handles);
+
+beach:
+  gum_module_registry_unlock (registry);
 }
 
-static void
-gum_module_registry_unload_dll_on_enter (GumInvocationContext * ic,
-                                         gpointer user_data)
+static GPtrArray *
+gum_snapshot_loaded_modules (void)
 {
-  GumLdrUnloadDllInvocation * invocation =
-      GUM_IC_GET_INVOCATION_DATA (ic, GumLdrUnloadDllInvocation);
-  invocation->module_handle = gum_invocation_context_get_nth_argument (ic, 0);
-}
+  GPtrArray * modules;
+  HANDLE this_process;
+  DWORD needed;
 
-static void
-gum_module_registry_unload_dll_on_leave (GumInvocationContext * ic,
-                                         gpointer user_data)
-{
-  GumModuleRegistry * self = user_data;
-  GumLdrUnloadDllInvocation * invocation;
-  HMODULE handle;
+  modules = g_ptr_array_sized_new (1);
+  g_ptr_array_set_size (modules, 1);
 
-  invocation = GUM_IC_GET_INVOCATION_DATA (ic, GumLdrUnloadDllInvocation);
+  this_process = GetCurrentProcess ();
 
-  if (!GetModuleHandleExW (GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS |
-        GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
-        (LPCWSTR) invocation->module_handle,
-        &handle))
+  while (TRUE)
   {
-    gum_module_registry_lock (self);
+    if (!EnumProcessModules (this_process, (HMODULE *) modules->pdata,
+          modules->len * sizeof (HMODULE), &needed))
+      goto failure;
 
-    if (g_hash_table_contains (gum_current_modules, invocation->module_handle))
-    {
-      g_hash_table_remove (gum_current_modules, invocation->module_handle);
-      _gum_module_registry_unregister (self,
-          GUM_ADDRESS (invocation->module_handle));
-    }
+    if (needed <= modules->len * sizeof (HMODULE))
+      break;
 
-    gum_module_registry_unlock (self);
+    g_ptr_array_set_size (modules, needed / sizeof (HMODULE));
   }
+
+  g_ptr_array_set_size (modules, needed / sizeof (HMODULE));
+
+  return modules;
+
+failure:
+  {
+    g_ptr_array_unref (modules);
+    return NULL;
+  }
+}
+
+static void
+gum_module_registry_add_module (GumModuleRegistry * registry,
+                                HMODULE handle)
+{
+  GumNativeModule * module;
+
+  gum_module_registry_lock (registry);
+
+  if (g_hash_table_contains (gum_current_modules, handle))
+    goto beach;
+
+  g_hash_table_add (gum_current_modules, handle);
+
+  module = _gum_native_module_make (handle);
+  _gum_module_registry_register (registry, GUM_MODULE (module));
+  g_object_unref (module);
+
+beach:
+  gum_module_registry_unlock (registry);
+}
+
+static void
+gum_module_registry_remove_module (GumModuleRegistry * registry,
+                                   HMODULE handle)
+{
+  gum_module_registry_lock (registry);
+
+  if (g_hash_table_remove (gum_current_modules, handle))
+    _gum_module_registry_unregister (registry, GUM_ADDRESS (handle));
+
+  gum_module_registry_unlock (registry);
 }

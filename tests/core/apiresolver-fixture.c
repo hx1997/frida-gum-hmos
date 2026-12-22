@@ -1,11 +1,13 @@
 /*
  * Copyright (C) 2016-2024 Ole André Vadla Ravnås <oleavr@nowsecure.com>
+ * Copyright (C) 2026 Håvard Sørbø <havard@hsorbo.no>
  *
  * Licence: wxWindows Library Licence, Version 3.1
  */
 
 #include "gumapiresolver.h"
 
+#include "gumswiftapiresolver-priv.h"
 #include "testutil.h"
 #ifdef HAVE_DARWIN
 # include "backend-darwin/gumobjcapiresolver-priv.h"
@@ -15,6 +17,14 @@
 #endif
 
 #include <string.h>
+#ifdef HAVE_WINDOWS
+# include <windows.h>
+#else
+# include <dlfcn.h>
+#endif
+#ifdef HAVE_ELF
+# include <stdlib.h>
+#endif
 
 #define TESTCASE(NAME) \
     void test_api_resolver_ ## NAME ( \
@@ -55,4 +65,9 @@ static gboolean check_module_import (const GumApiDetails * details,
 static gboolean check_section (const GumApiDetails * details,
     gpointer user_data);
 static gboolean match_found_cb (const GumApiDetails * details,
+    gpointer user_data);
+static GHashTable * make_match_table (void);
+static gboolean collect_match (const GumApiDetails * details,
+    gpointer user_data);
+static gboolean resolve_method_impl (const GumApiDetails * details,
     gpointer user_data);

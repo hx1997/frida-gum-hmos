@@ -1,5 +1,5 @@
 /*
- * Copyright (C) 2010-2022 Ole André Vadla Ravnås <oleavr@nowsecure.com>
+ * Copyright (C) 2010-2026 Ole André Vadla Ravnås <oleavr@nowsecure.com>
  *
  * Licence: wxWindows Library Licence, Version 3.1
  */
@@ -8,6 +8,7 @@
 #define __GUM_SCRIPT_BACKEND_H__
 
 #include <gumjs/gumscript.h>
+#include <gumjs/gumscriptapi.h>
 #include <gumjs/gumscriptscheduler.h>
 
 G_BEGIN_DECLS
@@ -107,9 +108,6 @@ GUM_API void gum_script_backend_with_lock_held (GumScriptBackend * self,
 GUM_API gboolean gum_script_backend_is_locked (GumScriptBackend * self);
 
 GUM_API GumScriptScheduler * gum_script_backend_get_scheduler (void);
-
-GUM_API gchar * gum_script_backend_extract_inline_source_map (
-    const gchar * source);
 
 G_END_DECLS
 

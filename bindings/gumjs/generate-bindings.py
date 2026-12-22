@@ -1,21 +1,22 @@
 from __future__ import unicode_literals, print_function
-import codecs
-import os
+from pathlib import Path
 import re
 import sys
 
 
 def main(argv):
-    output_dir, source_dir = argv[1:]
+    output_dir, source_dir = [Path(p) for p in argv[1:]]
     generate_and_write_bindings(output_dir, source_dir)
 
-def generate_and_write_bindings(output_dir, source_dir):
+def generate_and_write_bindings(output_dir: Path, source_dir: Path):
     binding_params = [
         ("writer", { 'ignore': ['new', 'ref', 'unref', 'init', 'clear', 'reset',
                                 'set_target_cpu', 'set_target_abi', 'set_target_os',
                                 'cur', 'offset', 'flush', 'get_cpu_register_for_nth_argument'] }),
         ("relocator", { 'ignore': ['new', 'ref', 'unref', 'init', 'clear', 'reset',
-                                   'read_one', 'is_eob_instruction', 'eob', 'eoi', 'can_relocate'] }),
+                                   'read_one', 'is_eob_instruction', 'eob', 'eoi', 'can_relocate',
+                                   'can_relocate_within', 'set_scratch_regs',
+                                   'get_clobbered_regs'] }),
     ]
 
     flavor_combos = [
@@ -31,19 +32,16 @@ def generate_and_write_bindings(output_dir, source_dir):
 
     for name, options in binding_params:
         for filename, code in generate_umbrellas(name, flavor_combos).items():
-            with codecs.open(os.path.join(output_dir, filename), "w", 'utf-8') as f:
-                f.write(code)
+            (output_dir / filename).write_text(code, encoding='utf-8')
 
         for arch, flavor in flavor_combos:
-            api_header_path = os.path.join(source_dir, "arch-" + arch, "gum{0}{1}.h".format(flavor, name))
-            with codecs.open(api_header_path, "r", 'utf-8') as f:
-                api_header = f.read().replace("\r", "")
+            api_header_path = source_dir / f"arch-{arch}" / f"gum{flavor}{name}.h"
+            api_header = api_header_path.read_text(encoding='utf-8').replace("\r", "")
 
             bindings = generate_bindings(name, arch, flavor, api_header, options)
 
             for filename, code in bindings.code.items():
-                with codecs.open(os.path.join(output_dir, filename), "w", 'utf-8') as f:
-                    f.write(code)
+                (output_dir / filename).write_text(code, encoding='utf-8')
 
             tsds.update(bindings.tsds)
             docs.update(bindings.docs)
@@ -59,12 +57,10 @@ def generate_and_write_bindings(output_dir, source_dir):
             doc_sections.append(docs["{0}-enums.md".format(arch)])
 
     tsd_source = "\n\n".join(tsd_sections)
-    with codecs.open(os.path.join(output_dir, "api-types.d.ts"), "w", 'utf-8') as f:
-        f.write(tsd_source)
+    (output_dir / "api-types.d.ts").write_text(tsd_source, encoding='utf-8')
 
     api_reference = "\n\n".join(doc_sections)
-    with codecs.open(os.path.join(output_dir, "api-reference.md"), "w", 'utf-8') as f:
-        f.write(api_reference)
+    (output_dir / "api-reference.md").write_text(api_reference, encoding='utf-8')
 
 def generate_umbrellas(name, flavor_combos):
     umbrellas = {}
@@ -278,11 +274,10 @@ def generate_quick_wrapper_code(component, api):
                         value=arg.name,
                         value_raw=arg.name_raw))
                 else:
-                    lines.append("  if (!gum_parse_{arch}_{type} (ctx, {value_raw}, &{value}))\n    goto propagate_exception;".format(
+                    lines.append("  if (!_gum_parse_{parser} (ctx, {value_raw}, &{value}))\n    goto propagate_exception;".format(
                         value=arg.name,
                         value_raw=arg.name_raw,
-                        arch=component.arch,
-                        type=arg.type_converter))
+                        parser=parser_name_for_converter(component.arch, arg.type_converter)))
 
         if is_put_array:
             lines.extend(generate_quick_parse_array_elements(array_item_type, array_item_parse_logic).split("\n"))
@@ -295,6 +290,8 @@ def generate_quick_wrapper_code(component, api):
         for arg in args:
             if arg.type_converter == "bytes":
                 arglist.extend([arg.name, arg.name + "_size"])
+            elif arg.passed_by_reference:
+                arglist.append("&" + arg.name)
             else:
                 arglist.append(arg.name)
         if is_put_array:
@@ -355,6 +352,13 @@ def generate_quick_wrapper_code(component, api):
                     "  {",
                     "    return JS_NULL;",
                     "  }",
+                ])
+            elif method.return_type in INVALID_REGISTER_VALUES:
+                lines.extend([
+                    "  if (result == {0})".format(INVALID_REGISTER_VALUES[method.return_type]),
+                    "    return JS_NULL;",
+                    "",
+                    "  return JS_NewString (ctx, cs_reg_name (self->impl->capstone, result));",
                 ])
             else:
                 raise ValueError("Unsupported return type: {0}".format(method.return_type))
@@ -455,7 +459,7 @@ def generate_quick_parse_call_arg_array_element(component):
       if (element_str == NULL)
         goto propagate_exception;
 
-      if (!gum_parse_{arch}_register (ctx, element_str, &r))
+      if (!_gum_parse_{arch}_register (ctx, element_str, &r))
         goto propagate_exception;
 
       item->type = GUM_ARG_REGISTER;
@@ -487,7 +491,7 @@ def generate_quick_parse_register_array_element(component):
       if (element_str == NULL)
         goto propagate_exception;
 
-      if (!gum_parse_{arch}_register (ctx, element_str, &reg))
+      if (!_gum_parse_{arch}_register (ctx, element_str, &reg))
         goto propagate_exception;
 
       *item = reg;
@@ -531,7 +535,7 @@ G_GNUC_INTERNAL void _gum_quick_{flavor}_{name}_finalize ({wrapper_struct_name} 
 G_GNUC_INTERNAL void _gum_quick_{flavor}_{name}_gc_mark (JSRuntime * rt, JSValueConst val, JS_MarkFunc * mark_func);
 G_GNUC_INTERNAL void _gum_quick_{flavor}_{name}_reset ({wrapper_struct_name} * self, {impl_struct_name} * impl);
 """
-    return template.format(**params)
+    return template.format(**params) + generate_quick_enum_parser_declarations(component)
 
 def generate_quick_init_code(component):
     return """\
@@ -1210,13 +1214,11 @@ def generate_quick_enum_parser(name, type, prefix, values):
         'type': type,
     }
 
-    decls = [
-        "static gboolean gum_parse_{name} (JSContext * ctx, const gchar * name, {type} * {result_identifier});".format(**params)
-    ] + common_decls
+    decls = common_decls
 
     code = """\
-static gboolean
-gum_parse_{name} (
+gboolean
+_gum_parse_{name} (
     JSContext * ctx,
     const gchar * name,
     {type} * {result_identifier})
@@ -1319,11 +1321,10 @@ def generate_v8_wrapper_code(component, api):
                 else:
                     lines.extend([
                         "  {0} {1};".format(arg.type, arg.name),
-                        "  if (!gum_parse_{arch}_{type} (isolate, {value_raw}, &{value}))".format(
+                        "  if (!_gum_parse_{parser} (isolate, {value_raw}, &{value}))".format(
                             value=arg.name,
                             value_raw=arg.name_raw_for_cpp(),
-                            arch=component.arch,
-                            type=arg.type_converter_for_cpp()),
+                            parser=parser_name_for_converter(component.arch, arg.type_converter_for_cpp())),
                         "    return;",
                     ])
 
@@ -1338,6 +1339,8 @@ def generate_v8_wrapper_code(component, api):
         for arg in args:
             if arg.type_converter_for_cpp() == "bytes":
                 arglist.extend([arg.name, arg.name + "_size"])
+            elif arg.passed_by_reference:
+                arglist.append("&" + arg.name)
             else:
                 arglist.append(arg.name)
         if is_put_array:
@@ -1386,6 +1389,18 @@ def generate_v8_wrapper_code(component, api):
                     "  else",
                     "  {",
                     "    info.GetReturnValue ().SetNull ();"
+                    "  }",
+                ])
+            elif method.return_type in INVALID_REGISTER_VALUES:
+                lines.extend([
+                    "  if (result != {0})".format(INVALID_REGISTER_VALUES[method.return_type]),
+                    "  {",
+                    "    info.GetReturnValue ().Set (_gum_v8_string_new_ascii (isolate,",
+                    "        cs_reg_name (self->impl->capstone, result)));",
+                    "  }",
+                    "  else",
+                    "  {",
+                    "    info.GetReturnValue ().SetNull ();",
                     "  }",
                 ])
             else:
@@ -1453,7 +1468,7 @@ def generate_v8_parse_call_arg_array_element(component, api):
 
       String::Utf8Value value_as_utf8 (isolate, value);
       {native_register_type} value_as_reg;
-      if (!gum_parse_{arch}_register (isolate, *value_as_utf8, &value_as_reg))
+      if (!_gum_parse_{arch}_register (isolate, *value_as_utf8, &value_as_reg))
         return;
       item->value.reg = value_as_reg;
     }}
@@ -1478,7 +1493,7 @@ def generate_v8_parse_register_array_element(component, api):
 
     String::Utf8Value value_as_utf8 (isolate, value);
     {native_register_type} value_as_reg;
-    if (!gum_parse_{arch}_register (isolate, *value_as_utf8, &value_as_reg))
+    if (!_gum_parse_{arch}_register (isolate, *value_as_utf8, &value_as_reg))
       return;
 
     *item = value_as_reg;""".format(arch=component.arch, native_register_type=api.native_register_type)
@@ -1516,7 +1531,7 @@ G_GNUC_INTERNAL void _{wrapper_function_prefix}_release_persistent ({wrapper_str
 G_GNUC_INTERNAL void _{wrapper_function_prefix}_init ({wrapper_struct_name} * self, {module_struct_name} * module);
 G_GNUC_INTERNAL void _{wrapper_function_prefix}_finalize ({wrapper_struct_name} * self);
 G_GNUC_INTERNAL void _{wrapper_function_prefix}_reset ({wrapper_struct_name} * self, {impl_struct_name} * impl);"""
-    return template.format(**params)
+    return template.format(**params) + generate_v8_enum_parser_declarations(component)
 
 def generate_v8_init_code(component):
     return """\
@@ -1577,7 +1592,8 @@ _gum_v8_{flavor}_writer_get (
   }}
 
   auto wrapper = ({wrapper_struct_name} *)
-      value.As<Object> ()->GetAlignedPointerFromInternalField (0);
+      value.As<Object> ()->GetAlignedPointerFromInternalField (0,
+          kEmbedderDataTypeTagDefault);
   if (!{wrapper_function_prefix}_check (wrapper, isolate))
     return FALSE;
 
@@ -1596,7 +1612,8 @@ _{wrapper_function_prefix}_new_persistent (GumV8CodeWriter * module)
   auto writer_class = Local<FunctionTemplate>::New (isolate,
       *module->{flavor}_writer);
 
-  auto writer_value = External::New (isolate, writer);
+  auto writer_value = External::New (isolate, writer,
+      kExternalPointerTypeTagDefault);
   Local<Value> argv[] = {{ writer_value }};
 
   auto object = writer_class->GetFunction (context).ToLocalChecked ()
@@ -1722,7 +1739,8 @@ GUMJS_DEFINE_CONSTRUCTOR ({gumjs_function_prefix}_construct)
 
   if (info.Length () == 1 && info[0]->IsExternal ())
   {{
-    writer = ({wrapper_struct_name} *) info[0].As<External> ()->Value ();
+    writer = ({wrapper_struct_name} *) info[0].As<External> ()->Value (
+        kExternalPointerTypeTagDefault);
   }}
   else
   {{
@@ -1744,7 +1762,8 @@ GUMJS_DEFINE_CONSTRUCTOR ({gumjs_function_prefix}_construct)
       writer->impl->pc = pc;
   }}
 
-  wrapper->SetAlignedPointerInInternalField (0, writer);
+  wrapper->SetAlignedPointerInInternalField (0, writer,
+      kEmbedderDataTypeTagDefault);
 }}
 
 GUMJS_DEFINE_CLASS_METHOD ({gumjs_function_prefix}_reset, {wrapper_struct_name})
@@ -1921,7 +1940,8 @@ _gum_v8_{flavor}_relocator_get (
   }}
 
   auto relocator_wrapper = ({wrapper_struct_name} *)
-      value.As<Object> ()->GetAlignedPointerFromInternalField (0);
+      value.As<Object> ()->GetAlignedPointerFromInternalField (0,
+          kEmbedderDataTypeTagDefault);
   if (!{wrapper_function_prefix}_check (relocator_wrapper, isolate))
     return FALSE;
 
@@ -1940,7 +1960,8 @@ _{wrapper_function_prefix}_new_persistent (GumV8CodeRelocator * module)
   auto relocator_class = Local<FunctionTemplate>::New (isolate,
       *module->{flavor}_relocator);
 
-  auto relocator_value = External::New (isolate, relocator);
+  auto relocator_value = External::New (isolate, relocator,
+      kExternalPointerTypeTagDefault);
   Local<Value> argv[] = {{ relocator_value }};
 
   auto object = relocator_class->GetFunction (context).ToLocalChecked ()
@@ -2065,7 +2086,8 @@ GUMJS_DEFINE_CONSTRUCTOR ({gumjs_function_prefix}_construct)
 
   if (info.Length () == 1 && info[0]->IsExternal ())
   {{
-    relocator = ({wrapper_struct_name} *) info[0].As<External> ()->Value ();
+    relocator = ({wrapper_struct_name} *) info[0].As<External> ()->Value (
+        kExternalPointerTypeTagDefault);
   }}
   else
   {{
@@ -2082,7 +2104,8 @@ GUMJS_DEFINE_CONSTRUCTOR ({gumjs_function_prefix}_construct)
     relocator->impl = {impl_function_prefix}_new (input_code, writer);
   }}
 
-  wrapper->SetAlignedPointerInInternalField (0, relocator);
+  wrapper->SetAlignedPointerInInternalField (0, relocator,
+      kEmbedderDataTypeTagDefault);
 }}
 
 GUMJS_DEFINE_CLASS_METHOD ({gumjs_function_prefix}_reset, {wrapper_struct_name})
@@ -2199,13 +2222,11 @@ def generate_v8_enum_parser(name, type, prefix, values):
         'type': type,
     }
 
-    decls = [
-        "static gboolean gum_parse_{name} (Isolate * isolate, const std::string & name, {type} * value);".format(**params)
-    ] + common_decls
+    decls = common_decls
 
     code = """\
-static gboolean
-gum_parse_{name} (
+gboolean
+_gum_parse_{name} (
     Isolate * isolate,
     const std::string & name,
     {type} * value)
@@ -2242,6 +2263,7 @@ writer_enums = {
         ("x86_instruction_id", "x86_insn", "X86_INS_", [
             "jo", "jno", "jb", "jae", "je", "jne", "jbe", "ja", "js", "jns",
             "jp", "jnp", "jl", "jge", "jle", "jg", "jcxz", "jecxz", "jrcxz",
+            "loopne", "loope", "loop",
         ]),
         ("x86_branch_hint", "GumBranchHint", "GUM_", [
             "no-hint", "likely", "unlikely",
@@ -2311,6 +2333,9 @@ writer_enums = {
         ("arm64_index_mode", "GumArm64IndexMode", "GUM_INDEX_", [
             "post-adjust", "signed-offset", "pre-adjust",
         ]),
+        ("relocation_scenario", "GumRelocationScenario", "GUM_SCENARIO_", [
+            "offline", "online",
+        ]),
     ],
     "mips": [
         ("mips_register", "mips_reg", "MIPS_REG_", [
@@ -2340,6 +2365,22 @@ def generate_conversion_methods(component, generate_parser):
             code += c
 
     return (decls, code)
+
+def generate_quick_enum_parser_declarations(component):
+    if component.name != "writer":
+        return ""
+    return "".join(
+        "\nG_GNUC_INTERNAL gboolean _gum_parse_{name} (JSContext * ctx, const gchar * name, {type} * value);".format(name=name, type=type)
+        for name, type, prefix, values in writer_enums[component.flavor]
+    )
+
+def generate_v8_enum_parser_declarations(component):
+    if component.name != "writer":
+        return ""
+    return "".join(
+        "\nG_GNUC_INTERNAL gboolean _gum_parse_{name} (v8::Isolate * isolate, const std::string & name, {type} * value);".format(name=name, type=type)
+        for name, type, prefix, values in writer_enums[component.flavor]
+    )
 
 def generate_enum_parser(name, type, prefix, values):
     decls = [
@@ -2561,12 +2602,21 @@ def generate_class_type_definitions(name, arch, flavor, api):
                 description = "Puts a raw instruction"
             elif method.name == "put_instruction_wide":
                 description = "Puts a raw Thumb-2 instruction"
+            elif method.name == "put_arm_instruction":
+                description = "Puts a raw ARM instruction, for code entered in ARM state"
             elif method.name == "put_u8":
                 description = "Puts a uint8"
             elif method.name == "put_s8":
                 description = "Puts an int8"
             elif method.name == "put_bytes":
                 description = "Puts raw data"
+            elif arch == "arm64" and method.name == "put_jmp_reg":
+                description = """Puts code needed for jumping to the address in `reg`, emitting RET
+     * rather than BR so a BTI-guarded target needs no landing pad. Emits
+     * BR on arm64e, which doesn't guard pages this way"""
+            elif arch == "arm64" and method.name == "put_jmp_reg_no_auth":
+                description = """Like `putJmpReg()`, but expecting a raw pointer without any
+     * authentication bits"""
             elif method.name.endswith("no_auth"):
                 opcode = method.name.split("_")[1].upper()
                 description = """Puts {0} instruction expecting a raw pointer without
@@ -2611,8 +2661,28 @@ def generate_class_type_definitions(name, arch, flavor, api):
             description = """Commits the first pending reference to the given label, returning
      * `true` on success. Returns `false` if the given label hasn't been
      * defined yet, or there are no more pending references to it"""
+        elif method.name == "commit_literals":
+            description = """Commits pending literals right here, behind a branch
+     * that skips over them. Does nothing if no literals are pending"""
         elif method.name == "sign":
             description = "Signs the given pointer value"
+        elif method.name == "set_scratch_reg":
+            description = """Sets the register that exits from the relocated code may use when
+     * it is still untouched by the relocated instructions"""
+        elif method.name == "set_scratch_spill_slot":
+            description = """Sets the memory location used to spill the scratch register when
+     * relocating RIP-relative memory operands, instead of pushing it onto the
+     * stack. PUSH instructions still push it"""
+        elif method.name == "set_code_range":
+            description = """Sets the range of code that register liveness analysis may look
+     * at. Branches leaving it are assumed to clobber X16 and X17"""
+        elif method.name == "read_until_resumable":
+            description = """Reads further until a scratch register is available for jumping
+     * back to the input code, or the end of input is reached. Returns
+     * `false` if neither happens"""
+        elif method.name == "pick_exit_reg":
+            description = """Picks a register that an exit branching to `target` may use, or
+     * `null` if none is known to be free"""
 
         p = {}
         p.update(params)
@@ -2830,12 +2900,21 @@ def generate_class_api_reference(name, arch, flavor, api):
                 description = "put a raw instruction as a JavaScript Number"
             elif method.name == "put_instruction_wide":
                 description = "put a raw Thumb-2 instruction from\n    two JavaScript Number values"
+            elif method.name == "put_arm_instruction":
+                description = "put a raw ARM instruction, for code entered\n    in ARM state, as a JavaScript Number"
             elif method.name == "put_u8":
                 description = "put a uint8"
             elif method.name == "put_s8":
                 description = "put an int8"
             elif method.name == "put_bytes":
                 description = "put raw data from the provided ArrayBuffer"
+            elif arch == "arm64" and method.name == "put_jmp_reg":
+                description = """put code needed for jumping to the address in
+    `reg`, emitting RET rather than BR so a BTI-guarded target needs no landing
+    pad. Emits BR on arm64e, which doesn't guard pages this way."""
+            elif arch == "arm64" and method.name == "put_jmp_reg_no_auth":
+                description = """like `putJmpReg()`, but expecting a raw pointer
+    without any authentication bits"""
             elif method.name.endswith("no_auth"):
                 opcode = method.name.split("_")[1].upper()
                 description = """put {0} instruction expecting a raw pointer
@@ -2880,8 +2959,29 @@ def generate_class_api_reference(name, arch, flavor, api):
             description = """commit the first pending reference to the given label,
     returning `true` on success. Returns `false` if the given label hasn't been
     defined yet, or there are no more pending references to it."""
+        elif method.name == "commit_literals":
+            description = """commit pending literals right here, behind a
+    branch that skips over them. Does nothing if no literals are pending."""
         elif method.name == "sign":
             description = "sign the given pointer value"
+        elif method.name == "set_scratch_reg":
+            description = """set the register that exits from the relocated code
+    may use when it is still untouched by the relocated instructions"""
+        elif method.name == "set_scratch_spill_slot":
+            description = """set the memory location used to spill the scratch register when
+    relocating RIP-relative memory operands, instead of pushing it onto the
+    stack. PUSH instructions still push it"""
+        elif method.name == "set_code_range":
+            description = """set the range of code that register liveness
+    analysis may look at. Branches leaving it are assumed to clobber X16 and
+    X17."""
+        elif method.name == "read_until_resumable":
+            description = """read further until a scratch register is
+    available for jumping back to the input code, or the end of input is
+    reached. Returns `false` if neither happens."""
+        elif method.name == "pick_exit_reg":
+            description = """pick a register that an exit branching to `target`
+    may use, or `null` if none is known to be free"""
 
         p = {}
         p.update(params)
@@ -2981,6 +3081,19 @@ class Api(object):
                 break
         self.native_register_type = native_register_type
 
+ARCH_NEUTRAL_CONVERTERS = {"relocation_scenario"}
+
+def parser_name_for_converter(arch, converter):
+    if converter in ARCH_NEUTRAL_CONVERTERS:
+        return converter
+    return "{0}_{1}".format(arch, converter)
+
+INVALID_REGISTER_VALUES = {
+    "arm_reg": "ARM_REG_INVALID",
+    "arm64_reg": "ARM64_REG_INVALID",
+    "mips_reg": "MIPS_REG_INVALID",
+}
+
 class Method(object):
     def __init__(self, name, return_type, args):
         is_put_array = name.startswith("put_") and name.endswith("_array")
@@ -3017,6 +3130,8 @@ class Method(object):
             self.return_type_ts = "NativePointer"
         elif return_type == "cs_insn *":
             self.return_type_ts = "Instruction | null"
+        elif return_type in INVALID_REGISTER_VALUES:
+            self.return_type_ts = to_camel_case(return_type.replace("_reg", "_register"), start_high=True) + " | null"
         else:
             raise ValueError("Unsupported return type: {0}".format(return_type))
         self.args = args
@@ -3027,6 +3142,7 @@ class MethodArgument(object):
 
         name_raw = None
         converter = None
+        passed_by_reference = False
 
         if type in ("GumX86Reg", "arm_reg", "arm64_reg", "mips_reg"):
             self.type_raw = "const gchar *"
@@ -3129,11 +3245,17 @@ class MethodArgument(object):
             self.type_raw = "const gchar *"
             self.type_format = "s"
             self.type_ts = "RelocationScenario"
-            converter = "relocator_scenario"
+            converter = "relocation_scenario"
+        elif type == "const GumMemoryRange *":
+            self.type_raw = "GumMemoryRange"
+            self.type_format = "r"
+            self.type_ts = "MemoryRange"
+            passed_by_reference = True
         else:
             raise ValueError("Unhandled type: {0}".format(type))
 
         self.type_converter = converter
+        self.passed_by_reference = passed_by_reference
 
         if name_raw is None:
             name_raw = name if converter is None else "raw_{0}".format(name)

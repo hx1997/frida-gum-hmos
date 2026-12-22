@@ -1,5 +1,5 @@
 /*
- * Copyright (C) 2008-2025 Ole André Vadla Ravnås <oleavr@nowsecure.com>
+ * Copyright (C) 2008-2026 Ole André Vadla Ravnås <oleavr@nowsecure.com>
  * Copyright (C) 2020-2024 Francesco Tamagni <mrmacete@protonmail.ch>
  * Copyright (C) 2023 Grant Douglas <me@hexplo.it>
  * Copyright (C) 2024 Håvard Sørbø <havard@hsorbo.no>
@@ -47,11 +47,7 @@ typedef enum {
   GUM_THREAD_FLAGS_ENTRYPOINT_PARAMETER = (1 << 4),
 
   GUM_THREAD_FLAGS_NONE                 = 0,
-  GUM_THREAD_FLAGS_ALL                  = GUM_THREAD_FLAGS_NAME |
-                                          GUM_THREAD_FLAGS_STATE |
-                                          GUM_THREAD_FLAGS_CPU_CONTEXT |
-                                          GUM_THREAD_FLAGS_ENTRYPOINT_ROUTINE |
-                                          GUM_THREAD_FLAGS_ENTRYPOINT_PARAMETER,
+  GUM_THREAD_FLAGS_ALL                  = ((1 << 5) - 1),
 } GumThreadFlags;
 
 typedef enum {
@@ -107,6 +103,8 @@ GUM_API gboolean gum_process_is_debugger_attached (void);
 GUM_API GumProcessId gum_process_get_id (void);
 GUM_API GumThreadId gum_process_get_current_thread_id (void);
 GUM_API gboolean gum_process_has_thread (GumThreadId thread_id);
+GUM_API GumThreadDetails * gum_process_find_thread_by_id (GumThreadId thread_id,
+    GumThreadFlags flags);
 GUM_API gboolean gum_process_modify_thread (GumThreadId thread_id,
     GumModifyThreadFunc func, gpointer user_data, GumModifyThreadFlags flags);
 GUM_API void gum_process_enumerate_threads (GumFoundThreadFunc func,
@@ -115,6 +113,8 @@ GUM_API GumModule * gum_process_get_main_module (void);
 GUM_API GumModule * gum_process_get_libc_module (void);
 GUM_API GumModule * gum_process_find_module_by_name (const gchar * name);
 GUM_API GumModule * gum_process_find_module_by_address (GumAddress address);
+GUM_API gboolean gum_process_find_function_range (gconstpointer address,
+    GumMemoryRange * range);
 GUM_API void gum_process_enumerate_modules (GumFoundModuleFunc func,
     gpointer user_data);
 GUM_API void gum_process_enumerate_ranges (GumPageProtection prot,

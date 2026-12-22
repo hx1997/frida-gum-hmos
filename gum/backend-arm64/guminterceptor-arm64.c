@@ -1,6 +1,8 @@
 /*
- * Copyright (C) 2014-2025 Ole André Vadla Ravnås <oleavr@nowsecure.com>
- * Copyright (C) 2022 Francesco Tamagni <mrmacete@protonmail.ch>
+ * Copyright (C) 2014-2026 Ole André Vadla Ravnås <oleavr@nowsecure.com>
+ * Copyright (C) 2022-2025 Francesco Tamagni <mrmacete@protonmail.ch>
+ * Copyright (C) 2026 inforcqb <fanjiawei080615@qq.com>
+ * Copyright (C) 2026 Jiska Classen <jclassen@seemoo.tu-darmstadt.de>
  *
  * Licence: wxWindows Library Licence, Version 3.1
  */
@@ -25,7 +27,12 @@
 # include <stdlib.h>
 #endif
 
+#define GUM_INTERCEPTOR_FULL_REDIRECT_SIZE 16
+
 #define GUM_ARM64_LOGICAL_PAGE_SIZE 4096
+
+#define GUM_BTI_C 0xd503245f
+#define GUM_STP_X16_X30_SP_PRE_DEC_16 0xa9bf7bf0
 
 #define GUM_FRAME_OFFSET_CPU_CONTEXT 0
 #define GUM_FRAME_OFFSET_NEXT_HOP \
@@ -35,6 +42,8 @@
     ((GumArm64FunctionContextData *) (context)->backend_data.storage)
 
 typedef struct _GumArm64FunctionContextData GumArm64FunctionContextData;
+typedef struct _GumThunkSet GumThunkSet;
+typedef struct _GumEmitThunksContext GumEmitThunksContext;
 
 struct _GumInterceptorBackend
 {
@@ -44,31 +53,55 @@ struct _GumInterceptorBackend
   GumArm64Writer writer;
   GumArm64Relocator relocator;
 
-  gpointer thunks;
+  GHashTable * thunks_by_scratch_reg;
+};
+
+struct _GumThunkSet
+{
+  gpointer page;
   gpointer enter_thunk;
   gpointer leave_thunk;
+};
+
+struct _GumEmitThunksContext
+{
+  GumInterceptorBackend * backend;
+  GumThunkSet * thunks;
+  arm64_reg scratch_reg;
 };
 
 struct _GumArm64FunctionContextData
 {
   guint redirect_code_size;
+  guint min_reloc_bytes;
   arm64_reg scratch_reg;
+  guint available_space;
 };
 
 G_STATIC_ASSERT (sizeof (GumArm64FunctionContextData)
     <= sizeof (GumFunctionContextBackendData));
 
-static void gum_interceptor_backend_create_thunks (
-    GumInterceptorBackend * self);
-static void gum_interceptor_backend_destroy_thunks (
-    GumInterceptorBackend * self);
+static gboolean gum_find_code_range (gconstpointer address,
+    GumMemoryRange * range);
+static gboolean gum_interceptor_backend_write_custom_redirect (
+    GumInterceptorBackend * self, GumFunctionContext * ctx, gpointer target);
 
-static void gum_emit_thunks (gpointer mem, GumInterceptorBackend * self);
-static void gum_emit_enter_thunk (GumArm64Writer * aw);
-static void gum_emit_leave_thunk (GumArm64Writer * aw);
+static gboolean gum_is_plt_header (gconstpointer address);
+
+static GumThunkSet * gum_interceptor_backend_get_thunks (
+    GumInterceptorBackend * self, arm64_reg scratch_reg);
+static GumThunkSet * gum_thunk_set_new (GumInterceptorBackend * backend,
+    arm64_reg scratch_reg);
+static void gum_thunk_set_free (GumThunkSet * thunks);
+
+static void gum_emit_thunks (gpointer mem, GumEmitThunksContext * ctx);
+static void gum_emit_enter_thunk (GumArm64Writer * aw, arm64_reg scratch_reg);
+static void gum_emit_leave_thunk (GumArm64Writer * aw, arm64_reg scratch_reg);
 
 static void gum_emit_prolog (GumArm64Writer * aw);
-static void gum_emit_epilog (GumArm64Writer * aw);
+static void gum_emit_load_function_context (GumArm64Writer * aw,
+    arm64_reg scratch_reg);
+static void gum_emit_epilog (GumArm64Writer * aw, arm64_reg scratch_reg);
 
 GumInterceptorBackend *
 _gum_interceptor_backend_create (GRecMutex * mutex,
@@ -85,7 +118,8 @@ _gum_interceptor_backend_create (GRecMutex * mutex,
     gum_arm64_writer_init (&backend->writer, NULL);
     gum_arm64_relocator_init (&backend->relocator, NULL, &backend->writer);
 
-    gum_interceptor_backend_create_thunks (backend);
+    backend->thunks_by_scratch_reg = g_hash_table_new_full (NULL, NULL, NULL,
+        (GDestroyNotify) gum_thunk_set_free);
   }
 
   return backend;
@@ -94,9 +128,9 @@ _gum_interceptor_backend_create (GRecMutex * mutex,
 void
 _gum_interceptor_backend_destroy (GumInterceptorBackend * backend)
 {
-  if (backend->thunks != NULL)
+  if (backend->thunks_by_scratch_reg != NULL)
   {
-    gum_interceptor_backend_destroy_thunks (backend);
+    g_hash_table_unref (backend->thunks_by_scratch_reg);
 
     gum_arm64_relocator_clear (&backend->relocator);
     gum_arm64_writer_clear (&backend->writer);
@@ -623,20 +657,129 @@ _gum_interceptor_backend_claim_grafted_trampoline (GumInterceptorBackend * self,
 static gboolean
 gum_interceptor_backend_prepare_trampoline (GumInterceptorBackend * self,
                                             GumFunctionContext * ctx,
-                                            gboolean * need_deflector)
+                                            const GumMemoryRange * code_range,
+                                            gboolean force,
+                                            gboolean * need_deflector,
+                                            GumInstrumentationError * error)
 {
   GumArm64FunctionContextData * data = GUM_FCDATA (ctx);
   gpointer function_address = ctx->function_address;
+  GumRelocationScenario scenario =
+      (ctx->scenario == GUM_INTERCEPTOR_SCENARIO_OFFLINE)
+      ? GUM_SCENARIO_OFFLINE
+      : GUM_SCENARIO_ONLINE;
+  gboolean full_redirect_possible;
   guint redirect_limit;
 
   *need_deflector = FALSE;
 
-  if (gum_arm64_relocator_can_relocate (function_address, 16,
-      GUM_SCENARIO_ONLINE, &redirect_limit, &data->scratch_reg))
+  data->min_reloc_bytes = 0;
+  data->scratch_reg = ctx->scratch_register;
+
+  if (ctx->write_redirect != NULL)
   {
-    data->redirect_code_size = 16;
+    guint scan_bytes;
+
+    scan_bytes = (ctx->redirect_space_hint != 0)
+        ? ctx->redirect_space_hint
+        : GUM_INTERCEPTOR_MAX_REDIRECT_SIZE;
+    gum_arm64_relocator_can_relocate_within (function_address,
+        GUM_ADDRESS (function_address), scan_bytes, scenario,
+        ctx->relocation_policy, code_range, &data->available_space,
+        &data->scratch_reg);
+    if (ctx->redirect_space_hint != 0 &&
+        data->available_space > ctx->redirect_space_hint)
+      data->available_space = ctx->redirect_space_hint;
+    if (data->available_space == 0)
+    {
+      *error = GUM_INSTRUMENTATION_ERROR_INVALID_INSTRUCTION;
+      return FALSE;
+    }
+
+    if (data->scratch_reg == ARM64_REG_INVALID)
+    {
+      data->scratch_reg = (ctx->scratch_register != ARM64_REG_INVALID)
+          ? ctx->scratch_register
+          : ARM64_REG_X16;
+    }
+
+    data->redirect_code_size = GUM_INTERCEPTOR_FULL_REDIRECT_SIZE;
+    ctx->trampoline_slice = gum_code_allocator_alloc_slice (self->allocator);
+    if (ctx->trampoline_slice == NULL)
+      goto policy_violation;
+    ctx->redirect_code = g_malloc (data->available_space);
+
+    return TRUE;
+  }
+
+  full_redirect_possible = gum_arm64_relocator_can_relocate_within (
+      function_address, GUM_ADDRESS (function_address),
+      GUM_INTERCEPTOR_FULL_REDIRECT_SIZE, scenario, ctx->relocation_policy,
+      code_range, &redirect_limit, &data->scratch_reg);
+
+#ifdef HAVE_LINUX
+  if (ctx->type == GUM_INTERCEPTOR_TYPE_DEFAULT && redirect_limit >= 8 &&
+      data->scratch_reg != ARM64_REG_INVALID)
+  {
+    GumAddressSpec spec;
+
+    spec.near_address = function_address;
+    spec.max_distance = GUM_ARM64_B_MAX_DISTANCE;
+    ctx->trampoline_slice = gum_code_allocator_try_alloc_slice_near (
+        self->allocator, &spec, 0);
+    if (ctx->trampoline_slice != NULL)
+    {
+      /* Relocate what the longer redirect would have, so create_trampoline
+       * still recognizes LR-reading thunks and rewrites their LR read. */
+      data->redirect_code_size = 4;
+      data->min_reloc_bytes = full_redirect_possible
+          ? GUM_INTERCEPTOR_FULL_REDIRECT_SIZE
+          : 8;
+      return TRUE;
+    }
+  }
+#endif
+
+  if (full_redirect_possible)
+  {
+    data->redirect_code_size = GUM_INTERCEPTOR_FULL_REDIRECT_SIZE;
 
     ctx->trampoline_slice = gum_code_allocator_alloc_slice (self->allocator);
+  }
+  else if (force)
+  {
+    data->redirect_code_size = GUM_INTERCEPTOR_FULL_REDIRECT_SIZE;
+
+    ctx->trampoline_slice = gum_code_allocator_alloc_slice (self->allocator);
+    if (ctx->trampoline_slice == NULL)
+      goto policy_violation;
+
+    if (data->scratch_reg == ARM64_REG_INVALID)
+    {
+      data->scratch_reg = (ctx->scratch_register != ARM64_REG_INVALID)
+          ? ctx->scratch_register
+          : ARM64_REG_X16;
+    }
+
+    return TRUE;
+  }
+  else if (ctx->type == GUM_INTERCEPTOR_TYPE_FAST)
+  {
+    /*
+     * For fast interceptors, we must patch the target function to jump
+     * directly to the replacement function, instead of using a trampoline.
+     * This requires the jump instruction at the target site to reach the
+     * replacement function's address.
+     *
+     * However, if there are only 4 or 8 bytes of space available for patching,
+     * we cannot always emit a jump instruction that can reliably reach the
+     * replacement function (since the distance may be too far for short-range
+     * instructions). Therefore, we cannot proceed in this case.
+     */
+    *error = (redirect_limit == 0)
+        ? GUM_INSTRUMENTATION_ERROR_INVALID_INSTRUCTION
+        : GUM_INSTRUMENTATION_ERROR_WRONG_SIGNATURE;
+    return FALSE;
   }
   else
   {
@@ -663,6 +806,7 @@ gum_interceptor_backend_prepare_trampoline (GumInterceptorBackend * self,
     }
     else
     {
+      *error = GUM_INSTRUMENTATION_ERROR_INVALID_INSTRUCTION;
       return FALSE;
     }
 
@@ -675,13 +819,29 @@ gum_interceptor_backend_prepare_trampoline (GumInterceptorBackend * self,
     }
   }
 
+  if (ctx->trampoline_slice == NULL)
+    goto policy_violation;
+
   if (data->scratch_reg == ARM64_REG_INVALID)
-    goto no_scratch_reg;
+  {
+    if (!force)
+      goto no_scratch_reg;
+
+    data->scratch_reg = (ctx->scratch_register != ARM64_REG_INVALID)
+        ? ctx->scratch_register
+        : ARM64_REG_X16;
+  }
 
   return TRUE;
 
+policy_violation:
+  {
+    *error = GUM_INSTRUMENTATION_ERROR_POLICY_VIOLATION;
+    return FALSE;
+  }
 no_scratch_reg:
   {
+    *error = GUM_INSTRUMENTATION_ERROR_WRONG_SIGNATURE;
     gum_code_slice_unref (ctx->trampoline_slice);
     ctx->trampoline_slice = NULL;
     return FALSE;
@@ -690,22 +850,51 @@ no_scratch_reg:
 
 gboolean
 _gum_interceptor_backend_create_trampoline (GumInterceptorBackend * self,
-                                            GumFunctionContext * ctx)
+                                            GumFunctionContext * ctx,
+                                            gboolean force,
+                                            GumInstrumentationError * error)
 {
   GumArm64Writer * aw = &self->writer;
   GumArm64Relocator * ar = &self->relocator;
   gpointer function_address = ctx->function_address;
   GumArm64FunctionContextData * data = GUM_FCDATA (ctx);
+  GumRelocationScenario scenario =
+      (ctx->scenario == GUM_INTERCEPTOR_SCENARIO_OFFLINE)
+      ? GUM_SCENARIO_OFFLINE
+      : GUM_SCENARIO_ONLINE;
+  GumMemoryRange code_range_storage;
+  const GumMemoryRange * code_range;
   gboolean need_deflector;
+  arm64_reg leave_scratch_reg;
+  GumThunkSet * enter_thunks = NULL, * leave_thunks = NULL;
   gpointer deflector_target;
   GString * signature;
   gboolean is_eligible_for_lr_rewriting;
   guint reloc_bytes;
 
-  if (!gum_interceptor_backend_prepare_trampoline (self, ctx, &need_deflector))
+  code_range = gum_find_code_range (function_address, &code_range_storage)
+      ? &code_range_storage
+      : NULL;
+
+  if (!gum_interceptor_backend_prepare_trampoline (self, ctx, code_range, force,
+        &need_deflector, error))
     return FALSE;
 
+  leave_scratch_reg = (ctx->scratch_register != ARM64_REG_INVALID)
+      ? ctx->scratch_register
+      : ARM64_REG_X16;
+
+  if (ctx->type != GUM_INTERCEPTOR_TYPE_FAST)
+  {
+    enter_thunks =
+        gum_interceptor_backend_get_thunks (self, data->scratch_reg);
+    leave_thunks = gum_interceptor_backend_get_thunks (self, leave_scratch_reg);
+    if (enter_thunks == NULL || leave_thunks == NULL)
+      goto policy_violation;
+  }
+
   gum_arm64_writer_reset (aw, ctx->trampoline_slice->data);
+  aw->pc = GUM_ADDRESS (ctx->trampoline_slice->pc);
 
   if (ctx->type == GUM_INTERCEPTOR_TYPE_FAST)
   {
@@ -713,8 +902,8 @@ _gum_interceptor_backend_create_trampoline (GumInterceptorBackend * self,
   }
   else
   {
-    ctx->on_enter_trampoline =
-        gum_sign_code_pointer (gum_arm64_writer_cur (aw));
+    ctx->on_enter_trampoline = gum_sign_code_pointer (
+        (guint8 *) ctx->trampoline_slice->pc + gum_arm64_writer_offset (aw));
     deflector_target = ctx->on_enter_trampoline;
   }
 
@@ -736,6 +925,7 @@ _gum_interceptor_backend_create_trampoline (GumInterceptorBackend * self,
         self->allocator, &caller, return_address, deflector_target, dedicated);
     if (ctx->trampoline_deflector == NULL)
     {
+      *error = GUM_INSTRUMENTATION_ERROR_WRONG_SIGNATURE;
       gum_code_slice_unref (ctx->trampoline_slice);
       ctx->trampoline_slice = NULL;
       return FALSE;
@@ -746,25 +936,46 @@ _gum_interceptor_backend_create_trampoline (GumInterceptorBackend * self,
 
   if (ctx->type != GUM_INTERCEPTOR_TYPE_FAST)
   {
-    gum_arm64_writer_put_ldr_reg_address (aw, ARM64_REG_X17, GUM_ADDRESS (ctx));
-    gum_arm64_writer_put_ldr_reg_address (aw, ARM64_REG_X16,
-        GUM_ADDRESS (gum_sign_code_pointer (self->enter_thunk)));
-    gum_arm64_writer_put_br_reg (aw, ARM64_REG_X16);
+    arm64_reg scratch_reg = data->scratch_reg;
 
-    ctx->on_leave_trampoline = gum_arm64_writer_cur (aw);
+    gum_arm64_writer_put_ldr_reg_address (aw, scratch_reg, GUM_ADDRESS (ctx));
+    gum_arm64_writer_put_str_reg_reg_offset_mode (aw, scratch_reg,
+        ARM64_REG_SP, -16, GUM_INDEX_PRE_ADJUST);
+    gum_arm64_writer_put_ldr_reg_address (aw, scratch_reg,
+        GUM_ADDRESS (gum_sign_code_pointer (enter_thunks->enter_thunk)));
+    gum_arm64_writer_put_br_reg (aw, scratch_reg);
 
-    gum_arm64_writer_put_ldr_reg_address (aw, ARM64_REG_X17, GUM_ADDRESS (ctx));
-    gum_arm64_writer_put_ldr_reg_address (aw, ARM64_REG_X16,
-        GUM_ADDRESS (gum_sign_code_pointer (self->leave_thunk)));
-    gum_arm64_writer_put_br_reg (aw, ARM64_REG_X16);
+    ctx->on_leave_trampoline =
+        (guint8 *) ctx->trampoline_slice->pc + gum_arm64_writer_offset (aw);
+
+    gum_arm64_writer_put_ldr_reg_address (aw, leave_scratch_reg,
+        GUM_ADDRESS (ctx));
+    gum_arm64_writer_put_str_reg_reg_offset_mode (aw, leave_scratch_reg,
+        ARM64_REG_SP, -16, GUM_INDEX_PRE_ADJUST);
+    gum_arm64_writer_put_ldr_reg_address (aw, leave_scratch_reg,
+        GUM_ADDRESS (gum_sign_code_pointer (leave_thunks->leave_thunk)));
+    gum_arm64_writer_put_br_reg (aw, leave_scratch_reg);
 
     gum_arm64_writer_flush (aw);
     g_assert (gum_arm64_writer_offset (aw) <= ctx->trampoline_slice->size);
   }
 
-  ctx->on_invoke_trampoline = gum_sign_code_pointer (gum_arm64_writer_cur (aw));
+  ctx->on_invoke_trampoline = gum_sign_code_pointer (
+      (guint8 *) ctx->trampoline_slice->pc + gum_arm64_writer_offset (aw));
+
+  if (ctx->write_redirect != NULL &&
+      !gum_interceptor_backend_write_custom_redirect (self, ctx,
+        deflector_target))
+  {
+    *error = GUM_INSTRUMENTATION_ERROR_WRONG_SIGNATURE;
+    gum_code_slice_unref (ctx->trampoline_slice);
+    ctx->trampoline_slice = NULL;
+    return FALSE;
+  }
 
   gum_arm64_relocator_reset (ar, function_address, aw);
+  gum_arm64_relocator_set_scratch_reg (ar, data->scratch_reg);
+  gum_arm64_relocator_set_code_range (ar, code_range);
 
   signature = g_string_sized_new (16);
 
@@ -773,13 +984,24 @@ _gum_interceptor_backend_create_trampoline (GumInterceptorBackend * self,
     const cs_insn * insn;
 
     reloc_bytes = gum_arm64_relocator_read_one (ar, &insn);
-    g_assert (reloc_bytes != 0);
+    if (reloc_bytes == 0)
+    {
+      reloc_bytes = data->redirect_code_size;
+      break;
+    }
 
     if (signature->len != 0)
       g_string_append_c (signature, ';');
     g_string_append (signature, insn->mnemonic);
   }
-  while (reloc_bytes < data->redirect_code_size);
+  while (reloc_bytes < MAX (data->redirect_code_size, data->min_reloc_bytes));
+
+  if (!gum_arm64_relocator_read_until_resumable (ar, scenario) && !force)
+  {
+    g_string_free (signature, TRUE);
+    goto relocation_failed;
+  }
+  reloc_bytes = MAX (reloc_bytes, ar->input_cur - ar->input_start);
 
   /*
    * Try to deal with minimal thunks that determine their caller and pass
@@ -865,20 +1087,89 @@ _gum_interceptor_backend_create_trampoline (GumInterceptorBackend * self,
   if (!ar->eoi)
   {
     GumAddress resume_at;
+    arm64_reg exit_reg;
 
-    resume_at = gum_sign_code_address (
-        GUM_ADDRESS (function_address) + reloc_bytes);
-    gum_arm64_writer_put_ldr_reg_address (aw, data->scratch_reg, resume_at);
-    gum_arm64_writer_put_br_reg (aw, data->scratch_reg);
+    resume_at = GUM_ADDRESS (function_address) + reloc_bytes;
+
+    exit_reg = gum_arm64_relocator_pick_exit_reg (ar, resume_at);
+    if (exit_reg == ARM64_REG_INVALID)
+      exit_reg = data->scratch_reg;
+
+    gum_arm64_writer_put_ldr_reg_address (aw, exit_reg,
+        gum_sign_code_address (resume_at));
+    gum_arm64_writer_put_jmp_reg (aw, exit_reg);
   }
 
   gum_arm64_writer_flush (aw);
   g_assert (gum_arm64_writer_offset (aw) <= ctx->trampoline_slice->size);
 
   ctx->overwritten_prologue_len = reloc_bytes;
+  ctx->overwritten_prologue = g_malloc (reloc_bytes);
   gum_memcpy (ctx->overwritten_prologue, function_address, reloc_bytes);
 
   return TRUE;
+
+policy_violation:
+  {
+    *error = GUM_INSTRUMENTATION_ERROR_POLICY_VIOLATION;
+    _gum_interceptor_backend_destroy_trampoline (self, ctx);
+    return FALSE;
+  }
+relocation_failed:
+  {
+    *error = GUM_INSTRUMENTATION_ERROR_WRONG_SIGNATURE;
+    gum_code_slice_unref (ctx->trampoline_slice);
+    gum_code_deflector_unref (ctx->trampoline_deflector);
+    ctx->trampoline_slice = NULL;
+    ctx->trampoline_deflector = NULL;
+    return FALSE;
+  }
+}
+
+static gboolean
+gum_find_code_range (gconstpointer address,
+                     GumMemoryRange * range)
+{
+  GumModule * module;
+
+  module = gum_process_find_module_by_address (GUM_ADDRESS (address));
+  if (module == NULL)
+    return FALSE;
+
+  *range = *gum_module_get_range (module);
+
+  g_object_unref (module);
+
+  return TRUE;
+}
+
+static gboolean
+gum_interceptor_backend_write_custom_redirect (GumInterceptorBackend * self,
+                                               GumFunctionContext * ctx,
+                                               gpointer target)
+{
+  GumArm64FunctionContextData * data = GUM_FCDATA (ctx);
+  GumRedirectWriteResult result;
+  GumArm64Writer rw;
+  GumRedirectWriteDetails details;
+
+  gum_arm64_writer_init (&rw, ctx->redirect_code);
+  rw.pc = GUM_ADDRESS (ctx->function_address);
+
+  details.writer = &rw;
+  details.target = target;
+  details.scratch_register = data->scratch_reg;
+  details.capacity = data->available_space;
+
+  result = ctx->write_redirect (&details, ctx->write_redirect_data);
+
+  gum_arm64_writer_flush (&rw);
+  data->redirect_code_size = gum_arm64_writer_offset (&rw);
+  gum_arm64_writer_clear (&rw);
+
+  g_assert (data->redirect_code_size <= data->available_space);
+
+  return result == GUM_REDIRECT_WRITTEN;
 }
 
 void
@@ -913,12 +1204,14 @@ _gum_interceptor_backend_activate_trampoline (GumInterceptorBackend * self,
 {
   GumArm64Writer * aw = &self->writer;
   GumArm64FunctionContextData * data = GUM_FCDATA (ctx);
-  GumAddress on_enter;
+  GumAddress on_enter, on_enter_bare;
 
   if (ctx->type == GUM_INTERCEPTOR_TYPE_FAST)
     on_enter = GUM_ADDRESS (ctx->replacement_function);
   else
     on_enter = GUM_ADDRESS (ctx->on_enter_trampoline);
+  on_enter_bare =
+      GUM_ADDRESS (gum_strip_code_pointer (GSIZE_TO_POINTER (on_enter)));
 
 #ifdef HAVE_DARWIN
   if (ctx->grafted_hook != NULL)
@@ -937,7 +1230,12 @@ _gum_interceptor_backend_activate_trampoline (GumInterceptorBackend * self,
   gum_arm64_writer_reset (aw, prologue);
   aw->pc = GUM_ADDRESS (ctx->function_address);
 
-  if (ctx->trampoline_deflector != NULL)
+  if (ctx->write_redirect != NULL)
+  {
+    gum_arm64_writer_put_bytes (aw, ctx->redirect_code,
+        data->redirect_code_size);
+  }
+  else if (ctx->trampoline_deflector != NULL)
   {
     if (data->redirect_code_size == 8)
     {
@@ -957,15 +1255,16 @@ _gum_interceptor_backend_activate_trampoline (GumInterceptorBackend * self,
     switch (data->redirect_code_size)
     {
       case 4:
-        gum_arm64_writer_put_b_imm (aw, on_enter);
+        gum_arm64_writer_put_b_imm (aw, on_enter_bare);
         break;
       case 8:
-        gum_arm64_writer_put_adrp_reg_address (aw, data->scratch_reg, on_enter);
-        gum_arm64_writer_put_br_reg_no_auth (aw, data->scratch_reg);
+        gum_arm64_writer_put_adrp_reg_address (aw, data->scratch_reg,
+            on_enter_bare);
+        gum_arm64_writer_put_jmp_reg_no_auth (aw, data->scratch_reg);
         break;
-      case 16:
+      case GUM_INTERCEPTOR_FULL_REDIRECT_SIZE:
         gum_arm64_writer_put_ldr_reg_address (aw, data->scratch_reg, on_enter);
-        gum_arm64_writer_put_br_reg (aw, data->scratch_reg);
+        gum_arm64_writer_put_jmp_reg (aw, data->scratch_reg);
         break;
       default:
         g_assert_not_reached ();
@@ -981,6 +1280,8 @@ _gum_interceptor_backend_deactivate_trampoline (GumInterceptorBackend * self,
                                                 GumFunctionContext * ctx,
                                                 gpointer prologue)
 {
+  GumArm64FunctionContextData * data = GUM_FCDATA (ctx);
+
 #ifdef HAVE_DARWIN
   if (ctx->grafted_hook != NULL)
   {
@@ -995,8 +1296,15 @@ _gum_interceptor_backend_deactivate_trampoline (GumInterceptorBackend * self,
   }
 #endif
 
-  gum_memcpy (prologue, ctx->overwritten_prologue,
-      ctx->overwritten_prologue_len);
+  if (data->redirect_code_size == 4)
+  {
+    *((guint32 *) prologue) = *((guint32 *) ctx->overwritten_prologue);
+  }
+  else
+  {
+    gum_memcpy (prologue, ctx->overwritten_prologue,
+        ctx->overwritten_prologue_len);
+  }
 }
 
 gpointer
@@ -1009,7 +1317,17 @@ gpointer
 _gum_interceptor_backend_resolve_redirect (GumInterceptorBackend * self,
                                            gpointer address)
 {
-  return gum_arm64_reader_try_get_relative_jump_target (address);
+  gpointer target;
+
+  target = gum_arm64_reader_try_get_relative_jump_target (address);
+  if (target == NULL)
+  {
+    target = gum_arm64_reader_try_get_indirect_jump_target (address);
+    if (target != NULL && gum_is_plt_header (gum_strip_code_pointer (target)))
+      target = NULL;
+  }
+
+  return target;
 }
 
 gsize
@@ -1038,17 +1356,9 @@ _gum_interceptor_backend_detect_hook_size (gconstpointer code,
       return cursor - start;
     case ARM64_INS_ADRP:
     case ARM64_INS_LDR:
-      switch (arm64->operands[0].reg)
-      {
-        case ARM64_REG_X16:
-        case ARM64_REG_X17:
-          expecting_branch_to_trampoline_in_reg = arm64->operands[0].reg;
-          if (insn->id == ARM64_INS_LDR)
-            inline_data_size = 8;
-          break;
-        default:
-          break;
-      }
+      expecting_branch_to_trampoline_in_reg = arm64->operands[0].reg;
+      if (insn->id == ARM64_INS_LDR)
+        inline_data_size = 8;
       break;
     case ARM64_INS_STP:
       expecting_call_to_shared_deflector =
@@ -1079,54 +1389,112 @@ _gum_interceptor_backend_detect_hook_size (gconstpointer code,
   return 0;
 }
 
-static void
-gum_interceptor_backend_create_thunks (GumInterceptorBackend * self)
+static gboolean
+gum_is_plt_header (gconstpointer address)
 {
+  const guint32 * code = address;
+
+  if (GUINT32_FROM_LE (code[0]) == GUM_BTI_C)
+    code++;
+
+  return GUINT32_FROM_LE (code[0]) == GUM_STP_X16_X30_SP_PRE_DEC_16;
+}
+
+static GumThunkSet *
+gum_interceptor_backend_get_thunks (GumInterceptorBackend * self,
+                                    arm64_reg scratch_reg)
+{
+  GumThunkSet * thunks;
+
+  thunks = g_hash_table_lookup (self->thunks_by_scratch_reg,
+      GINT_TO_POINTER (scratch_reg));
+  if (thunks == NULL)
+  {
+    thunks = gum_thunk_set_new (self, scratch_reg);
+    if (thunks == NULL)
+      return NULL;
+    g_hash_table_insert (self->thunks_by_scratch_reg,
+        GINT_TO_POINTER (scratch_reg), thunks);
+  }
+
+  return thunks;
+}
+
+static GumThunkSet *
+gum_thunk_set_new (GumInterceptorBackend * backend,
+                   arm64_reg scratch_reg)
+{
+  GumThunkSet * thunks;
   gsize page_size, code_size;
+  GumPageProtection protection;
+  gpointer page;
   GumMemoryRange range;
+  GumEmitThunksContext ctx;
 
   page_size = gum_query_page_size ();
   code_size = page_size;
 
-  self->thunks = gum_memory_allocate (NULL, code_size, page_size, GUM_PAGE_RW);
+  protection = gum_memory_can_remap_writable () ? GUM_PAGE_RX : GUM_PAGE_RW;
 
-  range.base_address = GUM_ADDRESS (self->thunks);
+  page = gum_memory_allocate (NULL, code_size, page_size, protection);
+  if (page == NULL)
+    return NULL;
+
+  thunks = g_slice_new (GumThunkSet);
+  thunks->page = page;
+
+  range.base_address = GUM_ADDRESS (thunks->page);
   range.size = code_size;
   gum_cloak_add_range (&range);
 
-  gum_memory_patch_code (self->thunks, 1024,
-      (GumMemoryPatchApplyFunc) gum_emit_thunks, self);
+  ctx.backend = backend;
+  ctx.thunks = thunks;
+  ctx.scratch_reg = scratch_reg;
+  gum_memory_patch_code (thunks->page, 1024,
+      (GumMemoryPatchApplyFunc) gum_emit_thunks, &ctx);
+
+  return thunks;
 }
 
 static void
-gum_interceptor_backend_destroy_thunks (GumInterceptorBackend * self)
+gum_thunk_set_free (GumThunkSet * thunks)
 {
-  gum_memory_free (self->thunks, gum_query_page_size ());
+  gum_memory_free (thunks->page, gum_query_page_size ());
+
+  g_slice_free (GumThunkSet, thunks);
 }
 
 static void
 gum_emit_thunks (gpointer mem,
-                 GumInterceptorBackend * self)
+                 GumEmitThunksContext * ctx)
 {
-  GumArm64Writer * aw = &self->writer;
+  GumThunkSet * thunks = ctx->thunks;
+  GumArm64Writer * aw = &ctx->backend->writer;
+  arm64_reg scratch_reg = ctx->scratch_reg;
 
-  self->enter_thunk = self->thunks;
+  thunks->enter_thunk = thunks->page;
   gum_arm64_writer_reset (aw, mem);
-  aw->pc = GUM_ADDRESS (self->enter_thunk);
-  gum_emit_enter_thunk (aw);
+  aw->pc = GUM_ADDRESS (thunks->enter_thunk);
+  gum_emit_enter_thunk (aw, scratch_reg);
   gum_arm64_writer_flush (aw);
 
-  self->leave_thunk =
-      (guint8 *) self->enter_thunk + gum_arm64_writer_offset (aw);
-  gum_emit_leave_thunk (aw);
+  thunks->leave_thunk =
+      (guint8 *) thunks->enter_thunk + gum_arm64_writer_offset (aw);
+  gum_emit_leave_thunk (aw, scratch_reg);
   gum_arm64_writer_flush (aw);
 }
 
 static void
-gum_emit_enter_thunk (GumArm64Writer * aw)
+gum_emit_enter_thunk (GumArm64Writer * aw,
+                      arm64_reg scratch_reg)
 {
+  gum_arm64_writer_put_bti (aw);
+
+  gum_arm64_writer_put_ldr_reg_reg_offset (aw, scratch_reg, ARM64_REG_SP, 0);
+
   gum_emit_prolog (aw);
 
+  gum_emit_load_function_context (aw, scratch_reg);
   gum_arm64_writer_put_add_reg_reg_imm (aw, ARM64_REG_X1, ARM64_REG_SP,
       GUM_FRAME_OFFSET_CPU_CONTEXT);
   gum_arm64_writer_put_add_reg_reg_imm (aw, ARM64_REG_X2, ARM64_REG_SP,
@@ -1136,19 +1504,25 @@ gum_emit_enter_thunk (GumArm64Writer * aw)
 
   gum_arm64_writer_put_call_address_with_arguments (aw,
       GUM_ADDRESS (_gum_function_context_begin_invocation), 4,
-      GUM_ARG_REGISTER, ARM64_REG_X17,
+      GUM_ARG_REGISTER, ARM64_REG_X0,
       GUM_ARG_REGISTER, ARM64_REG_X1,
       GUM_ARG_REGISTER, ARM64_REG_X2,
       GUM_ARG_REGISTER, ARM64_REG_X3);
 
-  gum_emit_epilog (aw);
+  gum_emit_epilog (aw, scratch_reg);
 }
 
 static void
-gum_emit_leave_thunk (GumArm64Writer * aw)
+gum_emit_leave_thunk (GumArm64Writer * aw,
+                      arm64_reg scratch_reg)
 {
+  gum_arm64_writer_put_bti (aw);
+
+  gum_arm64_writer_put_ldr_reg_reg_offset (aw, scratch_reg, ARM64_REG_SP, 0);
+
   gum_emit_prolog (aw);
 
+  gum_emit_load_function_context (aw, scratch_reg);
   gum_arm64_writer_put_add_reg_reg_imm (aw, ARM64_REG_X1, ARM64_REG_SP,
       GUM_FRAME_OFFSET_CPU_CONTEXT);
   gum_arm64_writer_put_add_reg_reg_imm (aw, ARM64_REG_X2, ARM64_REG_SP,
@@ -1156,11 +1530,11 @@ gum_emit_leave_thunk (GumArm64Writer * aw)
 
   gum_arm64_writer_put_call_address_with_arguments (aw,
       GUM_ADDRESS (_gum_function_context_end_invocation), 3,
-      GUM_ARG_REGISTER, ARM64_REG_X17,
+      GUM_ARG_REGISTER, ARM64_REG_X0,
       GUM_ARG_REGISTER, ARM64_REG_X1,
       GUM_ARG_REGISTER, ARM64_REG_X2);
 
-  gum_emit_epilog (aw);
+  gum_emit_epilog (aw, scratch_reg);
 }
 
 static void
@@ -1169,18 +1543,19 @@ gum_emit_prolog (GumArm64Writer * aw)
   gint i;
 
   /*
-   * Set up our stack frame:
+   * Set up our stack frame, with the next_hop slot already pushed by the
+   * caller's dispatch sequence (also holding the function context pointer
+   * on entry):
    *
-   * [in: frame pointer chain entry, out: next_hop]
+   * [in: function context / frame pointer chain entry, out: next_hop]
    * [in/out: cpu_context]
    */
 
-  /* Reserve space for next_hop */
-  gum_arm64_writer_put_sub_reg_reg_imm (aw, ARM64_REG_SP, ARM64_REG_SP, 16);
-
+#ifndef G_OS_NONE
   /* Store vector registers */
   for (i = 30; i != -2; i -= 2)
     gum_arm64_writer_put_push_reg_reg (aw, ARM64_REG_Q0 + i, ARM64_REG_Q1 + i);
+#endif
 
   /* Store X1-X28, FP, and LR */
   gum_arm64_writer_put_push_reg_reg (aw, ARM64_REG_FP, ARM64_REG_LR);
@@ -1207,7 +1582,17 @@ gum_emit_prolog (GumArm64Writer * aw)
 }
 
 static void
-gum_emit_epilog (GumArm64Writer * aw)
+gum_emit_load_function_context (GumArm64Writer * aw,
+                                arm64_reg scratch_reg)
+{
+  gum_arm64_writer_put_ldr_reg_reg_offset (aw, ARM64_REG_X0, ARM64_REG_SP,
+      GUM_FRAME_OFFSET_CPU_CONTEXT + G_STRUCT_OFFSET (GumCpuContext, x) +
+      (scratch_reg - ARM64_REG_X0) * sizeof (guint64));
+}
+
+static void
+gum_emit_epilog (GumArm64Writer * aw,
+                 arm64_reg scratch_reg)
 {
   guint i;
 
@@ -1223,14 +1608,13 @@ gum_emit_epilog (GumArm64Writer * aw)
     gum_arm64_writer_put_pop_reg_reg (aw, ARM64_REG_X0 + i, ARM64_REG_X1 + i);
   gum_arm64_writer_put_pop_reg_reg (aw, ARM64_REG_FP, ARM64_REG_LR);
 
+#ifndef G_OS_NONE
   /* Restore vector registers */
   for (i = 0; i != 32; i += 2)
     gum_arm64_writer_put_pop_reg_reg (aw, ARM64_REG_Q0 + i, ARM64_REG_Q1 + i);
-
-  gum_arm64_writer_put_pop_reg_reg (aw, ARM64_REG_X16, ARM64_REG_X17);
-#ifndef HAVE_PTRAUTH
-  gum_arm64_writer_put_ret_reg (aw, ARM64_REG_X16);
-#else
-  gum_arm64_writer_put_br_reg (aw, ARM64_REG_X16);
 #endif
+
+  gum_arm64_writer_put_ldr_reg_reg_offset_mode (aw, scratch_reg, ARM64_REG_SP,
+      16, GUM_INDEX_POST_ADJUST);
+  gum_arm64_writer_put_jmp_reg (aw, scratch_reg);
 }

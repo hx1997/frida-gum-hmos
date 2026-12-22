@@ -4,6 +4,8 @@ on:
   push:
     branches:
       - main
+    tags:
+      - '**'
   pull_request:
     branches:
       - main
@@ -16,7 +18,7 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - name: Check out repo
-        uses: actions/checkout@v4
+        uses: actions/checkout@v6
         with:
           submodules: recursive
       - name: Install dependencies
@@ -41,12 +43,32 @@ jobs:
               --force-fallback-for=libdwarf
           make
       - name: Upload GObject introspection data
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: gum-gir
           path: |
             build/gum/Gum-1.0.gir
             build/gum/Gum-1.0.typelib
+
+  publish-gir:
+    if: ${{ github.ref_type == 'tag' }}
+    needs: gir
+    runs-on: ubuntu-latest
+    steps:
+      - name: Download GObject introspection data
+        uses: actions/download-artifact@v8
+        with:
+          name: gum-gir
+          path: gir
+      - name: Attach to GitHub release
+        uses: softprops/action-gh-release@v3
+        with:
+          files: |
+            gir/Gum-1.0.gir
+            gir/Gum-1.0.typelib
+          prerelease: ${{ contains(github.ref_name, 'snapshot') }}
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
 
   native:
     strategy:
@@ -54,31 +76,45 @@ jobs:
         include:
           - { id: windows-x86_64, runner: '"windows-latest"'                    }
           - { id: windows-x86,    runner: '"windows-latest"'                    }
-          - { id: macos-x86_64,   runner: '"macos-13"'                          }
+          - { id: windows-arm64,  runner: '"windows-11-arm"'                    }
+          - { id: macos-x86_64,   runner: '"macos-latest"'                      }
           - { id: macos-arm64,    runner: '"macos-latest"'                      }
+          - { id: macos-arm64e,   runner: '"xcode-27"'                          }
           - { id: linux-x86_64,   runner: '"ubuntu-latest"'                     }
           - { id: linux-x86,      runner: '"ubuntu-latest"'                     }
       fail-fast: false
     runs-on: ${{ fromJSON(matrix.runner) }}
     steps:
       - name: Check out repo
-        uses: actions/checkout@v4
+        uses: actions/checkout@v6
         with:
           submodules: recursive
       - name: Install gcc-multilib
         if: matrix.id == 'linux-x86'
         run: |
           sudo apt-get update
-          sudo apt-get install gcc-multilib lib32stdc++-13-dev
+          sudo apt-get install g++-multilib
+      - name: Install Rosetta
+        if: matrix.id == 'macos-x86_64'
+        run: |
+          softwareupdate --install-rosetta --agree-to-license
+          echo 'int main (void) { return 0; }' > /tmp/warmup.c
+          arch -x86_64 clang -arch x86_64 -dynamiclib /tmp/warmup.c \
+              -o /tmp/warmup.dylib
       - name: Build
         if: ${{ startsWith(matrix.id, 'windows-') }}
         run: |
           .\configure ${{ env.GUM_OPTIONS }}
           .\make
       - name: Build
-        if: ${{ !startsWith(matrix.id, 'windows-') && matrix.id != 'linux-x86' }}
+        if: ${{ !startsWith(matrix.id, 'windows-') && matrix.id != 'linux-x86' && matrix.id != 'macos-x86_64' && matrix.id != 'macos-arm64e' }}
         run: |
           ./configure ${{ env.GUM_OPTIONS }}
+          make
+      - name: Build
+        if: matrix.id == 'macos-x86_64' || matrix.id == 'macos-arm64e'
+        run: |
+          ./configure --host=${{ matrix.id }} ${{ env.GUM_OPTIONS }}
           make
       - name: Build
         if: matrix.id == 'linux-x86'
@@ -88,13 +124,13 @@ jobs:
           make
       - name: Upload Gum devkit
         if: ${{ !startsWith(matrix.id, 'linux-') }}
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: gum-devkit-${{ matrix.id }}
           path: build/gum/devkit/
       - name: Upload GumJS devkit
         if: ${{ !startsWith(matrix.id, 'linux-') }}
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: gumjs-devkit-${{ matrix.id }}
           path: build/bindings/gumjs/devkit/
@@ -105,17 +141,13 @@ jobs:
     strategy:
       matrix:
         include:
-          - { id: windows-x86_64-mingw, opts: '--host=x86_64-w64-mingw32 --without-prebuilds=sdk:host', pkg: g++-mingw-w64-x86-64        }
-          - { id: windows-x86-mingw,    opts: '--host=i686-w64-mingw32 --without-prebuilds=sdk:host',   pkg: g++-mingw-w64-i686          }
-          - { id: linux-mips,           opts: '--host=mips-linux-gnu',                                  pkg: g++-mips-linux-gnu          }
-          - { id: linux-mipsel,         opts: '--host=mipsel-linux-gnu',                                pkg: g++-mipsel-linux-gnu        }
-          - { id: linux-mips64,         opts: '--host=mips64-linux-gnuabi64',                           pkg: g++-mips64-linux-gnuabi64   }
-          - { id: linux-mips64el,       opts: '--host=mips64el-linux-gnuabi64',                         pkg: g++-mips64el-linux-gnuabi64 }
+          - { id: windows-x86_64-mingw, opts: '--host=x86_64-w64-mingw32 --without-prebuilds=sdk:host', pkg: g++-mingw-w64-x86-64 }
+          - { id: windows-x86-mingw,    opts: '--host=i686-w64-mingw32 --without-prebuilds=sdk:host',   pkg: g++-mingw-w64-i686   }
       fail-fast: false
     runs-on: ubuntu-latest
     steps:
       - name: Check out repo
-        uses: actions/checkout@v4
+        uses: actions/checkout@v6
         with:
           submodules: recursive
       - name: Install toolchain
@@ -127,17 +159,48 @@ jobs:
           ./configure ${{ matrix.opts }} ${{ env.GUM_OPTIONS }}
           make
       - name: Upload Gum devkit
-        if: ${{ !startsWith(matrix.id, 'linux-') }}
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: gum-devkit-${{ matrix.id }}
           path: build/gum/devkit/
       - name: Upload GumJS devkit
-        if: ${{ !startsWith(matrix.id, 'linux-') }}
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: gumjs-devkit-${{ matrix.id }}
           path: build/bindings/gumjs/devkit/
+
+  debian-cross:
+    strategy:
+      matrix:
+        include:
+          - { id: linux-mips,     host: mips-linux-gnu          }
+          - { id: linux-mipsel,   host: mipsel-linux-gnu        }
+          - { id: linux-mips64,   host: mips64-linux-gnuabi64   }
+          - { id: linux-mips64el, host: mips64el-linux-gnuabi64 }
+      fail-fast: false
+    runs-on: ubuntu-latest
+    container: debian:stable
+    steps:
+      - name: Install toolchain
+        run: |
+          apt-get update
+          apt-get install -y \
+              ca-certificates \
+              curl \
+              g++ \
+              g++-${{ matrix.host }} \
+              git \
+              make \
+              python3 \
+              xz-utils
+      - name: Check out repo
+        uses: actions/checkout@v6
+        with:
+          submodules: recursive
+      - name: Build
+        run: |
+          ./configure --host=${{ matrix.host }} ${{ env.GUM_OPTIONS }}
+          make
 
   manylinux:
     strategy:
@@ -145,10 +208,12 @@ jobs:
         arch: [x86, x86_64, x86_64-musl, armhf, arm64, arm64-musl, mips, mipsel, mips64, mips64el]
       fail-fast: false
     runs-on: ubuntu-latest
-    container: ghcr.io/frida/x-tools-linux-${{ matrix.arch }}:latest
+    container:
+      image: ghcr.io/frida/x-tools-linux-${{ matrix.arch }}:latest
+      options: --security-opt seccomp=unconfined
     steps:
       - name: Check out repo
-        uses: actions/checkout@v4
+        uses: actions/checkout@v6
         with:
           submodules: recursive
       - name: Build
@@ -156,12 +221,12 @@ jobs:
           ./configure --host=$XTOOLS_HOST ${{ env.GUM_OPTIONS }}
           make
       - name: Upload Gum devkit
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: gum-devkit-linux-${{ matrix.arch }}
           path: build/gum/devkit/
       - name: Upload GumJS devkit
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: gumjs-devkit-linux-${{ matrix.arch }}
           path: build/bindings/gumjs/devkit/
@@ -178,20 +243,22 @@ jobs:
     container: ghcr.io/frida/x-tools-linux-${{ matrix.arch }}:latest
     steps:
       - name: Check out repo
-        uses: actions/checkout@v4
+        uses: actions/checkout@v6
         with:
           submodules: recursive
       - name: Build
+        env:
+          LDFLAGS: -static-libstdc++
         run: |
           ./configure --host=$XTOOLS_HOST --without-prebuilds=sdk:host ${{ env.GUM_OPTIONS }}
           make
       - name: Upload Gum devkit
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: gum-devkit-linux-${{ matrix.arch }}
           path: build/gum/devkit/
       - name: Upload GumJS devkit
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: gumjs-devkit-linux-${{ matrix.arch }}
           path: build/bindings/gumjs/devkit/
@@ -213,7 +280,7 @@ jobs:
             ip addr add 192.168.76.20/24 dev eth0
             ip link set eth0 up
             ip route add default via 192.168.76.2 dev eth0
-            export LD_LIBRARY_PATH=/lib:/lib64:/libilp32
+            export LD_LIBRARY_PATH=/lib:/lib64:/libilp32:/root
             /sbin/entropy
             cat /etc/motd
             export PS1='\u@frida:\w\$ '
@@ -228,13 +295,12 @@ jobs:
             else
               echo "EXIT_FAIL (exit code \$status)"
             fi
+            poweroff -f
             EOF
 
             cat <<EOF > /workspace/launch.sh
             #!/bin/sh
-            LOGFILE=/workspace/qemu.log
-            : > "\$LOGFILE"
-            timeout 120 qemu-system-aarch64 \
+            timeout 300 qemu-system-aarch64 \
                 -M virt \
                 -machine virtualization=true \
                 -machine type=virt \
@@ -249,31 +315,8 @@ jobs:
                 -virtfs local,path=/workspace/,mount_tag=host0,security_model=passthrough,id=host0 \
                 -nographic \
                 -no-reboot \
-                >> "\$LOGFILE" 2>&1 &
-            QEMU_PID=\$!
-            echo "QEMU started with PID \$QEMU_PID"
-            tail -n 0 -f "\$LOGFILE" | while read line; do
-              echo "\$line"
-              echo "\$line" | grep "EXIT_OK" >/dev/null 2>&1
-              if [ \$? -eq 0 ]; then
-                echo "Success signal received from guest. Killing QEMU..."
-                kill -9 "\$QEMU_PID"
-                cat -n "\$LOGFILE"
-                exit 0
-              fi
-              echo "\$line" | grep "EXIT_FAIL" >/dev/null 2>&1
-              if [ \$? -eq 0 ]; then
-                echo "Failure signal received from guest. Killing QEMU..."
-                kill -9 "\$QEMU_PID"
-                cat -n "\$LOGFILE"
-                exit 1
-              fi
-              if ! kill -0 "\$QEMU_PID" 2>/dev/null; then
-                echo "QEMU process has exited."
-                cat -n "\$LOGFILE"
-                exit 1
-              fi
-            done
+                2>&1 | tee /workspace/qemu.log
+            grep -q '^EXIT_OK' /workspace/qemu.log
             EOF
 
             cat <<EOF > /workspace/Dockerfile.ci
@@ -294,6 +337,7 @@ jobs:
             RUN chmod +x /tmp/initramfs/init
 
             COPY build/tests /tmp/initramfs/root/
+            COPY build/bindings/gumpp/libfrida-gumpp-1.0.so /tmp/initramfs/root/
             RUN find . | cpio -o --format=newc -R root:root > /root/initramfs.img
 
             COPY launch.sh /root/launch.sh
@@ -317,14 +361,14 @@ jobs:
     runs-on: ${{ startsWith(matrix.id, 'ios-') && 'macos-latest' || 'ubuntu-latest' }}
     steps:
       - name: Check out repo
-        uses: actions/checkout@v4
+        uses: actions/checkout@v6
         with:
           submodules: recursive
       - uses: nttld/setup-ndk@v1
         if: startsWith(matrix.id, 'android-')
         id: setup-ndk
         with:
-          ndk-version: r25
+          ndk-version: r29
           add-to-path: false
       - name: Set ANDROID_NDK_ROOT
         if: startsWith(matrix.id, 'android-')
@@ -334,17 +378,20 @@ jobs:
           ./configure --host=${{ matrix.id }} ${{ env.GUM_OPTIONS }}
           make
       - name: Upload Gum devkit
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: gum-devkit-${{ matrix.id }}
           path: build/gum/devkit/
       - name: Upload GumJS devkit
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: gumjs-devkit-${{ matrix.id }}
           path: build/bindings/gumjs/devkit/
       - name: Package tests
-        run: tar -C build/tests -czf /tmp/runner.tar.gz gum-tests data/
+        run: |
+          tar -C build/tests -cf /tmp/runner.tar gum-tests data/
+          tar -C build/bindings/gumpp -rf /tmp/runner.tar libfrida-gumpp-1.0.${{ startsWith(matrix.id, 'ios-') && 'dylib' || 'so' }}
+          gzip /tmp/runner.tar
       - name: Test on Corellium iOS device
         if: matrix.id == 'ios-arm64'
         continue-on-error: true
@@ -360,7 +407,7 @@ jobs:
             mkdir -p opt/frida
             cd opt/frida
             tar xf $ASSET_PATH
-            ./gum-tests
+            DYLD_LIBRARY_PATH=$PWD ./gum-tests
       - name: Test on Corellium Android device
         if: matrix.id == 'android-arm64'
         continue-on-error: true
@@ -373,14 +420,14 @@ jobs:
           run: |
             cd /data/local/tmp
             tar xf $ASSET_PATH
-            ./gum-tests
+            LD_LIBRARY_PATH=$PWD ./gum-tests
 
   qnx-armeabi:
     runs-on: ubuntu-latest
     container: ghcr.io/frida/qnx-tools:latest
     steps:
       - name: Check out repo
-        uses: actions/checkout@v4
+        uses: actions/checkout@v6
         with:
           submodules: recursive
       - name: Build
@@ -389,19 +436,23 @@ jobs:
               ./configure --host=arm-unknown-nto-qnx6.5.0eabi ${{ env.GUM_OPTIONS }}
           make
       - name: Upload Gum devkit
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: gum-devkit-qnx-armeabi
           path: build/gum/devkit/
       - name: Upload GumJS devkit
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: gumjs-devkit-qnx-armeabi
           path: build/bindings/gumjs/devkit/
       - name: Test
         run: |
           tar -C build/tests -cf /tmp/runner.tar gum-tests data/
-          /opt/sabrelite/run.sh /tmp/runner.tar /opt/frida/gum-tests
+          tar -C build/bindings/gumpp -rf /tmp/runner.tar libfrida-gumpp-1.0.so
+          sed -i 's,procnto-smp$,procnto,' \
+              /opt/sabrelite/assets/armle-v7/boot/build/sabrelite.build
+          /opt/sabrelite/run.sh /tmp/runner.tar \
+              "LD_LIBRARY_PATH=/opt/frida /opt/frida/gum-tests"
 
   # This job is used to check that the targetfunctions are built correctly for
   # all supported architectures. We do this because the binary artifacts are
@@ -416,7 +467,7 @@ jobs:
     container: ghcr.io/frida/x-tools-linux-${{ matrix.arch }}:latest
     steps:
       - name: Check out repo
-        uses: actions/checkout@v4
+        uses: actions/checkout@v6
         with:
           submodules: recursive
       - name: Build

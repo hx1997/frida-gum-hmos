@@ -1,8 +1,8 @@
 [wrap-git]
-url = https://github.com/frida/glib-networking.git
-revision = af4b017028e695528951c749a7096e96359521d8
+url = https://github.com/frida-forks/glib-networking.git
+revision = c8d811a906659f59eabc9f4dc3ad2ba22772bf0f
 depth = 1
 
 [provide]
-dependency_names = gioopenssl
+dependency_names = gioapple, giognutls, gioopenssl
 

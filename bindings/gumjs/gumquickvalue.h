@@ -1,5 +1,5 @@
 /*
- * Copyright (C) 2020-2023 Ole André Vadla Ravnås <oleavr@nowsecure.com>
+ * Copyright (C) 2020-2026 Ole André Vadla Ravnås <oleavr@nowsecure.com>
  *
  * Licence: wxWindows Library Licence, Version 3.1
  */
@@ -89,6 +89,8 @@ G_GNUC_INTERNAL gboolean _gum_quick_float64_get (JSContext * ctx,
 
 G_GNUC_INTERNAL JSValue _gum_quick_enum_new (JSContext * ctx,
     gint value, GType type);
+G_GNUC_INTERNAL gboolean _gum_quick_enum_get (JSContext * ctx,
+    JSValueConst val, GType type, gint * value);
 
 G_GNUC_INTERNAL JSValue _gum_quick_native_pointer_new (JSContext * ctx,
     gpointer ptr, GumQuickCore * core);
@@ -103,6 +105,14 @@ G_GNUC_INTERNAL gboolean _gum_quick_native_pointer_parse (JSContext * ctx,
 
 G_GNUC_INTERNAL JSValue _gum_quick_native_resource_new (JSContext * ctx,
     gpointer data, GDestroyNotify notify, GumQuickCore * core);
+G_GNUC_INTERNAL JSValue _gum_quick_native_resource_new_from_pages (
+    JSContext * ctx, gpointer data, gsize size, GumQuickCore * core);
+G_GNUC_INTERNAL GumQuickNativeResource * _gum_quick_native_resource_try_get (
+    JSContext * ctx, JSValueConst val, GumQuickCore * core);
+G_GNUC_INTERNAL GumQuickNativeResource * _gum_quick_native_resource_ref (
+    GumQuickNativeResource * resource);
+G_GNUC_INTERNAL void _gum_quick_native_resource_unref (
+    GumQuickNativeResource * resource);
 G_GNUC_INTERNAL JSValue _gum_quick_kernel_resource_new (JSContext * ctx,
     GumAddress data, GumQuickKernelDestroyNotify notify, GumQuickCore * core);
 

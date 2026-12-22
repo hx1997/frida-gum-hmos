@@ -39,10 +39,12 @@ static gboolean gum_find_text_range (const GumElfSegmentDetails * details,
 static gboolean gum_store_first_match (GumAddress address, gsize size,
     gpointer user_data);
 
+static const gchar * gum_path_from_phdr_info (
+    const struct dl_phdr_info * info);
+static void gum_compute_elf_range_from_phdr_info (
+    const struct dl_phdr_info * info, GumMemoryRange * range);
 static GumAddress gum_compute_elf_base_address_from_phdr_info (
     const struct dl_phdr_info * info);
-static gsize gum_compute_elf_size_from_program_headers (
-    const ElfW(Phdr) * headers, ElfW(Half) num_headers);
 
 void
 _gum_module_registry_enumerate_loaded_modules (GumFoundModuleFunc func,
@@ -66,11 +68,9 @@ gum_emit_module_from_phdr (struct dl_phdr_info * info,
   gboolean carry_on;
   GumNativeModule * module;
 
-  range.base_address = gum_compute_elf_base_address_from_phdr_info (info);
-  range.size = gum_compute_elf_size_from_program_headers (info->dlpi_phdr,
-      info->dlpi_phnum);
+  gum_compute_elf_range_from_phdr_info (info, &range);
 
-  module = _gum_native_module_make (info->dlpi_name, &range,
+  module = _gum_native_module_make (gum_path_from_phdr_info (info), &range,
       gum_create_module_handle, NULL, NULL, (GDestroyNotify) dlclose);
 
   carry_on = ctx->func (GUM_MODULE (module), ctx->user_data);
@@ -91,10 +91,10 @@ void
 _gum_module_registry_enumerate_rtld_notifiers (GumFoundRtldNotifierFunc func,
                                                gpointer user_data)
 {
-  struct r_debug * dbg = NULL;
+  struct r_debug * dbg;
   GumRtldNotifierDetails notifier;
 
-  dl_iterate_phdr (gum_find_r_debug, &dbg);
+  dbg = _gum_module_registry_find_r_debug ();
   g_assert (dbg != NULL);
 
   notifier.point_cut = GUM_POINT_LEAVE;
@@ -106,6 +106,16 @@ _gum_module_registry_enumerate_rtld_notifiers (GumFoundRtldNotifierFunc func,
   func (&notifier, user_data);
 }
 
+struct r_debug *
+_gum_module_registry_find_r_debug (void)
+{
+  struct r_debug * dbg = NULL;
+
+  dl_iterate_phdr (gum_find_r_debug, &dbg);
+
+  return dbg;
+}
+
 static int
 gum_find_r_debug (struct dl_phdr_info * info,
                   size_t size,
@@ -114,7 +124,7 @@ gum_find_r_debug (struct dl_phdr_info * info,
   struct r_debug ** dbg = user_data;
   GumElfModule * elf;
 
-  elf = gum_elf_module_new_from_memory (info->dlpi_name,
+  elf = gum_elf_module_new_from_memory (gum_path_from_phdr_info (info),
       gum_compute_elf_base_address_from_phdr_info (info), NULL);
 
   gum_elf_module_enumerate_dynamic_entries (elf, gum_find_debug_entry, dbg);
@@ -147,13 +157,20 @@ gum_find_dlopen_object (const struct r_debug * dbg)
   GumMatchPattern * setup_flags_arg;
   gpointer location;
 
+#if defined (HAVE_I386) && GLIB_SIZEOF_VOID_P == 4
+  elf = gum_elf_module_new_from_memory ("/libexec/ld-elf32.so.1",
+      GUM_ADDRESS (dbg->r_ldbase), NULL);
+#else
   elf = gum_elf_module_new_from_memory ("/libexec/ld-elf.so.1",
       GUM_ADDRESS (dbg->r_ldbase), NULL);
+#endif
   gum_elf_module_enumerate_segments (elf, gum_find_text_range, &text);
   text.base_address += GUM_ADDRESS (dbg->r_ldbase);
   g_object_unref (elf);
 
-#if defined (HAVE_I386)
+#if defined (HAVE_I386) && GLIB_SIZEOF_VOID_P == 4
+  setup_flags_arg = gum_match_pattern_new_from_string ("81 e7 03 01 00 00");
+#elif defined (HAVE_I386) && GLIB_SIZEOF_VOID_P == 8
   setup_flags_arg = gum_match_pattern_new_from_string ("41 81 e7 03 01 00 00");
 #elif defined (HAVE_ARM64)
   setup_flags_arg = gum_match_pattern_new_from_string ("68 20 80 52");
@@ -211,35 +228,57 @@ _gum_module_registry_handle_rtld_notification (GumSynchronizeModulesFunc sync,
   sync ();
 }
 
+static const gchar *
+gum_path_from_phdr_info (const struct dl_phdr_info * info)
+{
+  return (info->dlpi_name != NULL) ? info->dlpi_name : "";
+}
+
+static void
+gum_compute_elf_range_from_phdr_info (const struct dl_phdr_info * info,
+                                      GumMemoryRange * range)
+{
+  GumAddress bias, lowest, highest;
+  gboolean bias_known;
+  gsize page_size_mask;
+  ElfW(Half) i;
+
+  bias = info->dlpi_addr;
+  bias_known = bias != 0;
+  lowest = ~0;
+  highest = 0;
+  page_size_mask = ~((gsize) gum_query_page_size () - 1);
+
+  for (i = 0; i != info->dlpi_phnum; i++)
+  {
+    const ElfW(Phdr) * h = &info->dlpi_phdr[i];
+
+    if (h->p_type == PT_PHDR && !bias_known)
+    {
+      bias = GPOINTER_TO_SIZE (info->dlpi_phdr) - h->p_vaddr;
+      bias_known = TRUE;
+    }
+
+    if (h->p_type == PT_LOAD)
+    {
+      lowest = MIN (h->p_vaddr & page_size_mask, lowest);
+      highest = MAX (h->p_vaddr + h->p_memsz, highest);
+    }
+  }
+
+  if (!bias_known)
+    bias = (GPOINTER_TO_SIZE (info->dlpi_phdr) & page_size_mask) - lowest;
+
+  range->base_address = bias + lowest;
+  range->size = highest - lowest;
+}
+
 static GumAddress
 gum_compute_elf_base_address_from_phdr_info (const struct dl_phdr_info * info)
 {
-  gboolean is_program_itself;
+  GumMemoryRange range;
 
-  is_program_itself = info->dlpi_addr == 0;
+  gum_compute_elf_range_from_phdr_info (info, &range);
 
-  if (is_program_itself)
-  {
-    gsize page_size_mask = ~((gsize) gum_query_page_size () - 1);
-    return GPOINTER_TO_SIZE (info->dlpi_phdr) & page_size_mask;
-  }
-
-  return info->dlpi_addr;
-}
-
-static gsize
-gum_compute_elf_size_from_program_headers (const ElfW(Phdr) * headers,
-                                           ElfW(Half) num_headers)
-{
-  gsize total_size = 0;
-  Elf_Half i;
-
-  for (i = 0; i != num_headers; i++)
-  {
-    const Elf_Phdr * h = &headers[i];
-    if (h->p_type == PT_LOAD)
-      total_size += h->p_memsz;
-  }
-
-  return total_size;
+  return range.base_address;
 }

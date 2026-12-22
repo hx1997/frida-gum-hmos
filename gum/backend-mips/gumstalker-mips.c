@@ -1,5 +1,5 @@
 /*
- * Copyright (C) 2009-2024 Ole André Vadla Ravnås <oleavr@nowsecure.com>
+ * Copyright (C) 2009-2026 Ole André Vadla Ravnås <oleavr@nowsecure.com>
  *
  * Licence: wxWindows Library Licence, Version 3.1
  */
@@ -19,11 +19,6 @@ gboolean
 gum_stalker_is_supported (void)
 {
   return FALSE;
-}
-
-void
-gum_stalker_activate_experimental_unwind_support (void)
-{
 }
 
 static void
@@ -60,6 +55,32 @@ gum_stalker_set_trust_threshold (GumStalker * self,
 {
 }
 
+const gchar *
+gum_stalker_get_cache_dir (GumStalker * self)
+{
+  return NULL;
+}
+
+gboolean
+gum_stalker_set_cache_dir (GumStalker * self,
+                           const gchar * path,
+                           GError ** error)
+{
+  if (path != NULL)
+    return gum_stalker_check_cache_support (self, error);
+
+  return TRUE;
+}
+
+gboolean
+gum_stalker_check_cache_support (GumStalker * self,
+                                 GError ** error)
+{
+  g_set_error (error, GUM_ERROR, GUM_ERROR_NOT_SUPPORTED,
+      "Stalker's code cache is not supported on MIPS");
+  return FALSE;
+}
+
 void
 gum_stalker_flush (GumStalker * self)
 {
@@ -92,6 +113,24 @@ gboolean
 gum_stalker_is_following_me (GumStalker * self)
 {
   return FALSE;
+}
+
+GumStalkerTransformer *
+_gum_stalker_get_current_transformer (void)
+{
+  return NULL;
+}
+
+GumStalkerTransformer *
+_gum_stalker_get_current_store_transformer (void)
+{
+  return NULL;
+}
+
+GumThreadId
+_gum_stalker_iterator_get_thread_id (GumStalkerIterator * self)
+{
+  return 0;
 }
 
 void
@@ -185,13 +224,13 @@ gum_stalker_remove_call_probe (GumStalker * self,
 {
 }
 
-void
-_gum_stalker_modify_to_run_on_thread (GumStalker * self,
-                                      GumThreadId thread_id,
-                                      GumCpuContext * cpu_context,
-                                      GumStalkerRunOnThreadFunc func,
-                                      gpointer data)
+gboolean
+_gum_stalker_run_on_thread (GumStalker * self,
+                            GumThreadId thread_id,
+                            GumStalkerRunOnThreadFunc func,
+                            gpointer data)
 {
+  return FALSE;
 }
 
 gboolean
@@ -220,8 +259,59 @@ gum_stalker_iterator_put_callout (GumStalkerIterator * self,
 {
 }
 
+gpointer
+_gum_stalker_iterator_reserve_data (GumStalkerIterator * self,
+                                    gsize size)
+{
+  return NULL;
+}
+
+gboolean
+_gum_stalker_iterator_note_address (GumStalkerIterator * self,
+                                    gconstpointer * field)
+{
+  return TRUE;
+}
+
+gboolean
+_gum_stalker_iterator_find_uncacheable_address (GumStalkerIterator * self,
+                                                GumAddress * address)
+{
+  return FALSE;
+}
+
+void
+gum_stalker_iterator_put_chaining_jump (GumStalkerIterator * self,
+                                        gconstpointer target)
+{
+}
+
 void
 gum_stalker_iterator_put_chaining_return (GumStalkerIterator * self)
+{
+}
+
+GumCpuReg
+gum_stalker_iterator_get_user_data_reg (GumStalkerIterator * self)
+{
+  g_assert_not_reached ();
+  return MIPS_REG_INVALID;
+}
+
+void
+gum_stalker_iterator_release_user_data_reg (GumStalkerIterator * self)
+{
+}
+
+void
+gum_stalker_iterator_set_cache_data (GumStalkerIterator * self,
+                                     gconstpointer data,
+                                     gsize size)
+{
+}
+
+void
+gum_stalker_iterator_mark_uncacheable (GumStalkerIterator * self)
 {
 }
 

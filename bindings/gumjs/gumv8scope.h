@@ -10,9 +10,11 @@
 
 #include "gumv8script.h"
 
+#include <optional>
 #include <v8.h>
 
 struct GumV8Core;
+struct GumV8ThreadState;
 
 class ScriptInterceptorScope
 {
@@ -38,6 +40,22 @@ private:
   GumV8Script * parent;
 };
 
+class GumV8StackLimitScope
+{
+public:
+  GumV8StackLimitScope (GumV8Script * script);
+  ~GumV8StackLimitScope ();
+
+  void EnterStalkerStack (GumStalker * stalker);
+
+private:
+  gboolean IsolateIsOnStalkerStack (const GumV8ThreadState * state) const;
+
+  v8::Isolate * isolate;
+  std::optional<v8::Isolate::SecondaryStackScope> secondary_stack;
+  GumV8StackLimitScope * outer;
+};
+
 class ScriptScope
 {
 public:
@@ -47,6 +65,7 @@ public:
   bool HasPendingException () const { return trycatch.HasCaught (); }
   void ProcessAnyPendingException ();
   void PerformPendingIO ();
+  void UseStalkerStack (GumStalker * stalker);
 
   void AddTickCallback (v8::Local<v8::Function> callback);
   void AddScheduledSource (GSource * source);
@@ -58,6 +77,7 @@ private:
   ScriptInterceptorScope interceptor_scope;
   v8::Locker locker;
   v8::Isolate::Scope isolate_scope;
+  GumV8StackLimitScope stack_limit_scope;
   v8::HandleScope handle_scope;
   v8::Local<v8::Context> context;
   v8::Context::Scope context_scope;

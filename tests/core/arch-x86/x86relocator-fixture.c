@@ -1,10 +1,11 @@
 /*
- * Copyright (C) 2009-2022 Ole André Vadla Ravnås <oleavr@nowsecure.com>
+ * Copyright (C) 2009-2026 Ole André Vadla Ravnås <oleavr@nowsecure.com>
  *
  * Licence: wxWindows Library Licence, Version 3.1
  */
 
 #include "gumx86relocator.h"
+#include "gumx86relocator-priv.h"
 
 #include "gummemory.h"
 #include "testutil.h"
@@ -23,6 +24,7 @@
 typedef struct _TestRelocatorFixture
 {
   guint8 * output;
+  gsize output_size;
   GumX86Writer cw;
   GumX86Relocator rl;
 } TestRelocatorFixture;
@@ -40,7 +42,9 @@ test_relocator_fixture_setup (TestRelocatorFixture * fixture,
   as.near_address = (gpointer) stack_data;
   as.max_distance = G_MAXINT32 - page_size;
 
-  fixture->output = (guint8 *) gum_alloc_n_pages_near (1, GUM_PAGE_RW, &as);
+  fixture->output_size = page_size;
+  fixture->output = (guint8 *) gum_memory_allocate_near (&as,
+      fixture->output_size, page_size, GUM_PAGE_RW);
   memset (fixture->output, 0, page_size);
 
   gum_x86_writer_init (&fixture->cw, fixture->output);
@@ -52,7 +56,7 @@ test_relocator_fixture_teardown (TestRelocatorFixture * fixture,
 {
   gum_x86_relocator_clear (&fixture->rl);
   gum_x86_writer_clear (&fixture->cw);
-  gum_free_pages (fixture->output);
+  gum_memory_free (fixture->output, fixture->output_size);
 }
 
 static void
@@ -96,6 +100,26 @@ test_relocator_fixture_assert_output_equals (TestRelocatorFixture * fixture,
   g_assert_true (same_length);
   g_assert_true (same_content);
 }
+
+#if GLIB_SIZEOF_VOID_P == 8
+typedef struct _TestSlotPool TestSlotPool;
+
+struct _TestSlotPool
+{
+  GumAddress base;
+  GumAddress values[4];
+  guint n_values;
+};
+
+static void assert_reference_equals (GumMetalArray * log, guint index,
+    GumX86ReferenceKind kind, guint size, GumAddress field, GumAddress pc,
+    GumAddress target);
+static void use_slotted_addressing (TestRelocatorFixture * fixture,
+    TestSlotPool * pool);
+static GumAddress test_slot_pool_take (GumX86Writer * writer,
+    GumAddress value, gpointer user_data);
+static void put_s32 (guint8 * code, gint64 value);
+#endif
 
 static const guint8 cleared_outbuf[TEST_OUTBUF_SIZE] = { 0, };
 

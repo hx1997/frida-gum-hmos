@@ -113,7 +113,7 @@ _gum_v8_instruction_init (GumV8Instruction * self,
   cs_open (GUM_DEFAULT_CS_ARCH, GUM_DEFAULT_CS_MODE, &self->capstone);
   cs_option (self->capstone, CS_OPT_DETAIL, CS_OPT_ON);
 
-  auto module = External::New (isolate, self);
+  auto module = External::New (isolate, self, kExternalPointerTypeTagDefault);
 
   auto klass = _gum_v8_create_class ("Instruction", nullptr, scope, module,
       isolate);
@@ -180,7 +180,12 @@ _gum_v8_instruction_new (csh capstone,
     memcpy (insn_copy, insn, sizeof (cs_insn));
     insn_copy->detail = detail_copy;
     if (detail_copy != NULL)
-      memcpy (detail_copy, insn->detail, sizeof (cs_detail));
+    {
+      if (insn->detail != NULL)
+        memcpy (detail_copy, insn->detail, sizeof (cs_detail));
+      else
+        memset (detail_copy, 0, sizeof (cs_detail));
+    }
 
     value->insn = insn_copy;
   }
@@ -205,7 +210,8 @@ _gum_v8_instruction_new_persistent (GumV8Instruction * module)
   auto template_object = Local<Object>::New (isolate, *module->template_object);
   auto object = template_object->Clone ();
   value->object = new Global<Object> (isolate, object);
-  object->SetAlignedPointerInInternalField (0, value);
+  object->SetAlignedPointerInInternalField (0, value,
+      kEmbedderDataTypeTagDefault);
 
   return value;
 }
@@ -231,7 +237,7 @@ gum_v8_instruction_alloc (GumV8Instruction * module)
   value->target = NULL;
   value->module = module;
 
-  module->core->isolate->AdjustAmountOfExternalAllocatedMemory (
+  module->core->external_memory->Increase (module->core->isolate,
       GUM_INSTRUCTION_FOOTPRINT_ESTIMATE);
 
   return value;
@@ -252,8 +258,8 @@ gum_v8_instruction_free (GumV8InstructionValue * self)
 {
   gum_v8_instruction_dispose (self);
 
-  self->module->core->isolate->AdjustAmountOfExternalAllocatedMemory (
-      -GUM_INSTRUCTION_FOOTPRINT_ESTIMATE);
+  self->module->core->external_memory->Decrease (self->module->core->isolate,
+      GUM_INSTRUCTION_FOOTPRINT_ESTIMATE);
 
   delete self->object;
 
@@ -372,7 +378,12 @@ GUMJS_DEFINE_CLASS_GETTER (gumjs_instruction_get_regs_accessed,
   cs_regs regs_read, regs_write;
   uint8_t regs_read_count, regs_write_count;
 
-  if (cs_regs_access (module->capstone, self->insn,
+  if (self->insn->id == 0)
+  {
+    regs_read_count = 0;
+    regs_write_count = 0;
+  }
+  else if (cs_regs_access (module->capstone, self->insn,
         regs_read, &regs_read_count,
         regs_write, &regs_write_count) != 0)
   {
@@ -436,7 +447,8 @@ GUMJS_DEFINE_CLASS_METHOD (gumjs_instruction_to_string, GumV8InstructionValue)
 
   if (*insn->op_str != '\0')
   {
-    auto str = g_strconcat (insn->mnemonic, " ", insn->op_str, NULL);
+    auto str = g_strconcat (insn->mnemonic, " ", insn->op_str,
+        (const gchar *) NULL);
     info.GetReturnValue ().Set (_gum_v8_string_new_ascii (isolate, str));
     g_free (str);
   }
@@ -904,10 +916,15 @@ gum_arm64_vas_to_string (arm64_vas vas)
   {
     case ARM64_VAS_8B:  return "8b";
     case ARM64_VAS_16B: return "16b";
+    case ARM64_VAS_4B:  return "4b";
+    case ARM64_VAS_1B:  return "1b";
     case ARM64_VAS_4H:  return "4h";
     case ARM64_VAS_8H:  return "8h";
+    case ARM64_VAS_2H:  return "2h";
+    case ARM64_VAS_1H:  return "1h";
     case ARM64_VAS_2S:  return "2s";
     case ARM64_VAS_4S:  return "4s";
+    case ARM64_VAS_1S:  return "1s";
     case ARM64_VAS_1D:  return "1d";
     case ARM64_VAS_2D:  return "2d";
     case ARM64_VAS_1Q:  return "1q";

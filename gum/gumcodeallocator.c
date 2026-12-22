@@ -1,5 +1,7 @@
 /*
- * Copyright (C) 2010-2024 Ole André Vadla Ravnås <oleavr@nowsecure.com>
+ * Copyright (C) 2010-2026 Ole André Vadla Ravnås <oleavr@nowsecure.com>
+ * Copyright (C) 2025 Francesco Tamagni <mrmacete@protonmail.ch>
+ * Copyright (C) 2026 inforcqb <fanjiawei080615@qq.com>
  *
  * Licence: wxWindows Library Licence, Version 3.1
  */
@@ -16,6 +18,9 @@
 #endif
 #ifdef HAVE_ARM64
 # include "gumarm64writer.h"
+#endif
+#ifdef HAVE_DARWIN
+# include "backend-darwin/gumdarwin-priv.h"
 #endif
 
 #include <string.h>
@@ -51,6 +56,7 @@ struct _GumCodePages
 
   GumCodeSegment * segment;
   gpointer data;
+  gpointer pc;
   gsize size;
 
   GumCodeAllocator * allocator;
@@ -97,9 +103,11 @@ struct _GumInsertDeflectorContext
 };
 
 static GumCodeSlice * gum_code_allocator_try_alloc_batch_near (
-    GumCodeAllocator * self, const GumAddressSpec * spec);
+    GumCodeAllocator * self, const GumAddressSpec * spec,
+    gsize size_in_pages);
 
 static void gum_code_pages_unref (GumCodePages * self);
+static gsize gum_code_pages_compute_metadata_size (gsize slice_count);
 
 static gboolean gum_code_slice_is_near (const GumCodeSlice * self,
     const GumAddressSpec * spec);
@@ -136,8 +144,8 @@ gum_code_allocator_init (GumCodeAllocator * allocator,
   allocator->pages_per_batch = 7;
   allocator->slices_per_batch =
       (allocator->pages_per_batch * gum_query_page_size ()) / slice_size;
-  allocator->pages_metadata_size = sizeof (GumCodePages) +
-      ((allocator->slices_per_batch - 1) * sizeof (GumCodeSliceElement));
+  allocator->pages_metadata_size =
+      gum_code_pages_compute_metadata_size (allocator->slices_per_batch);
 
   allocator->uncommitted_pages = NULL;
   allocator->dirty_pages = g_hash_table_new (NULL, NULL);
@@ -174,6 +182,7 @@ gum_code_allocator_try_alloc_slice_near (GumCodeAllocator * self,
                                          gsize alignment)
 {
   GList * cur;
+  GumCodeSlice * result;
 
   for (cur = self->free_slices; cur != NULL; cur = cur->next)
   {
@@ -189,22 +198,32 @@ gum_code_allocator_try_alloc_slice_near (GumCodeAllocator * self,
 
       g_hash_table_add (self->dirty_pages, pages);
 
+      slice->ref_count = 1;
+
       return slice;
     }
   }
 
-  return gum_code_allocator_try_alloc_batch_near (self, spec);
+  result = gum_code_allocator_try_alloc_batch_near (self, spec,
+      self->pages_per_batch);
+#ifdef HAVE_LINUX
+  if (result == NULL && spec != NULL)
+    result = gum_code_allocator_try_alloc_batch_near (self, spec, 1);
+#endif
+
+  return result;
 }
 
 void
 gum_code_allocator_commit (GumCodeAllocator * self)
 {
-  gboolean rwx_supported;
+  gboolean rwx_supported, remap_supported;
   GSList * cur;
   GHashTableIter iter;
   gpointer key;
 
   rwx_supported = gum_query_is_rwx_supported ();
+  remap_supported = gum_memory_can_remap_writable ();
 
   for (cur = self->uncommitted_pages; cur != NULL; cur = cur->next)
   {
@@ -218,7 +237,7 @@ gum_code_allocator_commit (GumCodeAllocator * self)
           gum_code_segment_get_virtual_size (segment),
           gum_code_segment_get_address (segment));
     }
-    else
+    else if (!remap_supported)
     {
       gum_mprotect (pages->data, pages->size, GUM_PAGE_RX);
     }
@@ -244,44 +263,51 @@ gum_code_allocator_commit (GumCodeAllocator * self)
 
 static GumCodeSlice *
 gum_code_allocator_try_alloc_batch_near (GumCodeAllocator * self,
-                                         const GumAddressSpec * spec)
+                                         const GumAddressSpec * spec,
+                                         gsize size_in_pages)
 {
   GumCodeSlice * result = NULL;
-  gboolean rwx_supported, code_segment_supported;
-  gsize page_size, size_in_pages, size_in_bytes;
+  gboolean rwx_supported, code_segment_supported, remap_supported;
+  gsize page_size, size_in_bytes, slice_count;
   GumCodeSegment * segment;
-  gpointer data;
+  gpointer data, pc;
   GumCodePages * pages;
   guint i;
 
   rwx_supported = gum_query_is_rwx_supported ();
   code_segment_supported = gum_code_segment_is_supported ();
+  remap_supported = gum_memory_can_remap_writable ();
 
   page_size = gum_query_page_size ();
-  size_in_pages = self->pages_per_batch;
   size_in_bytes = size_in_pages * page_size;
+  slice_count = size_in_bytes / self->slice_size;
 
   if (rwx_supported || !code_segment_supported)
   {
     GumPageProtection protection;
     GumMemoryRange range;
 
-    protection = rwx_supported ? GUM_PAGE_RWX : GUM_PAGE_RW;
+    if (rwx_supported)
+      protection = GUM_PAGE_RWX;
+    else
+      protection = remap_supported ? GUM_PAGE_RX : GUM_PAGE_RW;
 
     segment = NULL;
     if (spec != NULL)
-    {
-      data = gum_try_alloc_n_pages_near (size_in_pages, protection, spec);
-      if (data == NULL)
-        return NULL;
-    }
+      data = gum_memory_allocate_near (spec, size_in_bytes, page_size,
+          protection);
     else
-    {
-      data = gum_alloc_n_pages (size_in_pages, protection);
-    }
+      data = gum_memory_allocate (NULL, size_in_bytes, page_size, protection);
+    if (data == NULL)
+      return NULL;
 
-    gum_query_page_allocation_range (data, size_in_bytes, &range);
+    range.base_address = GUM_ADDRESS (data);
+    range.size = size_in_bytes;
     gum_cloak_add_range (&range);
+
+    pc = data;
+    if (remap_supported)
+      data = gum_memory_try_remap_writable_pages (data, size_in_pages);
   }
   else
   {
@@ -289,18 +315,20 @@ gum_code_allocator_try_alloc_batch_near (GumCodeAllocator * self,
     if (segment == NULL)
       return NULL;
     data = gum_code_segment_get_address (segment);
+    pc = data;
   }
 
-  pages = g_slice_alloc (self->pages_metadata_size);
-  pages->ref_count = self->slices_per_batch;
+  pages = g_slice_alloc (gum_code_pages_compute_metadata_size (slice_count));
+  pages->ref_count = slice_count;
 
   pages->segment = segment;
   pages->data = data;
+  pages->pc = pc;
   pages->size = size_in_bytes;
 
   pages->allocator = self;
 
-  for (i = self->slices_per_batch; i != 0; i--)
+  for (i = slice_count; i != 0; i--)
   {
     guint slice_index = i - 1;
     GumCodeSliceElement * element = &pages->elements[slice_index];
@@ -309,6 +337,7 @@ gum_code_allocator_try_alloc_batch_near (GumCodeAllocator * self,
 
     slice = &element->slice;
     slice->data = (guint8 *) data + (slice_index * self->slice_size);
+    slice->pc = (guint8 *) pc + (slice_index * self->slice_size);
     slice->size = self->slice_size;
     slice->ref_count = 1;
 
@@ -343,6 +372,8 @@ gum_code_pages_unref (GumCodePages * self)
   self->ref_count--;
   if (self->ref_count == 0)
   {
+    gsize slice_count;
+
     if (self->segment != NULL)
     {
       gum_code_segment_free (self->segment);
@@ -351,14 +382,31 @@ gum_code_pages_unref (GumCodePages * self)
     {
       GumMemoryRange range;
 
-      gum_free_pages (self->data);
+      if (self->pc != self->data)
+      {
+        guint size_in_pages;
 
-      gum_query_page_allocation_range (self->data, self->size, &range);
+        size_in_pages = self->size / gum_query_page_size ();
+        gum_memory_dispose_writable_pages (self->data, size_in_pages);
+      }
+
+      gum_memory_free (self->pc, self->size);
+
+      range.base_address = GUM_ADDRESS (self->pc);
+      range.size = self->size;
       gum_cloak_remove_range (&range);
     }
 
-    g_slice_free1 (self->allocator->pages_metadata_size, self);
+    slice_count = self->size / self->allocator->slice_size;
+    g_slice_free1 (gum_code_pages_compute_metadata_size (slice_count), self);
   }
+}
+
+static gsize
+gum_code_pages_compute_metadata_size (gsize slice_count)
+{
+  return sizeof (GumCodePages) +
+      ((slice_count - 1) * sizeof (GumCodeSliceElement));
 }
 
 GumCodeSlice *
@@ -413,7 +461,7 @@ gum_code_slice_is_near (const GumCodeSlice * self,
 
   near_address = (gssize) spec->near_address;
 
-  slice_start = (gssize) self->data;
+  slice_start = (gssize) self->pc;
   slice_end = slice_start + self->size - 1;
 
   distance_start = ABS (near_address - slice_start);
@@ -430,7 +478,7 @@ gum_code_slice_is_aligned (const GumCodeSlice * slice,
   if (alignment == 0)
     return TRUE;
 
-  return GPOINTER_TO_SIZE (slice->data) % alignment == 0;
+  return GPOINTER_TO_SIZE (slice->pc) % alignment == 0;
 }
 
 GumCodeDeflector *
@@ -543,6 +591,9 @@ gum_code_deflector_dispatcher_new (const GumAddressSpec * caller,
   GumCodeDeflectorDispatcher * dispatcher;
   GumProbeRangeForCodeCaveContext probe_ctx;
   GumInsertDeflectorContext insert_ctx;
+  gboolean remap_supported;
+
+  remap_supported = gum_memory_can_remap_writable ();
 
   probe_ctx.caller = caller;
 
@@ -566,11 +617,13 @@ gum_code_deflector_dispatcher_new (const GumAddressSpec * caller,
   {
     gsize thunk_size;
     GumMemoryRange range;
+    GumPageProtection protection;
 
     thunk_size = gum_query_page_size ();
+    protection = remap_supported ? GUM_PAGE_RX : GUM_PAGE_RW;
 
     dispatcher->thunk =
-        gum_memory_allocate (NULL, thunk_size, thunk_size, GUM_PAGE_RW);
+        gum_memory_allocate (NULL, thunk_size, thunk_size, protection);
     dispatcher->thunk_size = thunk_size;
 
     gum_memory_patch_code (dispatcher->thunk, GUM_MAX_CODE_DEFLECTOR_THUNK_SIZE,
@@ -662,6 +715,22 @@ gum_insert_deflector (gpointer cave,
     gum_thumb_writer_put_ldr_reg_address (&tw, ARM_REG_PC,
         GUM_ADDRESS (ctx->dedicated_target));
   }
+  else if ((gum_query_cpu_features () & GUM_CPU_THUMB2) == 0)
+  {
+    GumArmWriter aw;
+
+    gum_arm_writer_init (&aw, cave);
+    aw.pc = ctx->pc;
+    gum_arm_writer_put_ldr_reg_address (&aw, ARM_REG_PC,
+        GUM_ADDRESS (dispatcher->thunk));
+    gum_arm_writer_flush (&aw);
+    g_assert (gum_arm_writer_offset (&aw) <= ctx->max_size);
+    gum_arm_writer_clear (&aw);
+
+    dispatcher->trampoline = GSIZE_TO_POINTER (ctx->pc);
+
+    return;
+  }
   else
   {
     gum_thumb_writer_init (&tw, cave);
@@ -687,13 +756,13 @@ gum_insert_deflector (gpointer cave,
     gum_arm64_writer_put_push_reg_reg (&aw, ARM64_REG_X0, ARM64_REG_LR);
     gum_arm64_writer_put_ldr_reg_address (&aw, ARM64_REG_X0,
         GUM_ADDRESS (ctx->dedicated_target));
-    gum_arm64_writer_put_br_reg (&aw, ARM64_REG_X0);
+    gum_arm64_writer_put_jmp_reg (&aw, ARM64_REG_X0);
   }
   else
   {
     gum_arm64_writer_put_ldr_reg_address (&aw, ARM64_REG_X0,
-        GUM_ADDRESS (dispatcher->thunk));
-    gum_arm64_writer_put_br_reg (&aw, ARM64_REG_X0);
+        GUM_ADDRESS (gum_sign_code_pointer (dispatcher->thunk)));
+    gum_arm64_writer_put_jmp_reg (&aw, ARM64_REG_X0);
   }
 
   gum_arm64_writer_flush (&aw);
@@ -713,17 +782,48 @@ gum_write_thunk (gpointer thunk,
 # if defined (HAVE_ARM)
   GumThumbWriter tw;
 
+  if ((gum_query_cpu_features () & GUM_CPU_THUMB2) == 0)
+  {
+    GumArmWriter aw;
+
+    gum_arm_writer_init (&aw, thunk);
+    aw.cpu_features = gum_query_cpu_features ();
+    aw.pc = GUM_ADDRESS (dispatcher->thunk);
+
+    gum_arm_writer_put_push_regs (&aw, 4, ARM_REG_R4, ARM_REG_R5,
+        ARM_REG_R9, ARM_REG_R12);
+    gum_arm_writer_put_mov_reg_cpsr (&aw, ARM_REG_R4);
+
+    gum_arm_writer_put_call_address_with_arguments (&aw,
+        GUM_ADDRESS (gum_code_deflector_dispatcher_lookup), 2,
+        GUM_ARG_ADDRESS, GUM_ADDRESS (dispatcher),
+        GUM_ARG_REGISTER, ARM_REG_LR);
+
+    gum_arm_writer_put_mov_cpsr_reg (&aw, ARM_REG_R4);
+    gum_arm_writer_put_pop_regs (&aw, 4, ARM_REG_R4, ARM_REG_R5,
+        ARM_REG_R9, ARM_REG_R12);
+
+    gum_arm_writer_put_bx_reg (&aw, ARM_REG_R0);
+    gum_arm_writer_clear (&aw);
+
+    return;
+  }
+
   gum_thumb_writer_init (&tw, thunk);
   tw.pc = GUM_ADDRESS (dispatcher->thunk);
 
-  gum_thumb_writer_put_push_regs (&tw, 2, ARM_REG_R9, ARM_REG_R12);
+  gum_thumb_writer_put_push_regs (&tw, 4, ARM_REG_R4, ARM_REG_R5,
+      ARM_REG_R9, ARM_REG_R12);
+  gum_thumb_writer_put_mov_reg_cpsr (&tw, ARM_REG_R4);
 
   gum_thumb_writer_put_call_address_with_arguments (&tw,
       GUM_ADDRESS (gum_code_deflector_dispatcher_lookup), 2,
       GUM_ARG_ADDRESS, GUM_ADDRESS (dispatcher),
       GUM_ARG_REGISTER, ARM_REG_LR);
 
-  gum_thumb_writer_put_pop_regs (&tw, 2, ARM_REG_R9, ARM_REG_R12);
+  gum_thumb_writer_put_mov_cpsr_reg (&tw, ARM_REG_R4);
+  gum_thumb_writer_put_pop_regs (&tw, 4, ARM_REG_R4, ARM_REG_R5,
+      ARM_REG_R9, ARM_REG_R12);
 
   gum_thumb_writer_put_bx_reg (&tw, ARM_REG_R0);
   gum_thumb_writer_clear (&tw);
@@ -770,7 +870,7 @@ gum_write_thunk (gpointer thunk,
   gum_arm64_writer_put_instruction (&aw, 0xacc117e4);
   gum_arm64_writer_put_instruction (&aw, 0xacc11fe6);
 
-  gum_arm64_writer_put_br_reg (&aw, ARM64_REG_X0);
+  gum_arm64_writer_put_jmp_reg (&aw, ARM64_REG_X0);
   gum_arm64_writer_clear (&aw);
 # else
   (void) gum_code_deflector_dispatcher_lookup;

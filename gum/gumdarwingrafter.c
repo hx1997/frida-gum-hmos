@@ -1,5 +1,5 @@
 /*
- * Copyright (C) 2021-2022 Ole André Vadla Ravnås <oleavr@nowsecure.com>
+ * Copyright (C) 2021-2026 Ole André Vadla Ravnås <oleavr@nowsecure.com>
  * Copyright (C) 2021-2023 Francesco Tamagni <mrmacete@protonmail.ch>
  *
  * Licence: wxWindows Library Licence, Version 3.1
@@ -8,8 +8,9 @@
 #include "gumdarwingrafter.h"
 
 #include "gumdarwingrafter-priv.h"
-#include "gumdarwinmodule-priv.h"
 #include "gumleb.h"
+#include "gummachomodule-priv.h"
+#include "arch-arm64/gumarm64relocator.h"
 
 #include <glib/gprintf.h>
 #include <errno.h>
@@ -18,6 +19,8 @@
 
 #define GUM_BIND_STATE_RESET_SIZE 2
 #define GUM_MAX_LDR_OFFSET (262143 * 4)
+#define GUM_GRAFTED_HOOK_TRAMPOLINE_PREFIX_SIZE \
+    G_STRUCT_OFFSET (GumGraftedHookTrampoline, on_invoke)
 
 typedef struct _GumGraftedLayout GumGraftedLayout;
 typedef struct _GumSegmentPairDescriptor GumSegmentPairDescriptor;
@@ -29,13 +32,6 @@ typedef struct _GumCollectImportsOperation GumCollectImportsOperation;
 typedef struct _GumImport GumImport;
 typedef struct _GumBindState GumBindState;
 
-enum
-{
-  PROP_0,
-  PROP_PATH,
-  PROP_FLAGS,
-};
-
 struct _GumDarwinGrafter
 {
   GObject parent;
@@ -45,12 +41,20 @@ struct _GumDarwinGrafter
   GArray * code_offsets;
 };
 
+enum
+{
+  PROP_0,
+  PROP_PATH,
+  PROP_FLAGS,
+};
+
 struct _GumGraftedLayout
 {
   gsize page_size;
 
   GumAddress text_address;
   GArray * segment_pair_descriptors;
+  GArray * hook_trampoline_sizes;
   gsize segments_size;
 
   GumAddress linkedit_address;
@@ -130,8 +134,8 @@ struct _GumBindState
 {
   guint segment_index;
   guint64 offset;
-  GumDarwinBindType type;
-  GumDarwinBindOrdinal library_ordinal;
+  GumMachoBindType type;
+  GumMachoBindOrdinal library_ordinal;
   gint64 addend;
   guint16 threaded_table_size;
 };
@@ -142,16 +146,21 @@ static void gum_darwin_grafter_get_property (GObject * object,
 static void gum_darwin_grafter_set_property (GObject * object,
     guint property_id, const GValue * value, GParamSpec * pspec);
 static gboolean gum_darwin_grafter_compute_layout (GumDarwinGrafter * self,
-    GumDarwinModule * module, GumGraftedLayout * layout, GArray ** code_offsets,
+    GumMachoModule * module, GumGraftedLayout * layout, GArray ** code_offsets,
     GArray ** imports, GError ** error);
-static void gum_collect_chained_imports (GumDarwinModule * module,
+static void gum_collect_chained_imports (GumMachoModule * module,
     GumCollectImportsOperation * op);
-static const GumDarwinSegment * gum_find_segment_by_offset (
-    GumDarwinModule * module, gsize offset);
+static const GumMachoSegment * gum_find_segment_by_offset (
+    GumMachoModule * module, gsize offset);
 static gboolean gum_collect_functions (
-    const GumDarwinFunctionStartsDetails * details, gpointer user_data);
-static gboolean gum_collect_import (const GumDarwinBindDetails * details,
+    const GumMachoFunctionStartsDetails * details, gpointer user_data);
+static gboolean gum_collect_import (const GumMachoBindDetails * details,
     gpointer user_data);
+static gboolean gum_darwin_grafter_measure_hook (gconstpointer instruction,
+    GumAddress code_address, GumAddress on_invoke_address, guint * size,
+    GError ** error);
+static gboolean gum_darwin_grafter_write_on_invoke (GumArm64Writer * cw,
+    gconstpointer instruction, GumAddress code_address, GError ** error);
 static void gum_normalize_code_offsets (GArray * code_offsets);
 static int gum_compare_code_offsets (const void * element_a,
     const void * element_b);
@@ -168,6 +177,50 @@ static GByteArray * gum_merge_lazy_binds_into_binds (
     const GumDyldInfoCommand * ic, gconstpointer linkedit);
 static void gum_replay_bind_state_transitions (const guint8 * start,
     const guint8 * end, GumBindState * state);
+
+/**
+ * GumDarwinGrafter:
+ *
+ * Grafts instrumentation trampolines into a Mach-O binary ahead of time.
+ *
+ * Where code signing is strictly enforced, executable pages cannot be patched
+ * at runtime, so [class@Gum.Interceptor] cannot hook by rewriting code on the
+ * fly. The grafter works around this by reserving a trampoline at each chosen
+ * code offset and writing the modified binary back to disk; once that binary is
+ * loaded, the interceptor claims the matching grafted trampoline instead of
+ * patching. This is what the `gum-graft` command-line tool wraps.
+ *
+ * Choose the offsets to instrument explicitly with
+ * [method@Gum.DarwinGrafter.add] and/or have them ingested automatically via
+ * [flags@Gum.DarwinGrafterFlags], then call [method@Gum.DarwinGrafter.graft].
+ *
+ * ```c
+ * g_autoptr(GError) error = NULL;
+ * GumDarwinGrafter * grafter = gum_darwin_grafter_new_from_file (
+ *     "/path/to/app", GUM_DARWIN_GRAFTER_FLAGS_INGEST_FUNCTION_STARTS);
+ *
+ * gum_darwin_grafter_add (grafter, 0x4118);
+ *
+ * if (!gum_darwin_grafter_graft (grafter, &error))
+ *   g_printerr ("Failed to graft: %s\n", error->message);
+ *
+ * g_object_unref (grafter);
+ * ```
+ */
+
+/**
+ * GumDarwinGrafterFlags:
+ * @GUM_DARWIN_GRAFTER_FLAGS_NONE: only graft offsets added explicitly
+ * @GUM_DARWIN_GRAFTER_FLAGS_INGEST_FUNCTION_STARTS: also graft every function
+ *   listed in `LC_FUNCTION_STARTS`
+ * @GUM_DARWIN_GRAFTER_FLAGS_INGEST_IMPORTS: also graft imported functions
+ * @GUM_DARWIN_GRAFTER_FLAGS_TRANSFORM_LAZY_BINDS: rewrite lazy binds into
+ *   regular binds (experimental)
+ *
+ * Controls which code offsets a [class@Gum.DarwinGrafter] picks up
+ * automatically, in addition to those added with
+ * [method@Gum.DarwinGrafter.add].
+ */
 
 G_DEFINE_TYPE (GumDarwinGrafter, gum_darwin_grafter, G_TYPE_OBJECT)
 
@@ -249,6 +302,15 @@ gum_darwin_grafter_set_property (GObject * object,
   }
 }
 
+/**
+ * gum_darwin_grafter_new_from_file:
+ * @path: path to the Mach-O binary to instrument
+ * @flags: flags controlling automatic ingestion of code offsets
+ *
+ * Creates a grafter for the binary at @path.
+ *
+ * Returns: (transfer full): a new #GumDarwinGrafter
+ */
 GumDarwinGrafter *
 gum_darwin_grafter_new_from_file (const gchar * path,
                                   GumDarwinGrafterFlags flags)
@@ -259,6 +321,14 @@ gum_darwin_grafter_new_from_file (const gchar * path,
       NULL);
 }
 
+/**
+ * gum_darwin_grafter_add:
+ * @self: a #GumDarwinGrafter
+ * @code_offset: file offset of the instruction to reserve a trampoline for
+ *
+ * Adds @code_offset to the set of locations that will receive a grafted
+ * trampoline. The offset is relative to the start of the Mach-O image.
+ */
 void
 gum_darwin_grafter_add (GumDarwinGrafter * self,
                         guint32 code_offset)
@@ -266,12 +336,24 @@ gum_darwin_grafter_add (GumDarwinGrafter * self,
   g_array_append_val (self->code_offsets, code_offset);
 }
 
+/**
+ * gum_darwin_grafter_graft:
+ * @self: a #GumDarwinGrafter
+ * @error: return location for a #GError
+ *
+ * Grafts trampolines for all collected code offsets and writes the modified
+ * binary back to its original path. Fails if the binary has already been
+ * grafted; if there is nothing to instrument it succeeds without touching the
+ * file.
+ *
+ * Returns: %TRUE on success, %FALSE on failure with @error set
+ */
 gboolean
 gum_darwin_grafter_graft (GumDarwinGrafter * self,
                           GError ** error)
 {
   gboolean success = FALSE;
-  GumDarwinModule * module;
+  GumMachoModule * module;
   guint i;
   GumGraftedLayout layout;
   GArray * code_offsets = NULL;
@@ -289,16 +371,17 @@ gum_darwin_grafter_graft (GumDarwinGrafter * self,
   FILE * file = NULL;
 
   layout.segment_pair_descriptors = NULL;
+  layout.hook_trampoline_sizes = NULL;
 
-  module = gum_darwin_module_new_from_file (self->path, GUM_CPU_ARM64,
-      GUM_PTRAUTH_INVALID, GUM_DARWIN_MODULE_FLAGS_NONE, error);
+  module = gum_macho_module_new_from_file (self->path, GUM_CPU_ARM64,
+      GUM_PTRAUTH_INVALID, GUM_MACHO_MODULE_FLAGS_NONE, error);
   if (module == NULL)
     goto beach;
 
   for (i = 0; i != module->segments->len; i++)
   {
-    const GumDarwinSegment * segment =
-        &g_array_index (module->segments, GumDarwinSegment, i);
+    const GumMachoSegment * segment =
+        &g_array_index (module->segments, GumMachoSegment, i);
 
     if (g_str_has_prefix (segment->name, "__FRIDA_"))
       goto already_grafted;
@@ -415,6 +498,7 @@ beach:
     g_clear_pointer (&imports, g_array_unref);
     g_clear_pointer (&code_offsets, g_array_unref);
     g_clear_pointer (&layout.segment_pair_descriptors, g_array_unref);
+    g_clear_pointer (&layout.hook_trampoline_sizes, g_array_unref);
     g_clear_object (&module);
 
     return success;
@@ -423,13 +507,14 @@ beach:
 
 static gboolean
 gum_darwin_grafter_compute_layout (GumDarwinGrafter * self,
-                                   GumDarwinModule * module,
+                                   GumMachoModule * module,
                                    GumGraftedLayout * layout,
                                    GArray ** code_offsets,
                                    GArray ** imports,
                                    GError ** error)
 {
   gboolean success = FALSE;
+  const guint8 * image_data = module->image->data;
   guint i;
   GumAddress address_cursor;
   goffset offset_cursor;
@@ -444,8 +529,8 @@ gum_darwin_grafter_compute_layout (GumDarwinGrafter * self,
   layout->linkedit_offset_in = -1;
   for (i = 0; i != module->segments->len; i++)
   {
-    const GumDarwinSegment * segment =
-        &g_array_index (module->segments, GumDarwinSegment, i);
+    const GumMachoSegment * segment =
+        &g_array_index (module->segments, GumMachoSegment, i);
 
     if (strcmp (segment->name, "__TEXT") == 0)
     {
@@ -527,7 +612,7 @@ gum_darwin_grafter_compute_layout (GumDarwinGrafter * self,
     op.functions = *code_offsets;
     op.linkedit = module->image->data;
 
-    gum_darwin_module_enumerate_function_starts (module, gum_collect_functions,
+    gum_macho_module_enumerate_function_starts (module, gum_collect_functions,
         &op);
   }
   gum_normalize_code_offsets (*code_offsets);
@@ -540,12 +625,13 @@ gum_darwin_grafter_compute_layout (GumDarwinGrafter * self,
     op.text_address = layout->text_address;
 
     gum_collect_chained_imports (module, &op);
-    gum_darwin_module_enumerate_binds (module, gum_collect_import, &op);
-    gum_darwin_module_enumerate_lazy_binds (module, gum_collect_import, &op);
+    gum_macho_module_enumerate_binds (module, gum_collect_import, &op);
+    gum_macho_module_enumerate_lazy_binds (module, gum_collect_import, &op);
   }
 
   layout->segment_pair_descriptors = g_array_new (FALSE, FALSE,
       sizeof (GumSegmentPairDescriptor));
+  layout->hook_trampoline_sizes = g_array_new (FALSE, FALSE, sizeof (guint));
 
   pending_imports = (*imports)->len;
   pending_code_offsets = (*code_offsets)->len;
@@ -556,67 +642,60 @@ gum_darwin_grafter_compute_layout (GumDarwinGrafter * self,
   while (pending_imports > 0 || pending_code_offsets > 0)
   {
     GumSegmentPairDescriptor descriptor;
-    gsize code_size = 0;
-    guint used_imports, used_code_offsets;
+    gsize code_size, hooks_size = 0;
+    guint used_imports = 0, used_code_offsets = 0;
     const gsize max_code_size = GUM_MAX_LDR_OFFSET -
         sizeof (GumGraftedHeader) -
         sizeof (GumGraftedImport);
-
-    if (pending_code_offsets > 0)
-    {
-      used_code_offsets =
-          MIN (pending_code_offsets * sizeof (GumGraftedHookTrampoline),
-              max_code_size - sizeof (GumGraftedRuntime)) /
-          sizeof (GumGraftedHookTrampoline);
-
-      if (used_code_offsets == pending_code_offsets)
-      {
-        used_imports =
-            MIN (pending_imports * sizeof (GumGraftedImportTrampoline),
-                max_code_size - sizeof (GumGraftedRuntime) -
-                used_code_offsets * sizeof (GumGraftedHookTrampoline)) /
-            sizeof (GumGraftedImportTrampoline);
-      }
-      else
-      {
-        used_imports = 0;
-      }
-    }
-    else if (pending_imports > 0)
-    {
-      used_imports = MIN (pending_imports * sizeof (GumGraftedImportTrampoline),
-          max_code_size - sizeof (GumGraftedRuntime)) /
-          sizeof (GumGraftedImportTrampoline);
-      used_code_offsets = 0;
-    }
-    else
-    {
-      g_assert_not_reached ();
-    }
 
     descriptor.code_address = address_cursor;
     descriptor.code_offset = offset_cursor;
     descriptor.imports_start = (*imports)->len - pending_imports;
     descriptor.code_offsets_start = (*code_offsets)->len - pending_code_offsets;
 
-    while ((code_size = GUM_ALIGN_SIZE (
-            used_code_offsets * sizeof (GumGraftedHookTrampoline) +
-            used_imports * sizeof (GumGraftedImportTrampoline) +
-            sizeof (GumGraftedRuntime),
-            layout->page_size)) >= max_code_size)
+    while (used_code_offsets != pending_code_offsets)
     {
-      if (used_code_offsets > 0)
+      guint32 code_offset = g_array_index (*code_offsets, guint32,
+          descriptor.code_offsets_start + used_code_offsets);
+      GumAddress on_invoke_address = address_cursor + hooks_size +
+          GUM_GRAFTED_HOOK_TRAMPOLINE_PREFIX_SIZE;
+      guint tramp_size;
+
+      if (!gum_darwin_grafter_measure_hook (image_data + code_offset,
+          layout->text_address + code_offset, on_invoke_address, &tramp_size,
+          error))
       {
-        if (used_imports > 0)
-          used_imports--;
-        else
-          used_code_offsets--;
+        goto beach;
       }
-      else if (used_imports > 0)
+
+      if (GUM_ALIGN_SIZE (hooks_size + tramp_size + sizeof (GumGraftedRuntime),
+          layout->page_size) >= max_code_size)
       {
-        used_imports--;
+        break;
+      }
+
+      g_array_append_val (layout->hook_trampoline_sizes, tramp_size);
+      hooks_size += tramp_size;
+      used_code_offsets++;
+    }
+
+    if (used_code_offsets == pending_code_offsets)
+    {
+      while (used_imports != pending_imports && GUM_ALIGN_SIZE (
+          hooks_size +
+          (used_imports + 1) * sizeof (GumGraftedImportTrampoline) +
+          sizeof (GumGraftedRuntime),
+          layout->page_size) < max_code_size)
+      {
+        used_imports++;
       }
     }
+
+    code_size = GUM_ALIGN_SIZE (
+        hooks_size +
+        used_imports * sizeof (GumGraftedImportTrampoline) +
+        sizeof (GumGraftedRuntime),
+        layout->page_size);
 
     descriptor.code_size = code_size;
     descriptor.num_code_offsets = used_code_offsets;
@@ -669,23 +748,97 @@ beach:
   }
 }
 
+static gboolean
+gum_darwin_grafter_measure_hook (gconstpointer instruction,
+                                 GumAddress code_address,
+                                 GumAddress on_invoke_address,
+                                 guint * size,
+                                 GError ** error)
+{
+  gboolean success;
+  guint8 buffer[128];
+  GumArm64Writer cw;
+
+  gum_arm64_writer_init (&cw, buffer);
+  cw.pc = on_invoke_address;
+
+  success = gum_darwin_grafter_write_on_invoke (&cw, instruction, code_address,
+      error);
+  if (success)
+  {
+    gum_arm64_writer_flush (&cw);
+    *size = GUM_GRAFTED_HOOK_TRAMPOLINE_PREFIX_SIZE +
+        gum_arm64_writer_offset (&cw);
+  }
+
+  gum_arm64_writer_clear (&cw);
+
+  return success;
+}
+
+static gboolean
+gum_darwin_grafter_write_on_invoke (GumArm64Writer * cw,
+                                    gconstpointer instruction,
+                                    GumAddress code_address,
+                                    GError ** error)
+{
+  gboolean success = FALSE;
+  GumArm64Relocator rl;
+  guint reloc_bytes;
+
+  gum_arm64_relocator_init (&rl, instruction, cw);
+  rl.input_pc = code_address;
+
+  reloc_bytes = gum_arm64_relocator_read_one (&rl, NULL);
+  if (reloc_bytes == 0)
+    goto invalid_instruction;
+
+  gum_arm64_relocator_write_all (&rl);
+
+  if (!gum_arm64_relocator_eoi (&rl) &&
+      !gum_arm64_writer_put_b_imm (cw, code_address + reloc_bytes))
+  {
+    goto target_too_far;
+  }
+
+  success = TRUE;
+  goto beach;
+
+invalid_instruction:
+  {
+    g_set_error (error, GUM_ERROR, GUM_ERROR_NOT_SUPPORTED,
+        "Unable to graft undecodable instruction");
+    goto beach;
+  }
+target_too_far:
+  {
+    g_set_error (error, GUM_ERROR, GUM_ERROR_NOT_SUPPORTED,
+        "Unable to graft instruction too far away from its trampoline");
+    goto beach;
+  }
+beach:
+  gum_arm64_relocator_clear (&rl);
+
+  return success;
+}
+
 static void
-gum_collect_chained_imports (GumDarwinModule * module,
+gum_collect_chained_imports (GumMachoModule * module,
                              GumCollectImportsOperation * op)
 {
-  const GumDarwinSegment * linkedit_segment, * segment;
+  const GumMachoSegment * linkedit_segment, * segment;
   gsize i;
-  GumDarwinModuleImage * image;
+  GumMachoModuleImage * image;
   const GumMachHeader64 * mach_header;
   gconstpointer command;
   gsize command_index;
 
-  if (!gum_darwin_module_ensure_image_loaded (module, NULL))
+  if (!gum_macho_module_ensure_image_loaded (module, NULL))
     return;
 
   linkedit_segment = NULL;
   i = 0;
-  while ((segment = gum_darwin_module_get_nth_segment (module, i++)) != NULL)
+  while ((segment = gum_macho_module_get_nth_segment (module, i++)) != NULL)
   {
     if (strcmp (segment->name, "__LINKEDIT") == 0)
     {
@@ -862,14 +1015,14 @@ gum_collect_chained_imports (GumDarwinModule * module,
   }
 }
 
-static const GumDarwinSegment *
-gum_find_segment_by_offset (GumDarwinModule * module,
+static const GumMachoSegment *
+gum_find_segment_by_offset (GumMachoModule * module,
                             gsize offset)
 {
-  const GumDarwinSegment * segment;
+  const GumMachoSegment * segment;
   gsize i = 0;
 
-  while ((segment = gum_darwin_module_get_nth_segment (module, i++)) != NULL)
+  while ((segment = gum_macho_module_get_nth_segment (module, i++)) != NULL)
   {
     if (offset >= segment->file_offset &&
         offset < segment->file_offset + segment->file_size)
@@ -882,7 +1035,7 @@ gum_find_segment_by_offset (GumDarwinModule * module,
 }
 
 static gboolean
-gum_collect_functions (const GumDarwinFunctionStartsDetails * details,
+gum_collect_functions (const GumMachoFunctionStartsDetails * details,
                        gpointer user_data)
 {
   GumCollectFunctionsOperation * op = user_data;
@@ -910,11 +1063,11 @@ gum_collect_functions (const GumDarwinFunctionStartsDetails * details,
 }
 
 static gboolean
-gum_collect_import (const GumDarwinBindDetails * details,
+gum_collect_import (const GumMachoBindDetails * details,
                     gpointer user_data)
 {
   GumCollectImportsOperation * op = user_data;
-  const GumDarwinSegment * segment = details->segment;
+  const GumMachoSegment * segment = details->segment;
   GumImport import;
 
   import.slot_offset = segment->vm_address - op->text_address + details->offset;
@@ -1236,7 +1389,6 @@ gum_darwin_grafter_emit_segments (gpointer output,
   {
     const GumSegmentPairDescriptor * descriptor;
     gpointer code, data;
-    GumGraftedHookTrampoline * hook_trampolines;
     GumGraftedImportTrampoline * import_trampolines;
     GumGraftedHeader * header;
     GumGraftedHook * hook_entries;
@@ -1245,6 +1397,7 @@ gum_darwin_grafter_emit_segments (gpointer output,
     GumAddress runtime_addr, do_begin_invocation_addr, do_end_invocation_addr;
     GumAddress header_addr, begin_invocation_addr, end_invocation_addr;
     GumAddress hook_entries_addr, import_entries_addr;
+    gsize hooks_size, hook_offset;
 
     descriptor = &g_array_index (layout->segment_pair_descriptors,
         GumSegmentPairDescriptor, j);
@@ -1255,10 +1408,15 @@ gum_darwin_grafter_emit_segments (gpointer output,
     memset (code, 0, descriptor->code_size);
     memset (data, 0, descriptor->data_size);
 
-    hook_trampolines = code;
+    hooks_size = 0;
+    for (i = 0; i != descriptor->num_code_offsets; i++)
+    {
+      hooks_size += g_array_index (layout->hook_trampoline_sizes, guint,
+          descriptor->code_offsets_start + i);
+    }
+
     import_trampolines =
-        (GumGraftedImportTrampoline *) (hook_trampolines +
-            descriptor->num_code_offsets);
+        (GumGraftedImportTrampoline *) ((guint8 *) code + hooks_size);
 
     header = data;
     hook_entries = (GumGraftedHook *) (header + 1);
@@ -1270,8 +1428,7 @@ gum_darwin_grafter_emit_segments (gpointer output,
     header->num_imports = descriptor->num_imports;
 
     hook_trampolines_addr = descriptor->code_address;
-    import_trampolines_addr = hook_trampolines_addr +
-        descriptor->num_code_offsets * sizeof (GumGraftedHookTrampoline);
+    import_trampolines_addr = hook_trampolines_addr + hooks_size;
 
     runtime_addr = import_trampolines_addr +
         descriptor->num_imports * sizeof (GumGraftedImportTrampoline);
@@ -1290,11 +1447,14 @@ gum_darwin_grafter_emit_segments (gpointer output,
     import_entries_addr = hook_entries_addr +
         descriptor->num_code_offsets * sizeof (GumGraftedHook);
 
+    hook_offset = 0;
     for (i = 0; i != descriptor->num_code_offsets; i++)
     {
-      guint32 code_offset, * code_instructions, overwritten_insn;
+      guint32 code_offset, * code_instructions, original_insn;
       GumAddress code_addr;
-      GumGraftedHookTrampoline * trampoline = &hook_trampolines[i];
+      guint8 * trampoline = (guint8 *) code + hook_offset;
+      guint tramp_size = g_array_index (layout->hook_trampoline_sizes, guint,
+          descriptor->code_offsets_start + i);
       GumAddress trampoline_addr, on_enter_addr;
       GumGraftedHook * entry = &hook_entries[i];
       GumAddress entry_addr, flags_addr, user_data_addr;
@@ -1305,10 +1465,9 @@ gum_darwin_grafter_emit_segments (gpointer output,
       code_addr = layout->text_address + code_offset;
       code_instructions = (guint32 *) ((guint8 *) output + code_offset);
 
-      overwritten_insn = code_instructions[0];
+      original_insn = code_instructions[0];
 
-      trampoline_addr =
-          hook_trampolines_addr + i * sizeof (GumGraftedHookTrampoline);
+      trampoline_addr = hook_trampolines_addr + hook_offset;
       on_enter_addr = trampoline_addr +
           G_STRUCT_OFFSET (GumGraftedHookTrampoline, on_enter);
 
@@ -1321,7 +1480,7 @@ gum_darwin_grafter_emit_segments (gpointer output,
       gum_arm64_writer_put_b_imm (&cw, on_enter_addr);
       gum_arm64_writer_flush (&cw);
 
-      gum_arm64_writer_reset (&cw, trampoline->on_enter);
+      gum_arm64_writer_reset (&cw, trampoline);
       cw.pc = on_enter_addr;
       gum_arm64_writer_put_push_reg_reg (&cw, ARM64_REG_X16, ARM64_REG_X17);
       gum_arm64_writer_put_ldr_reg_u32_ptr (&cw, ARM64_REG_W16, flags_addr);
@@ -1351,22 +1510,25 @@ gum_darwin_grafter_emit_segments (gpointer output,
 
       g_assert (cw.pc == trampoline_addr +
           G_STRUCT_OFFSET (GumGraftedHookTrampoline, on_invoke));
-      /* TODO: use Arm64Relocator */
-      gum_arm64_writer_put_instruction (&cw, overwritten_insn);
-      gum_arm64_writer_put_b_imm (&cw, code_addr + sizeof (overwritten_insn));
+      if (!gum_darwin_grafter_write_on_invoke (&cw, &original_insn, code_addr,
+          error))
+      {
+        goto beach;
+      }
 
       gum_arm64_writer_flush (&cw);
-      g_assert (
-          gum_arm64_writer_offset (&cw) == sizeof (GumGraftedHookTrampoline));
+      g_assert (gum_arm64_writer_offset (&cw) == tramp_size);
 
       entry->code_offset = code_offset;
       entry->trampoline_offset = trampoline_addr - layout->text_address;
       entry->flags =
-          sizeof (GumGraftedHookTrampoline)                     << 24 |
+          tramp_size                                            << 24 |
           G_STRUCT_OFFSET (GumGraftedHookTrampoline, on_enter)  << 17 |
           G_STRUCT_OFFSET (GumGraftedHookTrampoline, on_leave)  << 10 |
           G_STRUCT_OFFSET (GumGraftedHookTrampoline, on_invoke) <<  3 |
           0x0;
+
+      hook_offset += tramp_size;
     }
 
     for (i = 0; i != descriptor->num_imports; i++)
@@ -1505,7 +1667,7 @@ gum_merge_lazy_binds_into_binds (const GumDyldInfoCommand * ic,
       const guint8 * opcode_start;
       guint8 opcode, immediate;
       gboolean keep;
-      GumDarwinBindOrdinal new_library_ordinal;
+      GumMachoBindOrdinal new_library_ordinal;
       gint64 new_addend;
       guint new_segment_index;
       guint64 new_offset;
@@ -1707,11 +1869,11 @@ gum_replay_bind_state_transitions (const guint8 * start,
         switch (immediate)
         {
           case GUM_BIND_SUBOPCODE_THREADED_SET_BIND_ORDINAL_TABLE_SIZE_ULEB:
-            state->type = GUM_DARWIN_BIND_THREADED_TABLE;
+            state->type = GUM_MACHO_BIND_THREADED_TABLE;
             state->threaded_table_size = gum_read_uleb128 (&p, end);
             break;
           case GUM_BIND_SUBOPCODE_THREADED_APPLY:
-            state->type = GUM_DARWIN_BIND_THREADED_ITEMS;
+            state->type = GUM_MACHO_BIND_THREADED_ITEMS;
             break;
           default:
             return;

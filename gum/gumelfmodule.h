@@ -1,5 +1,5 @@
 /*
- * Copyright (C) 2010-2025 Ole André Vadla Ravnås <oleavr@nowsecure.com>
+ * Copyright (C) 2010-2026 Ole André Vadla Ravnås <oleavr@nowsecure.com>
  *
  * Licence: wxWindows Library Licence, Version 3.1
  */
@@ -11,8 +11,11 @@
 
 G_BEGIN_DECLS
 
-#define GUM_ELF_TYPE_MODULE (gum_elf_module_get_type ())
-G_DECLARE_FINAL_TYPE (GumElfModule, gum_elf_module, GUM_ELF, MODULE, GObject)
+#define GUM_TYPE_ELF_MODULE (gum_elf_module_get_type ())
+G_DECLARE_FINAL_TYPE (GumElfModule, gum_elf_module, GUM, ELF_MODULE, GObject)
+
+#define GUM_TYPE_ELF_SECTION_DETAILS (gum_elf_section_details_get_type ())
+#define GUM_TYPE_ELF_SYMBOL_DETAILS (gum_elf_symbol_details_get_type ())
 
 typedef enum {
   GUM_ELF_NONE,
@@ -259,6 +262,7 @@ typedef enum {
   GUM_ELF_SECTION_SYMTAB_SHNDX,
   GUM_ELF_SECTION_RELR,
   GUM_ELF_SECTION_NUM,
+  GUM_ELF_SECTION_ANDROID_RELR   = 0x6fffff00,
   GUM_ELF_SECTION_GNU_ATTRIBUTES = 0x6ffffff5,
   GUM_ELF_SECTION_GNU_HASH       = 0x6ffffff6,
   GUM_ELF_SECTION_GNU_LIBLIST    = 0x6ffffff7,
@@ -934,6 +938,9 @@ struct _GumElfSectionDetails
   guint64 alignment;
   guint64 entry_size;
   GumPageProtection protection;
+
+  /*< private >*/
+  gint ref_count;
 };
 
 struct _GumElfRelocationDetails
@@ -959,7 +966,7 @@ struct _GumElfSymbolDetails
   GumElfSymbolType type;
   GumElfSymbolBind bind;
   guint16 shdr_index;
-  const GumElfSectionDetails * section;
+  GumElfSectionDetails * section;
 };
 
 struct _GumElfNoteHeader
@@ -989,6 +996,7 @@ GUM_API GumAddress gum_elf_module_get_preferred_address (GumElfModule * self);
 GUM_API guint64 gum_elf_module_get_mapped_size (GumElfModule * self);
 GUM_API GumAddress gum_elf_module_get_entrypoint (GumElfModule * self);
 GUM_API const gchar * gum_elf_module_get_interpreter (GumElfModule * self);
+GUM_API const gchar * gum_elf_module_get_soname (GumElfModule * self);
 GUM_API const gchar * gum_elf_module_get_source_path (GumElfModule * self);
 GUM_API GBytes * gum_elf_module_get_source_blob (GumElfModule * self);
 GUM_API GumElfSourceMode gum_elf_module_get_source_mode (GumElfModule * self);
@@ -1009,6 +1017,8 @@ GUM_API void gum_elf_module_enumerate_exports (GumElfModule * self,
     GumFoundExportFunc func, gpointer user_data);
 GUM_API void gum_elf_module_enumerate_dynamic_symbols (GumElfModule * self,
     GumFoundElfSymbolFunc func, gpointer user_data);
+GUM_API gboolean gum_elf_module_find_dynamic_symbol_by_name (
+    GumElfModule * self, const gchar * name, GumElfSymbolDetails * details);
 GUM_API void gum_elf_module_enumerate_symbols (GumElfModule * self,
     GumFoundElfSymbolFunc func, gpointer user_data);
 GUM_API void gum_elf_module_enumerate_dependencies (GumElfModule * self,
@@ -1018,6 +1028,16 @@ GUM_API GumAddress gum_elf_module_translate_to_offline (GumElfModule * self,
     GumAddress online_address);
 GUM_API GumAddress gum_elf_module_translate_to_online (GumElfModule * self,
     GumAddress offline_address);
+
+GUM_API GType gum_elf_section_details_get_type (void) G_GNUC_CONST;
+GUM_API GumElfSectionDetails * gum_elf_section_details_ref (
+    GumElfSectionDetails * details);
+GUM_API void gum_elf_section_details_unref (GumElfSectionDetails * details);
+
+GUM_API GType gum_elf_symbol_details_get_type (void) G_GNUC_CONST;
+GUM_API GumElfSymbolDetails * gum_elf_symbol_details_copy (
+    const GumElfSymbolDetails * details);
+GUM_API void gum_elf_symbol_details_free (GumElfSymbolDetails * details);
 
 G_END_DECLS
 

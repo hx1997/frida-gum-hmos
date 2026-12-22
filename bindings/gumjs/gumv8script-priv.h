@@ -1,6 +1,7 @@
 /*
- * Copyright (C) 2015-2025 Ole André Vadla Ravnås <oleavr@nowsecure.com>
+ * Copyright (C) 2015-2026 Ole André Vadla Ravnås <oleavr@nowsecure.com>
  * Copyright (C) 2024 Håvard Sørbø <havard@hsorbo.no>
+ * Copyright (C) 2026 Thanos Petsas <thanpetsas@gmail.com>
  *
  * Licence: wxWindows Library Licence, Version 3.1
  */
@@ -8,12 +9,14 @@
 #ifndef __GUM_V8_SCRIPT_PRIV_H__
 #define __GUM_V8_SCRIPT_PRIV_H__
 
+#include "gumv8api.h"
 #include "gumv8apiresolver.h"
 #include "gumv8checksum.h"
 #include "gumv8cloak.h"
 #include "gumv8cmodule.h"
 #include "gumv8coderelocator.h"
 #include "gumv8codewriter.h"
+#include "gumv8controlflowgraph.h"
 #include "gumv8core.h"
 #include "gumv8file.h"
 #include "gumv8instruction.h"
@@ -48,6 +51,13 @@ enum GumScriptState
   GUM_SCRIPT_STATE_UNLOADED
 };
 
+enum GumInterruptState
+{
+  GUM_INTERRUPT_NONE,
+  GUM_INTERRUPT_ONCE,
+  GUM_INTERRUPT_FOREVER
+};
+
 enum GumV8InspectorState
 {
   GUM_V8_RUNNING,
@@ -77,8 +87,12 @@ struct _GumV8Script
   GumV8ScriptBackend * backend;
 
   GumScriptState state;
+  GRecMutex interrupt_mutex;
+  GumInterruptState interrupt;
+  gboolean executing;
   GSList * on_unload;
   v8::Isolate * isolate;
+  gsize isolate_serial;
   GumV8Core core;
   GumV8Kernel kernel;
   GumV8Memory memory;
@@ -87,8 +101,10 @@ struct _GumV8Script
   GumV8Process process;
   GumV8File file;
   GumV8Checksum checksum;
+#ifndef G_OS_NONE
   GumV8Stream stream;
   GumV8Socket socket;
+#endif
 #ifdef HAVE_SQLITE
   GumV8Database database;
 #endif
@@ -97,12 +113,14 @@ struct _GumV8Script
   GumV8Symbol symbol;
   GumV8CModule cmodule;
   GumV8Instruction instruction;
+  GumV8ControlFlowGraph control_flow_graph;
   GumV8CodeWriter code_writer;
   GumV8CodeRelocator code_relocator;
   GumV8Stalker stalker;
   GumV8Cloak cloak;
   GumV8Sampler sampler;
   GumV8Profiler profiler;
+  GumV8Api api;
 
   v8::Global<v8::Context> * context;
   GumESProgram * program;
@@ -157,5 +175,6 @@ G_GNUC_INTERNAL v8::MaybeLocal<v8::Module> _gum_v8_script_load_module (
     GumV8Script * self, const gchar * name, const gchar * source);
 G_GNUC_INTERNAL void _gum_v8_script_register_source_map (GumV8Script * self,
     const gchar * name, gchar * source_map);
+G_GNUC_INTERNAL void _gum_v8_script_handle_termination (GumV8Script * self);
 
 #endif

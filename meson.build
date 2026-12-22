@@ -27,6 +27,10 @@ if host_os_family == 'android'
   host_os_family = 'linux'
 endif
 host_os = host_machine.subsystem().split('-')[0]
+host_config = ''
+if host_machine.subsystem().contains('-')
+  host_config = '-' + host_machine.subsystem().split('-')[1]
+endif
 if host_machine.cpu_family() == 'arm'
   host_arch = 'arm'
   host_abi = 'arm'
@@ -86,8 +90,7 @@ if host_arch == 'arm'
   endif
 endif
 
-if host_os_family == 'darwin'
-  have_ptrauth_src = '''
+have_ptrauth_src = '''
 #ifdef __clang__
 # if __has_feature (ptrauth_calls)
 #  define HAVE_PTRAUTH 1
@@ -98,13 +101,10 @@ if host_os_family == 'darwin'
 # error Pointer authentication not supported
 #endif
 '''
-  have_ptrauth = cc.compiles(have_ptrauth_src, name: 'pointer authentication')
+have_ptrauth = cc.compiles(have_ptrauth_src, name: 'pointer authentication')
 
-  if host_arch == 'arm64' and have_ptrauth
-    host_abi = 'arm64e'
-  endif
-else
-  have_ptrauth = false
+if host_os_family == 'darwin' and host_arch == 'arm64' and have_ptrauth
+  host_abi = 'arm64e'
 endif
 
 if cc.sizeof('void *') == 8
@@ -113,12 +113,16 @@ else
   host_cpu_mode = '32'
 endif
 
+host_is_prospero = host_os_family == 'freebsd' and cc.get_define('__PROSPERO__') != ''
+
 if host_os_family == 'windows'
   host_executable_format = 'pe'
 elif host_os_family == 'darwin'
   host_executable_format = 'macho'
 elif host_os_family in ['linux', 'freebsd', 'qnx']
   host_executable_format = 'elf'
+elif host_os_family == 'none'
+  host_executable_format = 'none'
 else
   error('Unsupported OS family:', host_os_family)
 endif
@@ -146,8 +150,17 @@ endif
 
 gumpp_opt = get_option('gumpp')
 gumjs_opt = get_option('gumjs')
+inspector_opt = get_option('inspector')
 have_gumpp = not gumpp_opt.disabled()
 have_gumjs = not gumjs_opt.disabled()
+if inspector_opt.auto()
+  have_inspector = have_gumjs and host_os_family != 'none'
+else
+  have_inspector = inspector_opt.enabled()
+  if have_inspector and host_os_family == 'none'
+    error('Inspector not available for OS-less builds')
+  endif
+endif
 
 tests_opt = get_option('tests')
 if tests_opt.auto()
@@ -158,7 +171,10 @@ endif
 
 allocator = get_option('allocator')
 if allocator == 'auto'
-  allocator = diet ? 'system' : 'internal'
+  allocator = ((host_os_family == 'none') or diet) ? 'system' : 'internal'
+endif
+if host_os_family == 'none' and allocator != 'system'
+  error('Internal allocator is not supported for os == none')
 endif
 if allocator == 'system'
   cdata.set('GUM_USE_SYSTEM_ALLOC', 1)
@@ -169,9 +185,15 @@ if have_jailbreak
   cdata.set('HAVE_JAILBREAK', 1)
 endif
 
-cdata.set('HAVE_' + host_os_family.to_upper(), 1)
-if host_os != host_os_family
-  cdata.set('HAVE_' + host_os.to_upper(), 1)
+if host_os_family != 'none'
+  cdata.set('HAVE_' + host_os_family.to_upper(), 1)
+  if host_os != host_os_family
+    cdata.set('HAVE_' + host_os.to_upper(), 1)
+  endif
+endif
+
+if host_is_prospero
+  cdata.set('HAVE_PROSPERO', 1)
 endif
 
 cpu_defines = [
@@ -190,6 +212,13 @@ endforeach
 
 if host_executable_format == 'elf'
   cdata.set('HAVE_ELF', 1)
+endif
+
+# Which convention the code we instrument follows. It is our own everywhere except on a
+# bare-metal build aimed at a kernel that does not share it, and nothing about the compiler
+# says so, the machine being what knows.
+if meson.get_external_property('target_abi', '') == 'microsoft'
+  cdata.set('GUM_TARGET_ABI_WINDOWS', 1)
 endif
 
 if have_ptrauth
@@ -215,6 +244,7 @@ if cc.compiles('#include <asm/prctl.h>', name: 'asm/prctl.h is available')
 endif
 
 functions = [
+  ['getauxval', ['sys/auxv.h']],
   ['madvise', []],
   ['posix_madvise', []],
   ['posix_spawnattr_init', ['spawn.h']]
@@ -261,12 +291,15 @@ if host_os == 'linux'
 #endif
 '''
   if cc.compiles(glibc_src, name: 'compiling for glibc')
-    cdata.set('HAVE_GLIBC', 1)
+    libc = 'glibc'
   elif cc.compiles(uclibc_src, name: 'compiling for uClibc')
-    cdata.set('HAVE_UCLIBC', 1)
+    libc = 'uclibc'
   else
-    cdata.set('HAVE_MUSL', 1)
+    libc = 'musl'
   endif
+  cdata.set('HAVE_' + libc.to_upper(), 1)
+else
+  libc = 'other'
 endif
 
 if cc.has_member('struct mallinfo', 'arena', prefix: '#include <malloc.h>')
@@ -339,6 +372,7 @@ threads_dep = dependency('threads')
 
 if allocator == 'internal' or have_gumjs
   ffi_options = [
+    'default_library=static',
     'exe_static_tramp=false',
     'tests=false',
   ]
@@ -347,16 +381,22 @@ else
   ffi_dep = disabler()
 endif
 
+glib_version_req = '>=2.72'
 glib_options = [
+  'default_library=static',
   'diet=' + diet.to_string(),
   'printf=' + allocator,
   'cocoa=disabled',
   'selinux=disabled',
   'xattr=false',
   'libmount=disabled',
+  'sysprof=disabled',
   'tests=false',
   'nls=disabled',
 ]
+if host_os_family in ['darwin', 'qnx', 'none'] or host_os == 'android' or libc == 'uclibc'
+  glib_options += 'iconv=external'
+endif
 if optimize_for_prod
   glib_options += [
     'glib_debug=disabled',
@@ -364,36 +404,79 @@ if optimize_for_prod
     'glib_checks=false',
   ]
 endif
-glib_dep = dependency('glib-2.0', version: '>=2.72', default_options: glib_options)
+glib_dep = dependency('glib-2.0', version: glib_version_req, default_options: glib_options)
 gobject_dep = dependency('gobject-2.0')
 gio_os_package_name = (host_os_family == 'windows') ? 'gio-windows-2.0' : 'gio-unix-2.0'
-if have_gumjs
-  gio_dep = dependency('gio-2.0')
-  gio_os_package_dep = dependency(gio_os_package_name)
-else
-  gio_dep = disabler()
-  gio_os_package_dep = disabler()
-endif
+gio_dep = dependency('gio-2.0')
+gio_os_package_dep = dependency(gio_os_package_name)
 
+frida_glib_probe = '''
+#include <glib.h>
+void * _frida_detect_glib_fork (void) { return (void *) g_thread_set_callbacks; }
+'''
+
+glib_dep_native = dependency('glib-2.0', version: glib_version_req, native: true, default_options: glib_options)
+native_cc = meson.get_compiler('c', native: true)
+if glib_dep_native.type_name() == 'internal' or native_cc.compiles(frida_glib_probe, dependencies: [glib_dep_native], name: 'Frida GLib fork (native)')
+  add_project_arguments('-DHAVE_FRIDA_GLIB=1', language: languages, native: true)
+endif
 gio_dep_native = dependency('gio-2.0', native: true)
 
-capstone_arch_mappings = {
-  'x86_64': 'x86',
-  's390x': 'sysz',
-}
 capstone_options = [
+  'default_library=static',
   'profile=' + (diet ? 'tiny' : 'full'),
-  'archs=' + capstone_arch_mappings.get(host_arch, host_arch),
+  'archs=all',
+  'use_arch_registration=true',
   'x86_att_disable=true',
   'cli=disabled',
 ]
 capstone_dep = dependency('capstone', version: '>=5.0.0', default_options: capstone_options)
+if capstone_dep.type_name() != 'internal' \
+    and not cc.has_header_symbol('capstone.h', 'cs_arch_register_x86',
+      dependencies: [capstone_dep])
+  add_project_arguments(
+    '-Dcs_arch_register_x86()=',
+    '-Dcs_arch_register_arm()=',
+    '-Dcs_arch_register_arm64()=',
+    '-Dcs_arch_register_mips()=',
+    language: languages,
+  )
+endif
 
-lzma_dep = dependency('liblzma', required: build_tests)
+lzma_dep = dependency('liblzma', required: build_tests, default_options: [
+  'default_library=static',
+  'cli=disabled',
+])
 if lzma_dep.found()
   cdata.set('HAVE_LZMA', 1)
   extra_requires_private += 'liblzma'
 endif
+
+use_cfabric = ((host_os_family == 'windows' and host_arch in ['x86_64', 'arm64'])
+               or (host_os_family in ['darwin', 'linux']
+                   and host_arch in ['x86_64', 'arm64']
+                   and host_machine.endian() == 'little'))
+if use_cfabric
+  libcfabric_dep = dependency('libcfabric', default_options: ['default_library=static'])
+  libtcc_dep = dependency('', required: false)
+else
+  libcfabric_dep = dependency('', required: false)
+  libtcc_dep = dependency('libtcc',
+    required: (host_abi in ['arm', 'arm64'] and host_machine.endian() == 'little')
+              or (host_abi not in ['arm', 'arm64'] and host_arch not in ['mips', 'mips64']),
+    default_options: ['default_library=static'],
+  )
+endif
+cdata.set('HAVE_CFABRIC', libcfabric_dep.found())
+cdata.set('HAVE_TINYCC', libtcc_dep.found())
+
+json_glib_dep = dependency('json-glib-1.0', default_options: [
+  'default_library=static',
+  'introspection=disabled',
+  'gtk_doc=disabled',
+  'tests=false',
+  'nls=disabled',
+])
 
 if glib_dep.type_name() == 'internal'
   have_shared_glib = not static
@@ -422,6 +505,7 @@ if get_option('devkits').length() != 0
   mkdevkit = [python, releng / 'mkdevkit.py']
   uninstalled_dir = meson.global_build_root() / 'meson-uninstalled'
   devkit_options = [
+    '--dep-symbol-scope', get_option('devkit_symbol_scope'),
     '--cc', '>>>', cc.cmd_array(), '<<<',
     '--c-args', '>>>', get_option('c_args'), '<<<',
     '--pkg-config', '>>>', find_program('pkg-config'), '<<<',
@@ -446,7 +530,7 @@ if get_option('devkits').length() != 0
   endif
 endif
 
-if glib_dep.type_name() == 'internal' or cc.has_function('g_thread_set_callbacks', dependencies: [glib_dep])
+if glib_dep.type_name() == 'internal' or cc.compiles(frida_glib_probe, dependencies: [glib_dep], name: 'Frida GLib fork')
   cdata.set('HAVE_FRIDA_GLIB', 1)
 endif
 
@@ -484,12 +568,18 @@ if host_os == 'android'
   extra_libs_private += ['-llog']
 endif
 
+if host_is_prospero
+  extra_deps += cc.find_library('unwind')
+endif
+
 if host_os_family in ['linux', 'freebsd', 'qnx']
   libunwind_dep = dependency('libunwind', default_options: [
-    'generic_library=disabled',
-    'coredump_library=disabled',
-    'ptrace_library=disabled',
-    'setjmp_library=disabled',
+    'default_library=static',
+    'coredump=disabled',
+    'ptrace=disabled',
+    'nto=disabled',
+    'setjmp=disabled',
+    'documentation=disabled',
     'msabi_support=false',
     'minidebuginfo=enabled',
     'zlibdebuginfo=enabled',
@@ -497,7 +587,15 @@ if host_os_family in ['linux', 'freebsd', 'qnx']
   cdata.set('HAVE_LIBUNWIND', 1)
   extra_requires_private += ['libunwind']
 
-  libdwarf_dep = dependency('libdwarf', required: false)
+  libdwarf_options = [
+    'default_library=static',
+    'decompression=false',
+  ]
+  libdwarf_dep = dependency('libdwarf', required: false, default_options: libdwarf_options)
+  if libdwarf_dep.found() and libdwarf_dep.type_name() != 'internal' \
+      and not cc.has_header('dwarf.h', dependencies: libdwarf_dep)
+    libdwarf_dep = disabler()
+  endif
   if not libdwarf_dep.found()
     found = false
     if not meson.is_cross_build()
@@ -512,7 +610,7 @@ if host_os_family in ['linux', 'freebsd', 'qnx']
       endforeach
     endif
     if not found
-      libdwarf_dep = dependency('libdwarf', required: true)
+      libdwarf_dep = dependency('libdwarf', required: true, default_options: libdwarf_options)
     endif
   endif
 
@@ -524,6 +622,7 @@ endif
 
 if host_os == 'android'
   minizip_dep = dependency('minizip', required: false, default_options: [
+    'default_library=static',
     'zlib=enabled',
     'lzma=disabled',
   ])
@@ -535,6 +634,7 @@ if host_os == 'android'
 endif
 
 openssl_options = [
+  'default_library=static',
   'cli=disabled',
 ]
 if host_os_family == 'windows' and cc.get_argument_syntax() != 'msvc'
@@ -547,6 +647,7 @@ dependency('openssl',
 )
 
 tls_provider_dep = dependency('gioopenssl', required: false, default_options: [
+  'default_library=static',
   'gnutls=disabled',
   'openssl=enabled',
   'libproxy=disabled',
@@ -562,15 +663,44 @@ if have_gumpp
 endif
 
 gumjs_extra_requires = []
+if have_inspector
+  libsoup_dep = dependency('libsoup-3.0',
+    required: have_inspector,
+    default_options: [
+      'default_library=static',
+      'gssapi=disabled',
+      'ntlm=disabled',
+      'brotli=disabled',
+      'zstd=disabled',
+      'tls_check=false',
+      'introspection=disabled',
+      'vapi=disabled',
+      'docs=disabled',
+      'examples=disabled',
+      'tests=false',
+      'sysprof=disabled',
+    ],
+  )
+endif
+
 if have_gumjs
   cdata.set('HAVE_GUMJS', 1)
 
   quickjs_options = [
+    'default_library=static',
     'libc=false',
-    'bignum=true',
     'atomics=disabled',
-    'stack_check=disabled',
+    'stack_check=' + ((host_os_family == 'none') ? 'enabled' : 'disabled'),
+    'stack_mode=' + ((host_os_family == 'none') ? 'optimize' : 'default'),
   ]
+
+  if host_os_family == 'none'
+    # A floor, not a measurement of the target in front of us: the runtime gets
+    # whatever stack its host hands a kernel thread, and the parser overshoots the
+    # limit before rechecking. 14 KiB overflows on arm64 Linux, 12 KiB does not.
+    cdata.set('HAVE_TINY_STACK', 1)
+    cdata.set('GUM_QUICK_TINY_STACK_SIZE', 12 * 1024)
+  endif
 
   quickjs_dep = dependency('quickjs', required: get_option('quickjs'), default_options: quickjs_options)
   cdata.set('HAVE_QUICKJS', quickjs_dep.found())
@@ -579,21 +709,21 @@ if have_gumjs
     quickjs_dep_native = dependency('quickjs', native: true, default_options: quickjs_options)
   endif
 
-  v8_dep = dependency('v8-10.0',
-    version: '>=10.6.122',
+  v8_dep = dependency('v8-15.7',
+    version: '>=15.7.0',
     required: get_option('v8'),
     default_options: [
+      'default_library=static',
       'debug=false',
       'embedder_string=-frida',
       'snapshot_compression=disabled',
       'pointer_compression=disabled',
-      'shared_ro_heap=disabled',
       'cppgc_caged_heap=disabled',
     ],
   )
   cdata.set('HAVE_V8', v8_dep.found())
   if v8_dep.found()
-    gumjs_extra_requires += 'v8-10.0'
+    gumjs_extra_requires += 'v8-15.7'
   endif
 
   if not (quickjs_dep.found() or v8_dep.found())
@@ -602,37 +732,12 @@ if have_gumjs
 
   gumjs_extra_requires += [gio_os_package_name]
 
-  json_glib_dep = dependency('json-glib-1.0', default_options: [
-    'introspection=disabled',
-    'gtk_doc=disabled',
-    'tests=false',
-  ])
-
-  libtcc_dep = dependency('libtcc',
-    required: (host_abi in ['arm', 'arm64'] and host_machine.endian() == 'little')
-              or (host_abi not in ['arm', 'arm64'] and host_arch not in ['mips', 'mips64'])
-  )
-  cdata.set('HAVE_TINYCC', libtcc_dep.found())
-
   if host_arch == 'arm' and cc.has_function('__aeabi_memmove')
     cdata.set('HAVE_AEABI_MEMORY_BUILTINS', 1)
   endif
 
-  sqlite_dep = dependency('sqlite3', required: get_option('database'))
+  sqlite_dep = dependency('sqlite3', required: get_option('database'), default_options: ['default_library=static'])
   cdata.set('HAVE_SQLITE', sqlite_dep.found())
-
-  libsoup_dep = dependency('libsoup-3.0', default_options: [
-    'gssapi=disabled',
-    'ntlm=disabled',
-    'brotli=disabled',
-    'tls_check=false',
-    'introspection=disabled',
-    'vapi=disabled',
-    'docs=disabled',
-    'examples=disabled',
-    'tests=false',
-    'sysprof=disabled',
-  ])
 else
   v8_dep = disabler()
 endif
@@ -700,10 +805,17 @@ endif
 
 if host_os_family == 'freebsd'
   gum_incdirs += include_directories('gum' / 'backend-freebsd' / 'include')
+  if host_is_prospero
+    gum_incdirs += include_directories('gum' / 'backend-prospero')
+  endif
 endif
 
 if host_os_family == 'qnx'
   gum_incdirs += include_directories('gum' / 'backend-qnx' / 'include')
+endif
+
+if host_os_family == 'none'
+  gum_incdirs += include_directories('gum' / 'backend-barebone' / 'include')
 endif
 
 if host_executable_format == 'elf'
@@ -714,7 +826,8 @@ if libunwind_dep.found()
   gum_incdirs += include_directories('gum' / 'backend-libunwind' / 'include')
 endif
 
-install_header_basedir = 'frida-' + api_version
+frida_libdir_name = 'frida-' + api_version
+install_header_basedir = frida_libdir_name
 install_header_subdir = install_header_basedir + '/gum'
 
 subdir('ext')
@@ -722,7 +835,9 @@ subdir('gum')
 subdir('libs')
 subdir('bindings')
 subdir('vapi')
-subdir('tools')
+if host_os_family != 'none'
+  subdir('tools')
+endif
 
 if build_tests
   subdir('tests')

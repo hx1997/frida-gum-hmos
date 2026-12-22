@@ -1,16 +1,17 @@
 /*
- * Copyright (C) 2018-2024 Ole André Vadla Ravnås <oleavr@nowsecure.com>
+ * Copyright (C) 2018-2026 Ole André Vadla Ravnås <oleavr@nowsecure.com>
  * Copyright (C)      2021 Abdelrahman Eid <hot3eed@gmail.com>
+ * Copyright (C)      2025 Francesco Tamagni <mrmacete@protonmail.ch>
  *
  * Licence: wxWindows Library Licence, Version 3.1
  */
 
-#include "gum/gumdarwinsymbolicator.h"
+#include "gumdarwinsymbolicator-priv.h"
 
 #include "gum-init.h"
 #include "gumapiresolver.h"
-#include "gumdarwinmodule.h"
 #include "gumleb.h"
+#include "gummachomodule.h"
 #include "gummodule-darwin.h"
 #include "gummodulemap.h"
 #include "gumobjcapiresolver-priv.h"
@@ -32,6 +33,7 @@ typedef CSTypeRef CSSymbolOwnerRef;
 typedef CSTypeRef CSSourceInfoRef;
 
 typedef int (^ CSEachSymbolBlock) (CSSymbolRef symbol);
+typedef int (^ CSEachSymbolOwnerBlock) (CSSymbolOwnerRef owner);
 
 typedef struct _GumCollectFunctionsOperation GumCollectFunctionsOperation;
 typedef struct _GumFunction GumFunction;
@@ -54,6 +56,7 @@ struct _GumDarwinSymbolicator
 
   CSSymbolicatorRef handle;
 
+  GRWLock rwlock;
   GumApiResolver * objc_resolver;
   GumModuleMap * modules;
   GHashTable * functions;
@@ -75,7 +78,7 @@ struct _CSRange
 
 struct _GumCollectFunctionsOperation
 {
-  GumDarwinModule * module;
+  GumMachoModule * module;
   gconstpointer linkedit;
   GArray * functions;
 };
@@ -89,7 +92,7 @@ struct _GumFunction
 struct _GumSectionFromAddressOperation
 {
   GumAddress address;
-  GumDarwinSectionDetails sect_details;
+  GumMachoSectionDetails sect_details;
 };
 
 static void gum_darwin_symbolicator_dispose (GObject * object);
@@ -98,17 +101,21 @@ static void gum_darwin_symbolicator_get_property (GObject * object,
     guint property_id, GValue * value, GParamSpec * pspec);
 static void gum_darwin_symbolicator_set_property (GObject * object,
     guint property_id, const GValue * value, GParamSpec * pspec);
+static void gum_darwin_symbolicator_foreach_symbol_with_name (
+    GumDarwinSymbolicator * self, const gchar * name, CSEachSymbolBlock block);
+static gboolean gum_is_c_identifier (const gchar * name);
 static gboolean gum_darwin_symbolicator_synthesize_details_from_address (
     GumDarwinSymbolicator * self, GumAddress address,
     GumDebugSymbolDetails * details);
 static GArray * gum_darwin_symbolicator_get_functions_for_module (
-    GumDarwinSymbolicator * self, GumDarwinModule * module);
+    GumDarwinSymbolicator * self, GumMachoModule * module,
+    gboolean write_locked);
 static gboolean gum_collect_functions (
-    const GumDarwinFunctionStartsDetails * details, gpointer user_data);
+    const GumMachoFunctionStartsDetails * details, gpointer user_data);
 static gint gum_compare_functions (const GumFunction * key,
     const GumFunction * b);
 static gboolean gum_get_section_from_address (
-    const GumDarwinSectionDetails * details, gpointer user_data);
+    const GumMachoSectionDetails * details, gpointer user_data);
 
 static cpu_type_t gum_cpu_type_to_darwin (GumCpuType cpu_type);
 static GumAddress gum_cs_symbol_address (CSSymbolRef symbol);
@@ -142,6 +149,14 @@ GUM_DECLARE_CS_FUNC (SymbolicatorForeachSymbolAtTime, int,
 GUM_DECLARE_CS_FUNC (SymbolicatorForeachSymbolWithNameAtTime, int,
     (CSSymbolicatorRef symbolicator, const char * name, CSTime time,
     CSEachSymbolBlock block));
+GUM_DECLARE_CS_FUNC (SymbolicatorForeachSymbolWithMangledNameAtTime, int,
+    (CSSymbolicatorRef symbolicator, const char * name, CSTime time,
+    CSEachSymbolBlock block));
+GUM_DECLARE_CS_FUNC (SymbolicatorForeachSymbolOwnerWithPathAtTime, int,
+    (CSSymbolicatorRef symbolicator, const char * path, CSTime time,
+    CSEachSymbolOwnerBlock block));
+GUM_DECLARE_CS_FUNC (SymbolicatorAddSymbolOwner, void,
+    (CSSymbolicatorRef symbolicator, CSSymbolOwnerRef owner));
 
 GUM_DECLARE_CS_FUNC (SymbolGetName, const char *, (CSSymbolRef symbol));
 GUM_DECLARE_CS_FUNC (SymbolGetRange, CSRange, (CSSymbolRef symbol));
@@ -192,6 +207,7 @@ gum_darwin_symbolicator_init (GumDarwinSymbolicator * self)
 {
   self->functions = g_hash_table_new_full (NULL, NULL, NULL,
       (GDestroyNotify) g_array_unref);
+  g_rw_lock_init (&self->rwlock);
 }
 
 static void
@@ -208,6 +224,7 @@ gum_darwin_symbolicator_dispose (GObject * object)
   g_clear_pointer (&self->functions, g_hash_table_unref);
   g_clear_object (&self->modules);
   g_clear_object (&self->objc_resolver);
+  g_rw_lock_clear (&self->rwlock);
 
   G_OBJECT_CLASS (gum_darwin_symbolicator_parent_class)->dispose (object);
 }
@@ -362,33 +379,30 @@ gum_darwin_symbolicator_details_from_address (GumDarwinSymbolicator * self,
   CSSymbolRef symbol;
   CSSymbolOwnerRef owner;
   const char * name;
+  unsigned long long owner_base;
   CSSourceInfoRef info;
+
+  g_rw_lock_reader_lock (&self->rwlock);
 
   symbol = CSSymbolicatorGetSymbolWithAddressAtTime (self->handle, address,
       kCSNow);
   if (CSIsNull (symbol))
   {
+    g_rw_lock_reader_unlock (&self->rwlock);
+
     return gum_darwin_symbolicator_synthesize_details_from_address (self,
         address, details);
   }
 
   owner = CSSymbolGetSymbolOwner (symbol);
+  owner_base = CSSymbolOwnerGetBaseAddress (owner);
 
   details->address = address;
   g_strlcpy (details->module_name, CSSymbolOwnerGetName (owner),
       sizeof (details->module_name));
   name = CSSymbolGetName (symbol);
   if (name != NULL)
-  {
     g_strlcpy (details->symbol_name, name, sizeof (details->symbol_name));
-  }
-  else if (!gum_darwin_symbolicator_synthesize_details_from_address (self,
-      address, details))
-  {
-    g_sprintf (details->symbol_name, "0x%zx",
-        (size_t) ((unsigned long long) details->address -
-            CSSymbolOwnerGetBaseAddress (owner)));
-  }
 
   info = CSSymbolicatorGetSourceInfoWithAddressAtTime (self->handle,
       GPOINTER_TO_SIZE (address), kCSNow);
@@ -409,6 +423,16 @@ gum_darwin_symbolicator_details_from_address (GumDarwinSymbolicator * self,
     details->column = 0;
   }
 
+  g_rw_lock_reader_unlock (&self->rwlock);
+
+  if (name == NULL &&
+      !gum_darwin_symbolicator_synthesize_details_from_address (self, address,
+          details))
+  {
+    g_sprintf (details->symbol_name, "0x%zx",
+        (size_t) ((unsigned long long) details->address - owner_base));
+  }
+
   return TRUE;
 }
 
@@ -416,14 +440,16 @@ gchar *
 gum_darwin_symbolicator_name_from_address (GumDarwinSymbolicator * self,
                                            GumAddress address)
 {
-  gchar * result;
+  gchar * result = NULL;
   CSSymbolRef symbol;
   const char * name;
+
+  g_rw_lock_reader_lock (&self->rwlock);
 
   symbol = CSSymbolicatorGetSymbolWithAddressAtTime (self->handle, address,
       kCSNow);
   if (CSIsNull (symbol))
-    return NULL;
+    goto beach;
 
   name = CSSymbolGetName (symbol);
   if (name != NULL)
@@ -440,6 +466,9 @@ gum_darwin_symbolicator_name_from_address (GumDarwinSymbolicator * self,
         CSSymbolOwnerGetBaseAddress (owner)));
   }
 
+beach:
+  g_rw_lock_reader_unlock (&self->rwlock);
+
   return result;
 }
 
@@ -449,7 +478,7 @@ gum_darwin_symbolicator_find_function (GumDarwinSymbolicator * self,
 {
   __block GumAddress result = 0;
 
-  CSSymbolicatorForeachSymbolWithNameAtTime (self->handle, name, kCSNow,
+  gum_darwin_symbolicator_foreach_symbol_with_name (self, name,
       ^(CSSymbolRef symbol)
   {
     if (result == 0 && CSSymbolIsFunction (symbol))
@@ -469,7 +498,7 @@ gum_darwin_symbolicator_find_functions_named (GumDarwinSymbolicator * self,
 
   result = g_array_new (FALSE, FALSE, sizeof (GumAddress));
 
-  CSSymbolicatorForeachSymbolWithNameAtTime (self->handle, name, kCSNow,
+  gum_darwin_symbolicator_foreach_symbol_with_name (self, name,
       ^(CSSymbolRef symbol)
   {
     if (CSSymbolIsFunction (symbol))
@@ -497,6 +526,8 @@ gum_darwin_symbolicator_find_functions_matching (GumDarwinSymbolicator * self,
 
   pspec = g_pattern_spec_new (str);
 
+  g_rw_lock_reader_lock (&self->rwlock);
+
   CSSymbolicatorForeachSymbolAtTime (self->handle, kCSNow,
       ^(CSSymbolRef symbol)
   {
@@ -512,11 +543,104 @@ gum_darwin_symbolicator_find_functions_matching (GumDarwinSymbolicator * self,
     return 0;
   });
 
+  g_rw_lock_reader_unlock (&self->rwlock);
+
   g_pattern_spec_free (pspec);
 
   *len = result->len;
 
   return (GumAddress *) g_array_free (result, FALSE);
+}
+
+gboolean
+_gum_darwin_symbolicator_add_modules (GumDarwinSymbolicator * self,
+                                      GPtrArray * paths)
+{
+  __block gboolean found_all = TRUE;
+  CSSymbolicatorRef snapshot;
+  guint i;
+
+  snapshot = CSSymbolicatorCreateWithTask (self->task);
+
+  g_rw_lock_writer_lock (&self->rwlock);
+
+  for (i = 0; i != paths->len; i++)
+  {
+    __block gboolean found = FALSE;
+
+    CSSymbolicatorForeachSymbolOwnerWithPathAtTime (snapshot,
+        g_ptr_array_index (paths, i), kCSNow,
+        ^(CSSymbolOwnerRef owner)
+    {
+      CSSymbolicatorAddSymbolOwner (self->handle, owner);
+      found = TRUE;
+      return 0;
+    });
+
+    found_all = found_all && found;
+  }
+
+  g_clear_object (&self->modules);
+  g_hash_table_remove_all (self->functions);
+
+  g_rw_lock_writer_unlock (&self->rwlock);
+
+  CSRelease (snapshot);
+
+  return found_all;
+}
+
+static void
+gum_darwin_symbolicator_foreach_symbol_with_name (GumDarwinSymbolicator * self,
+                                                  const gchar * name,
+                                                  CSEachSymbolBlock block)
+{
+  g_rw_lock_reader_lock (&self->rwlock);
+
+  if (gum_is_c_identifier (name))
+  {
+    CSEachSymbolBlock block_if_named;
+    gchar * c_name;
+
+    block_if_named = ^(CSSymbolRef symbol)
+    {
+      if (g_strcmp0 (CSSymbolGetName (symbol), name) != 0)
+        return 0;
+      return block (symbol);
+    };
+
+    c_name = g_strconcat ("_", name, NULL);
+    CSSymbolicatorForeachSymbolWithMangledNameAtTime (self->handle, c_name,
+        kCSNow, block_if_named);
+    g_free (c_name);
+
+    CSSymbolicatorForeachSymbolWithMangledNameAtTime (self->handle, name,
+        kCSNow, block_if_named);
+  }
+  else
+  {
+    CSSymbolicatorForeachSymbolWithNameAtTime (self->handle, name, kCSNow,
+        block);
+  }
+
+  g_rw_lock_reader_unlock (&self->rwlock);
+}
+
+static gboolean
+gum_is_c_identifier (const gchar * name)
+{
+  const gchar * p;
+
+  if (name[0] == '\0')
+    return FALSE;
+
+  for (p = name; *p != '\0'; p++)
+  {
+    if (!g_ascii_isalnum (*p) && *p != '_' && *p != '$')
+      return FALSE;
+  }
+
+  return TRUE;
 }
 
 static gboolean
@@ -526,14 +650,21 @@ gum_darwin_symbolicator_synthesize_details_from_address (
     GumDebugSymbolDetails * details)
 {
   gboolean success = FALSE;
-  GumModule * module;
-  GumDarwinModule * darwin_module;
+  GumModule * module = NULL;
+  GumMachoModule * macho_module;
   GArray * functions;
   GumFunction key, * match;
   gchar * symbol_name = NULL;
+  gboolean write_locked = FALSE;
 
+  g_rw_lock_reader_lock (&self->rwlock);
+
+retry:
   if (self->objc_resolver == NULL)
   {
+    if (!write_locked)
+      goto write_lock;
+
     GumApiResolver * resolver = gum_api_resolver_make ("objc");
     if (resolver == NULL)
       goto beach;
@@ -541,17 +672,24 @@ gum_darwin_symbolicator_synthesize_details_from_address (
   }
 
   if (self->modules == NULL)
+  {
+    if (!write_locked)
+      goto write_lock;
+
     self->modules = gum_module_map_new ();
+  }
 
   module = gum_module_map_find (self->modules, address);
   if (module == NULL)
     goto beach;
 
-  darwin_module =
-      _gum_native_module_get_darwin_module (GUM_NATIVE_MODULE (module));
+  macho_module =
+      _gum_native_module_get_macho_module (GUM_NATIVE_MODULE (module));
 
-  functions =
-      gum_darwin_symbolicator_get_functions_for_module (self, darwin_module);
+  functions = gum_darwin_symbolicator_get_functions_for_module (
+      self, macho_module, write_locked);
+  if (functions == NULL)
+    goto write_lock;
 
   key.address = gum_strip_code_address (address);
   key.size = 0;
@@ -562,7 +700,7 @@ gum_darwin_symbolicator_synthesize_details_from_address (
     goto beach;
 
   symbol_name = _gum_objc_api_resolver_find_method_by_address (
-      self->objc_resolver, match->address);
+      self->objc_resolver, match->address, module);
   if (symbol_name == NULL)
     goto beach;
 
@@ -577,20 +715,33 @@ beach:
   if (!success && module != NULL)
   {
     g_sprintf (details->symbol_name, "0x%zx (0x%zx)",
-        (size_t) (address - darwin_module->base_address),
-        (size_t) (darwin_module->preferred_address +
-          (address - darwin_module->base_address)));
+        (size_t) (address - macho_module->base_address),
+        (size_t) (macho_module->preferred_address +
+          (address - macho_module->base_address)));
     success = TRUE;
   }
 
   g_free (symbol_name);
 
+  if (write_locked)
+    g_rw_lock_writer_unlock (&self->rwlock);
+  else
+    g_rw_lock_reader_unlock (&self->rwlock);
+
   return success;
+
+write_lock:
+  g_assert (!write_locked);
+  g_rw_lock_reader_unlock (&self->rwlock);
+  g_rw_lock_writer_lock (&self->rwlock);
+  write_locked = TRUE;
+  goto retry;
 }
 
 static GArray *
 gum_darwin_symbolicator_get_functions_for_module (GumDarwinSymbolicator * self,
-                                                  GumDarwinModule * module)
+                                                  GumMachoModule * module,
+                                                  gboolean write_locked)
 {
   GArray * functions;
   GumCollectFunctionsOperation op;
@@ -599,6 +750,9 @@ gum_darwin_symbolicator_get_functions_for_module (GumDarwinSymbolicator * self,
   if (functions != NULL)
     return functions;
 
+  if (!write_locked)
+    return NULL;
+
   functions = g_array_new (FALSE, FALSE, sizeof (GumFunction));
   g_hash_table_insert (self->functions, module, functions);
 
@@ -606,14 +760,14 @@ gum_darwin_symbolicator_get_functions_for_module (GumDarwinSymbolicator * self,
   op.linkedit = module->image->data;
   op.functions = functions;
 
-  gum_darwin_module_enumerate_function_starts (module, gum_collect_functions,
+  gum_macho_module_enumerate_function_starts (module, gum_collect_functions,
       &op);
 
   return functions;
 }
 
 static gboolean
-gum_collect_functions (const GumDarwinFunctionStartsDetails * details,
+gum_collect_functions (const GumMachoFunctionStartsDetails * details,
                        gpointer user_data)
 {
   GumCollectFunctionsOperation * op = user_data;
@@ -651,13 +805,13 @@ gum_collect_functions (const GumDarwinFunctionStartsDetails * details,
   {
     GumFunction * last_function;
     GumSectionFromAddressOperation sfa_op = { 0, };
-    const GumDarwinSectionDetails * sect;
+    const GumMachoSectionDetails * sect;
 
     last_function =
         &g_array_index (functions, GumFunction, functions->len - 1);
 
     sfa_op.address = last_function->address;
-    gum_darwin_module_enumerate_sections (op->module,
+    gum_macho_module_enumerate_sections (op->module,
         gum_get_section_from_address, &sfa_op);
 
     sect = &sfa_op.sect_details;
@@ -681,7 +835,7 @@ gum_compare_functions (const GumFunction * key,
 }
 
 static gboolean
-gum_get_section_from_address (const GumDarwinSectionDetails * details,
+gum_get_section_from_address (const GumMachoSectionDetails * details,
                               gpointer user_data)
 {
   GumSectionFromAddressOperation * op = user_data;
@@ -775,6 +929,9 @@ gum_cs_load_library (gpointer data)
   GUM_TRY_ASSIGN (SymbolicatorGetSourceInfoWithAddressAtTime);
   GUM_TRY_ASSIGN (SymbolicatorForeachSymbolAtTime);
   GUM_TRY_ASSIGN (SymbolicatorForeachSymbolWithNameAtTime);
+  GUM_TRY_ASSIGN (SymbolicatorForeachSymbolWithMangledNameAtTime);
+  GUM_TRY_ASSIGN (SymbolicatorForeachSymbolOwnerWithPathAtTime);
+  GUM_TRY_ASSIGN (SymbolicatorAddSymbolOwner);
 
   GUM_TRY_ASSIGN (SymbolGetName);
   GUM_TRY_ASSIGN (SymbolGetRange);

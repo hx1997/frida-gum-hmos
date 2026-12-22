@@ -1,5 +1,5 @@
 /*
- * Copyright (C) 2008-2025 Ole André Vadla Ravnås <oleavr@nowsecure.com>
+ * Copyright (C) 2008-2026 Ole André Vadla Ravnås <oleavr@nowsecure.com>
  *
  * Licence: wxWindows Library Licence, Version 3.1
  */
@@ -15,7 +15,7 @@
 #include <stdlib.h>
 #include <string.h>
 
-#ifdef HAVE_WINDOWS
+#if defined (HAVE_WINDOWS) || defined (HAVE_PROSPERO)
 # include "targetfunctions/targetfunctions.c"
 #else
 # include <dlfcn.h>
@@ -111,15 +111,21 @@ struct _ListenerContext
   gsize last_seen_argument;
   gpointer last_return_value;
   GumCpuContext last_on_enter_cpu_context;
+#ifdef GUM_CPU_CONTEXT_HAS_OUT_OF_LINE_VECTORS
+  GumX86VectorReg last_on_enter_cpu_context_vectors[GUM_X86_XMM_REG_COUNT];
+#endif
 };
 
 struct _TestInterceptorFixture
 {
   GumInterceptor * interceptor;
   GString * result;
-  ListenerContext * listener_context[2];
+  ListenerContext * listener_context[4];
 };
 
+static GumAttachReturn interceptor_fixture_try_attach_with_options (
+    TestInterceptorFixture * h, guint listener_index, gpointer test_func,
+    gchar enter_char, gchar leave_char, const GumAttachOptions * options);
 static void listener_context_free (ListenerContext * ctx);
 static void listener_context_on_enter (ListenerContext * self,
     GumInvocationContext * context);
@@ -144,7 +150,7 @@ test_interceptor_fixture_setup (TestInterceptorFixture * fixture,
 
   if (target_function == NULL)
   {
-#ifdef HAVE_WINDOWS
+#if defined (HAVE_WINDOWS) || defined (HAVE_PROSPERO)
     target_function = gum_test_target_function;
     special_function = gum_test_target_function;
     target_nop_function_a = gum_test_target_nop_function_a;
@@ -221,6 +227,18 @@ interceptor_fixture_try_attach (TestInterceptorFixture * h,
                                 gchar enter_char,
                                 gchar leave_char)
 {
+  return interceptor_fixture_try_attach_with_options (h, listener_index,
+      test_func, enter_char, leave_char, NULL);
+}
+
+static GumAttachReturn
+interceptor_fixture_try_attach_with_options (TestInterceptorFixture * h,
+                                             guint listener_index,
+                                             gpointer test_func,
+                                             gchar enter_char,
+                                             gchar leave_char,
+                                             const GumAttachOptions * options)
+{
   GumAttachReturn result;
   ListenerContext * ctx;
 
@@ -245,8 +263,7 @@ interceptor_fixture_try_attach (TestInterceptorFixture * h,
   ctx->leave_char = leave_char;
 
   result = gum_interceptor_attach (h->interceptor, test_func,
-      GUM_INVOCATION_LISTENER (ctx->listener), NULL,
-      GUM_ATTACH_FLAGS_NONE);
+      GUM_INVOCATION_LISTENER (ctx->listener), options);
   if (result == GUM_ATTACH_OK)
   {
     h->listener_context[listener_index] = ctx;
@@ -309,6 +326,12 @@ listener_context_on_enter (ListenerContext * self,
   self->last_seen_argument = (gsize)
       gum_invocation_context_get_nth_argument (context, 0);
   self->last_on_enter_cpu_context = *context->cpu_context;
+#ifdef GUM_CPU_CONTEXT_HAS_OUT_OF_LINE_VECTORS
+  memcpy (self->last_on_enter_cpu_context_vectors, context->cpu_context->xmm,
+      sizeof (self->last_on_enter_cpu_context_vectors));
+  self->last_on_enter_cpu_context.xmm =
+      self->last_on_enter_cpu_context_vectors;
+#endif
 
   self->last_thread_id = gum_invocation_context_get_thread_id (context);
 }

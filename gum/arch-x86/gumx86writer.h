@@ -1,5 +1,5 @@
 /*
- * Copyright (C) 2009-2022 Ole André Vadla Ravnås <oleavr@nowsecure.com>
+ * Copyright (C) 2009-2026 Ole André Vadla Ravnås <oleavr@nowsecure.com>
  * Copyright (C) 2023 Fabian Freyer <fabian.freyer@physik.tu-berlin.de>
  * Copyright (C) 2024 Yannis Juglaret <yjuglaret@mozilla.com>
  *
@@ -18,7 +18,11 @@
 G_BEGIN_DECLS
 
 typedef struct _GumX86Writer GumX86Writer;
-typedef guint GumX86Reg;
+typedef guint GumX86Addressing;
+typedef GumAddress (* GumX86SlotFunc) (GumX86Writer * writer,
+    GumAddress value, gpointer user_data);
+typedef struct _GumX86Reference GumX86Reference;
+typedef guint GumX86ReferenceKind;
 typedef guint GumX86PtrTarget;
 
 struct _GumX86Writer
@@ -36,6 +40,33 @@ struct _GumX86Writer
 
   GumMetalHashTable * label_defs;
   GumMetalArray label_refs;
+
+  GumMetalArray * reference_log;
+  GumX86Addressing addressing;
+  GumX86SlotFunc slot_func;
+  gpointer slot_data;
+};
+
+enum _GumX86Addressing
+{
+  GUM_X86_ADDRESSING_RELATIVE,
+  GUM_X86_ADDRESSING_ABSOLUTE,
+  GUM_X86_ADDRESSING_SLOTTED,
+};
+
+struct _GumX86Reference
+{
+  GumX86ReferenceKind kind;
+  guint size;
+  GumAddress field;
+  GumAddress pc;
+  GumAddress target;
+};
+
+enum _GumX86ReferenceKind
+{
+  GUM_X86_REFERENCE_ADDRESS,
+  GUM_X86_REFERENCE_PC_RELATIVE,
 };
 
 enum _GumX86Reg
@@ -124,6 +155,9 @@ GUM_API guint gum_x86_writer_offset (GumX86Writer * self);
 
 GUM_API gboolean gum_x86_writer_flush (GumX86Writer * self);
 
+#if !defined (GUM_GIR_COMPILATION)
+GUM_API GumX86Reg gum_x86_reg_from_capstone (x86_reg reg);
+#endif
 GUM_API GumX86Reg gum_x86_writer_get_cpu_register_for_nth_argument (
     GumX86Writer * self, guint n);
 
@@ -247,6 +281,8 @@ GUM_API gboolean gum_x86_writer_put_shr_reg_u8 (GumX86Writer * self,
     GumX86Reg reg, guint8 imm_value);
 GUM_API gboolean gum_x86_writer_put_xor_reg_reg (GumX86Writer * self,
     GumX86Reg dst_reg, GumX86Reg src_reg);
+GUM_API gboolean gum_x86_writer_put_bswap_reg (GumX86Writer * self,
+    GumX86Reg reg);
 
 GUM_API gboolean gum_x86_writer_put_mov_reg_reg (GumX86Writer * self,
     GumX86Reg dst_reg, GumX86Reg src_reg);
@@ -277,6 +313,10 @@ GUM_API gboolean gum_x86_writer_put_mov_reg_near_ptr (GumX86Writer * self,
 GUM_API gboolean gum_x86_writer_put_mov_near_ptr_reg (GumX86Writer * self,
     GumAddress dst_address, GumX86Reg src_reg);
 
+GUM_API gboolean gum_x86_writer_put_mov_reg_u32_ptr (GumX86Writer * self,
+    GumX86Reg dst_reg, guint32 address);
+GUM_API gboolean gum_x86_writer_put_mov_u32_ptr_reg (GumX86Writer * self,
+    guint32 address, GumX86Reg src_reg);
 GUM_API gboolean gum_x86_writer_put_mov_fs_u32_ptr_reg (GumX86Writer * self,
     guint32 fs_offset, GumX86Reg src_reg);
 GUM_API gboolean gum_x86_writer_put_mov_reg_fs_u32_ptr (GumX86Writer * self,
@@ -348,6 +388,7 @@ GUM_API void gum_x86_writer_put_lfence (GumX86Writer * self);
 GUM_API void gum_x86_writer_put_rdtsc (GumX86Writer * self);
 GUM_API void gum_x86_writer_put_pause (GumX86Writer * self);
 GUM_API void gum_x86_writer_put_nop (GumX86Writer * self);
+GUM_API void gum_x86_writer_put_endbr (GumX86Writer * self);
 GUM_API void gum_x86_writer_put_breakpoint (GumX86Writer * self);
 GUM_API void gum_x86_writer_put_padding (GumX86Writer * self, guint n);
 GUM_API void gum_x86_writer_put_nop_padding (GumX86Writer * self, guint n);
@@ -356,6 +397,21 @@ GUM_API gboolean gum_x86_writer_put_fxsave_reg_ptr (GumX86Writer * self,
     GumX86Reg reg);
 GUM_API gboolean gum_x86_writer_put_fxrstor_reg_ptr (GumX86Writer * self,
     GumX86Reg reg);
+
+GUM_API gboolean gum_x86_writer_put_vmovdqu64_reg_offset_ptr_zmm (
+    GumX86Writer * self, GumX86Reg dst_base, gssize dst_offset, guint src_zmm);
+GUM_API gboolean gum_x86_writer_put_vmovdqu64_zmm_reg_offset_ptr (
+    GumX86Writer * self, guint dst_zmm, GumX86Reg src_base, gssize src_offset);
+GUM_API gboolean gum_x86_writer_put_vextracti64x4_reg_offset_ptr_zmm (
+    GumX86Writer * self, GumX86Reg dst_base, gssize dst_offset, guint src_zmm,
+    guint8 imm);
+GUM_API gboolean gum_x86_writer_put_vinserti64x4_zmm_reg_offset_ptr (
+    GumX86Writer * self, guint dst_zmm, GumX86Reg src_base, gssize src_offset,
+    guint8 imm);
+GUM_API gboolean gum_x86_writer_put_kmovq_reg_offset_ptr_kreg (
+    GumX86Writer * self, GumX86Reg dst_base, gssize dst_offset, guint src_kreg);
+GUM_API gboolean gum_x86_writer_put_kmovq_kreg_reg_offset_ptr (
+    GumX86Writer * self, guint dst_kreg, GumX86Reg src_base, gssize src_offset);
 
 GUM_API void gum_x86_writer_put_u8 (GumX86Writer * self, guint8 value);
 GUM_API void gum_x86_writer_put_s8 (GumX86Writer * self, gint8 value);

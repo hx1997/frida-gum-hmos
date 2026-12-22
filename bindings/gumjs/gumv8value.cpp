@@ -1,5 +1,5 @@
 /*
- * Copyright (C) 2016-2025 Ole André Vadla Ravnås <oleavr@nowsecure.com>
+ * Copyright (C) 2016-2026 Ole André Vadla Ravnås <oleavr@nowsecure.com>
  * Copyright (C) 2021 Abdelrahman Eid <hot3eed@gmail.com>
  *
  * Licence: wxWindows Library Licence, Version 3.1
@@ -89,6 +89,10 @@ struct GumCpuContextWrapper
 static void gum_delete_heap_allocation (void * data, size_t length,
     void * deleter_data);
 
+static GumV8NativeResource * gum_v8_native_resource_try_get_own (
+    Local<Value> value, GumV8Core * core);
+static Local<Object> gum_v8_native_resource_instance_new (gpointer data,
+    GumV8NativeResource * resource, GumV8Core * core);
 static void gum_v8_native_resource_on_weak_notify (
     const WeakCallbackInfo<GumV8NativeResource> & info);
 static void gum_v8_kernel_resource_on_weak_notify (
@@ -291,7 +295,8 @@ _gum_v8_args_parse (const GumV8Args * args,
           return FALSE;
         }
 
-        *va_arg (ap, gpointer *) = arg.As<External> ()->Value ();
+        *va_arg (ap, gpointer *) = arg.As<External> ()->Value (
+            kExternalPointerTypeTagDefault);
 
         break;
       }
@@ -621,7 +626,8 @@ _gum_v8_args_parse (const GumV8Args * args,
           }
 
           pattern = (GumMatchPattern *) arg.As<Object> ()
-              ->GetInternalField (0).As<External> ()->Value ();
+              ->GetInternalField (0).As<External> ()->Value (
+                  kExternalPointerTypeTagDefault);
 
           gum_match_pattern_ref (pattern);
         }
@@ -771,32 +777,117 @@ _gum_v8_native_resource_new (gpointer data,
                              GumV8Core * core)
 {
   auto resource = g_slice_new (GumV8NativeResource);
+  resource->ref_count = 1;
   resource->instance = new Global<Object> (core->isolate,
-      _gum_v8_native_pointer_new (data, core));
+      gum_v8_native_resource_instance_new (data, resource, core));
   resource->instance->SetWeak (resource, gum_v8_native_resource_on_weak_notify,
       WeakCallbackType::kParameter);
   resource->data = data;
   resource->size = size;
+  resource->owns_pages = FALSE;
   resource->notify = notify;
   resource->core = core;
 
-  core->isolate->AdjustAmountOfExternalAllocatedMemory (size);
+  core->external_memory->Increase (core->isolate, size);
 
   g_hash_table_add (core->native_resources, resource);
 
   return resource;
 }
 
-void
-_gum_v8_native_resource_free (GumV8NativeResource * resource)
+GumV8NativeResource *
+_gum_v8_native_resource_new_from_pages (gpointer data,
+                                        gsize size,
+                                        GumV8Core * core)
 {
-  resource->core->isolate->AdjustAmountOfExternalAllocatedMemory (
-      -((gssize) resource->size));
+  auto resource = _gum_v8_native_resource_new (data, size, NULL, core);
+  resource->owns_pages = TRUE;
+  return resource;
+}
 
-  delete resource->instance;
-  if (resource->notify != NULL)
+GumV8NativeResource *
+_gum_v8_native_resource_try_get (Local<Value> value,
+                                 GumV8Core * core)
+{
+  auto resource = gum_v8_native_resource_try_get_own (value, core);
+  if (resource != NULL || !value->IsObject ())
+    return resource;
+
+  auto isolate = core->isolate;
+
+  Local<Value> handle;
+  if (!value.As<Object> ()->Get (isolate->GetCurrentContext (),
+      Local<String>::New (isolate, *core->handle_key)).ToLocal (&handle))
+    return NULL;
+
+  return gum_v8_native_resource_try_get_own (handle, core);
+}
+
+static GumV8NativeResource *
+gum_v8_native_resource_try_get_own (Local<Value> value,
+                                    GumV8Core * core)
+{
+  auto isolate = core->isolate;
+
+  if (!value->IsObject ())
+    return NULL;
+
+  Local<Value> resource;
+  if (!value.As<Object> ()->GetPrivate (isolate->GetCurrentContext (),
+      Local<Private>::New (isolate, *core->native_resource_key))
+      .ToLocal (&resource) || !resource->IsExternal ())
+    return NULL;
+
+  return (GumV8NativeResource *) resource.As<External> ()->Value (
+      kExternalPointerTypeTagDefault);
+}
+
+GumV8NativeResource *
+_gum_v8_native_resource_ref (GumV8NativeResource * resource)
+{
+  g_atomic_int_inc (&resource->ref_count);
+
+  return resource;
+}
+
+void
+_gum_v8_native_resource_unref (GumV8NativeResource * resource)
+{
+  if (!g_atomic_int_dec_and_test (&resource->ref_count))
+    return;
+
+  resource->core->external_memory->Decrease (resource->core->isolate,
+      resource->size);
+
+  if (resource->owns_pages)
+    gum_memory_free (resource->data, resource->size);
+  else if (resource->notify != NULL)
     resource->notify (resource->data);
   g_slice_free (GumV8NativeResource, resource);
+}
+
+void
+_gum_v8_native_resource_dispose (GumV8NativeResource * resource)
+{
+  delete resource->instance;
+  resource->instance = nullptr;
+
+  _gum_v8_native_resource_unref (resource);
+}
+
+static Local<Object>
+gum_v8_native_resource_instance_new (gpointer data,
+                                     GumV8NativeResource * resource,
+                                     GumV8Core * core)
+{
+  auto isolate = core->isolate;
+
+  auto instance = _gum_v8_native_pointer_new (data, core);
+  instance->SetPrivate (isolate->GetCurrentContext (),
+      Local<Private>::New (isolate, *core->native_resource_key),
+      External::New (isolate, resource, kExternalPointerTypeTagDefault))
+      .Check ();
+  return instance;
 }
 
 static void
@@ -824,7 +915,7 @@ _gum_v8_kernel_resource_new (GumAddress data,
   resource->notify = notify;
   resource->core = core;
 
-  core->isolate->AdjustAmountOfExternalAllocatedMemory (size);
+  core->external_memory->Increase (core->isolate, size);
 
   g_hash_table_add (core->kernel_resources, resource);
 
@@ -834,8 +925,8 @@ _gum_v8_kernel_resource_new (GumAddress data,
 void
 _gum_v8_kernel_resource_free (GumV8KernelResource * resource)
 {
-  resource->core->isolate->AdjustAmountOfExternalAllocatedMemory (
-      -((gssize) resource->size));
+  resource->core->external_memory->Decrease (resource->core->isolate,
+      resource->size);
 
   delete resource->instance;
   if (resource->notify != NULL)
@@ -1218,6 +1309,47 @@ _gum_v8_enum_new (Isolate * isolate,
   return result;
 }
 
+gboolean
+_gum_v8_enum_get (Local<Value> value,
+                  GType type,
+                  gint * result,
+                  GumV8Core * core)
+{
+  gboolean success = FALSE;
+
+  String::Utf8Value nick (core->isolate, value);
+  if (*nick == nullptr)
+    return FALSE;
+
+  auto enum_class = (GEnumClass *) g_type_class_ref (type);
+
+  GEnumValue * enum_value = g_enum_get_value_by_nick (enum_class, *nick);
+  if (enum_value != NULL)
+  {
+    *result = enum_value->value;
+    success = TRUE;
+  }
+  else
+  {
+    auto options = g_string_new ("");
+    for (guint i = 0; i != enum_class->n_values; i++)
+    {
+      if (i != 0)
+        g_string_append (options, ", ");
+      g_string_append (options, enum_class->values[i].value_nick);
+    }
+
+    _gum_v8_throw (core->isolate, "invalid value: %s (expected one of: %s)",
+        *nick, options->str);
+
+    g_string_free (options, TRUE);
+  }
+
+  g_type_class_unref (enum_class);
+
+  return success;
+}
+
 Local<Object>
 _gum_v8_native_pointer_new (gpointer address,
                             GumV8Core * core)
@@ -1460,7 +1592,7 @@ _gum_v8_cpu_context_new_immutable (const GumCpuContext * cpu_context,
       *core->cpu_context_value));
   auto cpu_context_object (cpu_context_value->Clone ());
   cpu_context_object->SetAlignedPointerInInternalField (0,
-      (void *) cpu_context);
+      (void *) cpu_context, kEmbedderDataTypeTagDefault);
   const bool is_mutable = false;
   cpu_context_object->SetInternalField (1, Boolean::New (isolate, is_mutable));
   return cpu_context_object;
@@ -1474,7 +1606,8 @@ _gum_v8_cpu_context_new_mutable (GumCpuContext * cpu_context,
   auto cpu_context_value (Local<Object>::New (isolate,
       *core->cpu_context_value));
   auto cpu_context_object (cpu_context_value->Clone ());
-  cpu_context_object->SetAlignedPointerInInternalField (0, cpu_context);
+  cpu_context_object->SetAlignedPointerInInternalField (0, cpu_context,
+      kEmbedderDataTypeTagDefault);
   const bool is_mutable = true;
   cpu_context_object->SetInternalField (1, Boolean::New (isolate, is_mutable));
   return cpu_context_object;
@@ -1488,9 +1621,11 @@ _gum_v8_cpu_context_free_later (Global<Object> * cpu_context,
 
   auto instance (Local<Object>::New (isolate, *cpu_context));
   auto original =
-      (GumCpuContext *) instance->GetAlignedPointerFromInternalField (0);
+      (GumCpuContext *) instance->GetAlignedPointerFromInternalField (0,
+          kEmbedderDataTypeTagDefault);
   auto copy = g_slice_dup (GumCpuContext, original);
-  instance->SetAlignedPointerInInternalField (0, copy);
+  instance->SetAlignedPointerInInternalField (0, copy,
+      kEmbedderDataTypeTagDefault);
   const bool is_mutable = false;
   instance->SetInternalField (1, Boolean::New (isolate, is_mutable));
 
@@ -1967,8 +2102,9 @@ _gum_v8_module_add (Local<External> module,
   auto prop = properties;
   while (prop->name != NULL)
   {
-    object->SetAccessor (_gum_v8_string_new_ascii (isolate, prop->name),
-        prop->getter, prop->setter, module);
+    object->SetNativeDataProperty (
+        _gum_v8_string_new_ascii (isolate, prop->name), prop->getter,
+        prop->setter, module);
     prop++;
   }
 }
@@ -2045,8 +2181,9 @@ _gum_v8_class_add (Local<FunctionTemplate> klass,
   auto prop = properties;
   while (prop->name != NULL)
   {
-    object->SetAccessor (_gum_v8_string_new_ascii (isolate, prop->name),
-        prop->getter, prop->setter, module);
+    object->SetNativeDataProperty (
+        _gum_v8_string_new_ascii (isolate, prop->name), prop->getter,
+        prop->setter, module);
     prop++;
   }
 }

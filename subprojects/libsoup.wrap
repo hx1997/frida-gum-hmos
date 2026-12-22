@@ -1,6 +1,6 @@
 [wrap-git]
-url = https://github.com/frida/libsoup.git
-revision = 80dc080951c9037aef51a40ffbe4508d3ce98d1b
+url = https://github.com/frida-forks/libsoup.git
+revision = 2537f36926436ef7ac7e2430c25755216ed54ca5
 depth = 1
 
 [provide]

@@ -1,6 +1,11 @@
 /*
- * Copyright (C) 2010-2024 Ole André Vadla Ravnås <oleavr@nowsecure.com>
- * Copyright (C)      2021 Abdelrahman Eid <hot3eed@gmail.com>
+ * Copyright (C) 2010-2026 Ole André Vadla Ravnås <oleavr@nowsecure.com>
+ * Copyright (C) 2021 Abdelrahman Eid <hot3eed@gmail.com>
+ * Copyright (C) 2025 Francesco Tamagni <mrmacete@protonmail.ch>
+ * Copyright (C) 2026 Håvard Sørbø <havard@hsorbo.no>
+ * Copyright (C) 2026 Ricardo Marques <marquessricardo@gmail.com>
+ * Copyright (C) 2026 IPMegladon <ipmegladon@gmail.com>
+ * Copyright (C) 2026 Paul de Terrasson de Montleau <devnoname120@gmail.com>
  *
  * Licence: wxWindows Library Licence, Version 3.1
  */
@@ -9,8 +14,20 @@
 
 #include "gumcloak-priv.h"
 #include "gumcodesegment.h"
+#include "gumexceptor.h"
 #include "gumlibc.h"
 #include "gummemory-priv.h"
+#include "gumprocess-priv.h"
+#ifdef HAVE_DARWIN
+# include "backend-darwin/gumdarwin-priv.h"
+# include "gum/gumdarwin.h"
+#endif
+#ifdef HAVE_ANDROID
+# include "gum/gumandroid.h"
+#endif
+#ifdef HAVE_PROSPERO
+# include "gummemory-prospero.h"
+#endif
 
 #ifdef HAVE_PTRAUTH
 # include <ptrauth.h>
@@ -18,9 +35,6 @@
 #include <stdlib.h>
 #include <string.h>
 
-#ifdef HAVE_ANDROID
-# include "gum/gumandroid.h"
-#endif
 #ifndef GUM_USE_SYSTEM_ALLOC
 # ifdef HAVE_DARWIN
 #  define DARWIN                   1
@@ -49,6 +63,42 @@
 # endif
 #endif
 
+#if defined (HAVE_I386) && GLIB_SIZEOF_VOID_P == 8 && defined (__SSE2__)
+# include <emmintrin.h>
+# define GUM_HAVE_POINTER_SCAN_SIMD
+#elif defined (HAVE_ARM64) && defined (__ARM_NEON)
+# include <arm_neon.h>
+# define GUM_HAVE_POINTER_SCAN_SIMD
+#endif
+
+#ifdef GUM_HAVE_POINTER_SCAN_SIMD
+# if defined (HAVE_I386)
+typedef __m128i GumScanVec;
+#  define GUM_SCAN_VEC_SET1(value) _mm_set1_epi64x (value)
+#  define GUM_SCAN_VEC_LOAD(p) _mm_loadu_si128 ((const __m128i *) (p))
+#  define GUM_SCAN_VEC_AND(a, b) _mm_and_si128 (a, b)
+#  define GUM_SCAN_VEC_OR(a, b) _mm_or_si128 (a, b)
+# elif defined (HAVE_ARM64)
+typedef uint64x2_t GumScanVec;
+#  define GUM_SCAN_VEC_SET1(value) vdupq_n_u64 (value)
+#  define GUM_SCAN_VEC_LOAD(p) vld1q_u64 ((const guint64 *) (p))
+#  define GUM_SCAN_VEC_AND(a, b) vandq_u64 (a, b)
+#  define GUM_SCAN_VEC_OR(a, b) vorrq_u64 (a, b)
+# endif
+#endif
+
+#define GUM_POINTER_SCAN_TILE_WORDS \
+    ((4 * 1024 * 1024) / sizeof (gpointer))
+#define GUM_POINTER_SCAN_INLINE_LIMIT GUM_POINTER_SCAN_TILE_WORDS
+#define GUM_POINTER_SCAN_MAX_WORKERS 4
+
+typedef struct _GumPatchCodeContext GumPatchCodeContext;
+typedef struct _GumPageLump GumPageLump;
+typedef struct _GumSuspendOperation GumSuspendOperation;
+typedef struct _GumPointerScan GumPointerScan;
+typedef struct _GumPointerScanTile GumPointerScanTile;
+typedef struct _GumPointerScanTask GumPointerScanTask;
+
 struct _GumMatchPattern
 {
   gint ref_count;
@@ -56,6 +106,78 @@ struct _GumMatchPattern
   guint size;
   GRegex * regex;
 };
+
+struct _GumPatchCodeContext
+{
+  gsize page_offset;
+  GumMemoryPatchApplyFunc func;
+  gpointer user_data;
+};
+
+struct _GumPageLump
+{
+  gpointer start;
+  gpointer end;
+  gpointer writable_start;
+  guint n_pages;
+};
+
+struct _GumSuspendOperation
+{
+  GumThreadId current_thread_id;
+  GumMetalArray suspended_threads;
+};
+
+struct _GumPointerScan
+{
+  const gsize * values;
+  guint n_values;
+  gsize mask;
+  GArray * tiles;
+  GumExceptor * exceptor;
+
+  GArray * worker_ranges;
+  GMutex mutex;
+  GCond cond;
+  guint n_workers_registering;
+};
+
+struct _GumPointerScanTile
+{
+  const gsize * words;
+  gsize n_words;
+};
+
+struct _GumPointerScanTask
+{
+  GumPointerScan * scan;
+  const GumPointerScanTile * tile;
+  GArray * matches;
+};
+
+static void gum_apply_patch_code (gpointer mem, gpointer target_page,
+    guint n_pages, gpointer user_data);
+static gboolean gum_memory_patch_code_pages_via_remap (
+    GPtrArray * sorted_addresses, gboolean coalesce, gsize page_size,
+    GumMemoryPatchPagesApplyFunc apply, gpointer apply_data);
+static gboolean gum_memory_patch_code_pages_via_mprotect (
+    GPtrArray * sorted_addresses, gboolean coalesce, gsize page_size,
+    gboolean rwx_supported, GumMemoryPatchPagesApplyFunc apply,
+    gpointer apply_data);
+static gboolean gum_memory_patch_code_pages_via_code_segment (
+    GPtrArray * sorted_addresses, gboolean coalesce, gsize page_size,
+    GumMemoryPatchPagesApplyFunc apply, gpointer apply_data);
+static gboolean gum_memory_patch_code_pages_via_hooks (
+    GPtrArray * sorted_addresses, gboolean coalesce,
+    GumMemoryPatchPagesApplyFunc apply, gpointer apply_data);
+#if defined (HAVE_MACOS) && defined (HAVE_ARM64)
+static guint gum_swap_in_code_pages (guint8 * scratch,
+    GPtrArray * sorted_addresses, gsize page_size);
+static gboolean gum_try_swap_in_code_run (gpointer source_pages,
+    gpointer target_pages, gsize size);
+#endif
+static gboolean gum_maybe_suspend_thread (const GumThreadDetails * details,
+    gpointer user_data);
 
 static void gum_memory_scan_raw (const GumMemoryRange * range,
     const GumMatchPattern * pattern, GumMemoryScanMatchFunc func,
@@ -84,12 +206,45 @@ static void gum_match_token_append (GumMatchToken * self, guint8 byte);
 static void gum_match_token_append_with_mask (GumMatchToken * self,
     guint8 byte, guint8 mask);
 
+static GArray * gum_pointer_scan_tiles_from_ranges (
+    const GumMemoryRange * ranges, guint n_ranges);
+static gsize gum_pointer_scan_count_words (GArray * tiles);
+static void gum_pointer_scan_run_parallel (GumPointerScan * self,
+    GArray * matches);
+static void gum_pointer_scan_process_task (gpointer data, gpointer user_data);
+static void gum_pointer_scan_register_worker (GumPointerScan * self);
+static void gum_pointer_scan_process_tile (GumPointerScan * self,
+    const GumPointerScanTile * tile, GArray * matches);
+static void gum_pointer_scan_run_inline (GumPointerScan * self,
+    GArray * matches);
+static void gum_pointer_scan_process_words (GumPointerScan * self,
+    const gsize * words, gsize n_words, GArray * matches);
+#ifdef GUM_HAVE_POINTER_SCAN_SIMD
+static gsize gum_pointer_scan_process_vectors (GumPointerScan * self,
+    const gsize * words, gsize n_words, GArray * matches);
+static void gum_pointer_scan_process_single (GumPointerScan * self,
+    const gsize * words, gsize n_vectors, GArray * matches);
+static void gum_pointer_scan_process_few (GumPointerScan * self,
+    const gsize * words, gsize n_vectors, GArray * matches);
+static void gum_pointer_scan_process_many (GumPointerScan * self,
+    const gsize * words, gsize n_vectors, GArray * matches);
+static GumScanVec gum_pointer_scan_cmpeq (GumScanVec value, GumScanVec masked);
+static void gum_pointer_scan_emit (GArray * matches, const gsize * pair,
+    GumScanVec cmp);
+#endif
+static void gum_pointer_scan_check_word (GumPointerScan * self,
+    const gsize * word, GArray * matches);
+static void gum_pointer_scan_record_match (GArray * matches,
+    const gsize * word);
+static gint gum_pointer_match_compare (gconstpointer a, gconstpointer b);
+
 static guint gum_heap_ref_count = 0;
 #ifndef GUM_USE_SYSTEM_ALLOC
 static mspace gum_mspace_main = NULL;
 static mspace gum_mspace_internal = NULL;
 #endif
 static guint gum_cached_page_size;
+static GumMemoryHooks gum_memory_hooks;
 
 #ifdef HAVE_ANDROID
 G_LOCK_DEFINE_STATIC (gum_softened_code_pages);
@@ -139,6 +294,47 @@ gum_internal_heap_unref (void)
   _gum_cloak_deinit ();
 
   _gum_memory_backend_deinit ();
+
+  gum_memory_set_hooks (NULL);
+}
+
+void
+gum_memory_set_hooks (const GumMemoryHooks * hooks)
+{
+  static const GumMemoryHooks no_hooks = { NULL, };
+
+  gum_memory_hooks = (hooks != NULL) ? *hooks : no_hooks;
+}
+
+gboolean
+_gum_memory_is_allocation_hooked (GumPageProtection prot)
+{
+  return gum_memory_hooks.allocate != NULL && (prot & GUM_PAGE_EXECUTE) != 0;
+}
+
+gpointer
+_gum_memory_allocate_via_hooks (const GumAddressSpec * spec,
+                                gsize size,
+                                gsize alignment,
+                                GumPageProtection prot)
+{
+  return gum_memory_hooks.allocate (spec, size, alignment, prot,
+      gum_memory_hooks.user_data);
+}
+
+gboolean
+_gum_memory_is_protection_hooked (void)
+{
+  return gum_memory_hooks.protect != NULL;
+}
+
+gboolean
+_gum_memory_protect_via_hooks (gpointer address,
+                               gsize size,
+                               GumPageProtection prot)
+{
+  return gum_memory_hooks.protect (address, size, prot,
+      gum_memory_hooks.user_data);
 }
 
 gpointer
@@ -205,6 +401,9 @@ gum_query_is_rwx_supported (void)
   return gum_query_rwx_support () == GUM_RWX_FULL;
 }
 
+#ifdef G_OS_NONE
+G_GNUC_WEAK
+#endif
 GumRwxSupport
 gum_query_rwx_support (void)
 {
@@ -213,6 +412,65 @@ gum_query_rwx_support (void)
 #else
   return GUM_RWX_FULL;
 #endif
+}
+
+/**
+ * gum_memory_query_protection:
+ * @address: address to query
+ * @prot: (out): return location for the page protection
+ *
+ * Queries the page protection in effect at @address. Use
+ * [func@Gum.memory_query_region] to also learn how far it extends.
+ *
+ * Returns: whether the query was successful
+ */
+gboolean
+gum_memory_query_protection (gconstpointer address,
+                             GumPageProtection * prot)
+{
+  GumMemoryRange range;
+
+  return gum_memory_query_region (address, &range, prot);
+}
+
+/**
+ * gum_memory_read_into:
+ * @address: address to read from
+ * @len: number of bytes to read
+ * @buffer: (out caller-allocates) (array length=len): where to copy the bytes
+ *
+ * Like [func@Gum.memory_read], but copies into @buffer instead of allocating.
+ * Copying stops at the first page that cannot be read. On Windows, Apple OSes,
+ * GNU/Linux and Android it also leaves the thread's last error as it found it,
+ * so it may be called from code that runs on behalf of an instrumented thread,
+ * such as a [callback@Gum.StalkerCallout].
+ *
+ * Returns: the number of bytes copied
+ */
+gsize
+gum_memory_read_into (gconstpointer address,
+                      gsize len,
+                      guint8 * buffer)
+{
+  gsize n;
+  gsize page_size;
+
+  n = 0;
+  page_size = gum_query_page_size ();
+
+  while (n != len)
+  {
+    const guint8 * chunk_address = (const guint8 *) address + n;
+    gsize page_offset = GPOINTER_TO_SIZE (chunk_address) & (page_size - 1);
+    gsize chunk_size = MIN (len - n, page_size - page_offset);
+
+    if (!_gum_memory_read_page_into (chunk_address, chunk_size, buffer + n))
+      break;
+
+    n += chunk_size;
+  }
+
+  return n;
 }
 
 /**
@@ -237,10 +495,12 @@ gum_memory_patch_code (gpointer address,
                        GumMemoryPatchApplyFunc apply,
                        gpointer apply_data)
 {
+  gboolean result;
   gsize page_size;
   guint8 * start_page, * end_page;
-  gsize page_offset, range_size;
-  gboolean rwx_supported;
+  gsize page_offset;
+  GPtrArray * page_addresses;
+  GumPatchCodeContext context;
 
   address = gum_strip_code_pointer (address);
 
@@ -249,58 +509,774 @@ gum_memory_patch_code (gpointer address,
   end_page = GSIZE_TO_POINTER (
       (GPOINTER_TO_SIZE (address) + size - 1) & ~(page_size - 1));
   page_offset = ((guint8 *) address) - start_page;
-  range_size = (end_page + page_size) - start_page;
+
+  page_addresses =
+      g_ptr_array_sized_new (((end_page - start_page) / page_size) + 1);
+
+  g_ptr_array_add (page_addresses, start_page);
+
+  if (end_page != start_page)
+  {
+    guint8 * cur;
+
+    for (cur = start_page + page_size;
+        cur != end_page + page_size;
+        cur += page_size)
+    {
+      g_ptr_array_add (page_addresses, cur);
+    }
+  }
+
+  context.page_offset = page_offset;
+  context.func = apply;
+  context.user_data = apply_data;
+
+  result = gum_memory_patch_code_pages (page_addresses, TRUE,
+      gum_apply_patch_code, &context);
+
+  g_ptr_array_unref (page_addresses);
+
+  return result;
+}
+
+static void
+gum_apply_patch_code (gpointer mem,
+                      gpointer target_page,
+                      guint n_pages,
+                      gpointer user_data)
+{
+  GumPatchCodeContext * context = user_data;
+
+  context->func ((guint8 *) mem + context->page_offset, context->user_data);
+}
+
+/**
+ * gum_memory_patch_code_pages: (skip)
+ *
+ * Safely modifies code pages at the given addresses.
+ */
+gboolean
+gum_memory_patch_code_pages (GPtrArray * sorted_addresses,
+                             gboolean coalesce,
+                             GumMemoryPatchPagesApplyFunc apply,
+                             gpointer apply_data)
+{
+  gsize page_size;
+  gboolean rwx_supported;
+
+  if (sorted_addresses->len == 0)
+    return TRUE;
+
+  if (gum_memory_hooks.patch_code != NULL)
+  {
+    return gum_memory_patch_code_pages_via_hooks (sorted_addresses, coalesce,
+        apply, apply_data);
+  }
 
   rwx_supported = gum_query_is_rwx_supported ();
+  page_size = gum_query_page_size ();
 
-  if (rwx_supported || !gum_code_segment_is_supported ())
+  if (gum_memory_can_remap_writable ())
   {
-    GumPageProtection protection;
+    return gum_memory_patch_code_pages_via_remap (sorted_addresses, coalesce,
+        page_size, apply, apply_data);
+  }
+  else if (rwx_supported || !gum_code_segment_is_supported ())
+  {
+    return gum_memory_patch_code_pages_via_mprotect (sorted_addresses,
+        coalesce, page_size, rwx_supported, apply, apply_data);
+  }
+  else
+  {
+    return gum_memory_patch_code_pages_via_code_segment (sorted_addresses,
+        coalesce, page_size, apply, apply_data);
+  }
+}
 
-    protection = rwx_supported ? GUM_PAGE_RWX : GUM_PAGE_RW;
+static gboolean
+gum_memory_patch_code_pages_via_remap (GPtrArray * sorted_addresses,
+                                       gboolean coalesce,
+                                       gsize page_size,
+                                       GumMemoryPatchPagesApplyFunc apply,
+                                       gpointer apply_data)
+{
+  gboolean result = TRUE;
+  guint i;
+  GArray * plumps;
+  GumPageLump * last;
 
-    if (!gum_try_mprotect (start_page, range_size, protection))
-      return FALSE;
+#ifdef HAVE_DARWIN
+  if (gum_darwin_is_debugger_mapping_enforced ())
+  {
+    GumPagePlanBuilder plan;
+    gboolean success;
 
-    apply (address, apply_data);
+    _gum_page_plan_builder_init (&plan);
 
-    gum_clear_cache (address, size);
-
-    if (!rwx_supported)
+    for (i = 0; i != sorted_addresses->len; i++)
     {
-      /*
-       * We don't bother restoring the protection on RWX systems, as we would
-       * have to determine the old protection to be able to do so safely.
-       *
-       * While we could easily do that, it would add overhead, but it's not
-       * really clear that it would have any tangible upsides.
-       *
-       * This behavior is also consistent with Interceptor, so if we later
-       * decide to change it, it also needs changing there.
-       */
-      if (!gum_try_mprotect (start_page, range_size, GUM_PAGE_RX))
-        return FALSE;
+      gpointer target_page = g_ptr_array_index (sorted_addresses, i);
+
+      _gum_page_plan_builder_add_page (&plan, target_page);
+    }
+
+    success = _gum_page_plan_builder_post (&plan);
+
+    _gum_page_plan_builder_free (&plan);
+
+    if (!success)
+      return FALSE;
+  }
+#endif
+
+  plumps = g_array_new (FALSE, FALSE, sizeof (GumPageLump));
+  last = NULL;
+
+  for (i = 0; i != sorted_addresses->len; i++)
+  {
+    guint8 * target_page = g_ptr_array_index (sorted_addresses, i);
+
+    last = (plumps->len != 0)
+        ? &g_array_index (plumps, GumPageLump, plumps->len - 1)
+        : NULL;
+
+    if (last == NULL || last->end != target_page)
+    {
+      GumPageLump lump;
+
+      if (last != NULL)
+      {
+        gpointer writable;
+
+        writable = gum_memory_try_remap_writable_pages (last->start,
+            last->n_pages);
+        if (writable == NULL)
+        {
+          result = FALSE;
+          goto cleanup;
+        }
+
+        last->writable_start = writable;
+      }
+
+      lump.start = target_page;
+      lump.end = target_page;
+      lump.writable_start = NULL;
+      lump.n_pages = 0;
+
+      g_array_append_val (plumps, lump);
+    }
+
+    last = &g_array_index (plumps, GumPageLump, plumps->len - 1);
+    last->end = target_page + page_size;
+    last->n_pages++;
+  }
+
+  if (plumps->len == 0)
+    goto cleanup;
+
+  last->writable_start =
+      gum_memory_try_remap_writable_pages (last->start, last->n_pages);
+  if (last->writable_start == NULL)
+  {
+    result = FALSE;
+    goto cleanup;
+  }
+
+  if (coalesce)
+  {
+    for (i = 0; i != plumps->len; i++)
+    {
+      const GumPageLump * plump = &g_array_index (plumps, GumPageLump, i);
+
+      apply (plump->writable_start, plump->start, plump->n_pages, apply_data);
     }
   }
   else
   {
-    GumCodeSegment * segment;
-    guint8 * scratch_page;
+    guint plump_index = 0;
 
-    segment = gum_code_segment_new (range_size, NULL);
-    scratch_page = gum_code_segment_get_address (segment);
-    memcpy (scratch_page, start_page, range_size);
+    for (i = 0; i != sorted_addresses->len; i++)
+    {
+      guint8 * target_page;
+      const GumPageLump * plump;
+      gsize offset;
 
-    apply (scratch_page + page_offset, apply_data);
+      target_page = g_ptr_array_index (sorted_addresses, i);
 
-    gum_code_segment_realize (segment);
-    gum_code_segment_map (segment, 0, range_size, start_page);
+      plump = &g_array_index (plumps, GumPageLump, plump_index);
 
-    gum_code_segment_free (segment);
+      if (target_page >= (guint8 *) plump->end)
+      {
+        plump_index++;
+        g_assert (plump_index != plumps->len);
+        plump = &g_array_index (plumps, GumPageLump, plump_index);
+      }
 
-    gum_clear_cache (address, size);
+      g_assert (target_page >= (guint8 *) plump->start);
+      g_assert (target_page < (guint8 *) plump->end);
+      offset = target_page - (guint8 *) plump->start;
+
+      apply ((guint8 *) plump->writable_start + offset, target_page, 1,
+          apply_data);
+    }
   }
 
+  for (i = 0; i != sorted_addresses->len; i++)
+  {
+    gpointer target_page = g_ptr_array_index (sorted_addresses, i);
+
+    gum_clear_cache (target_page, page_size);
+  }
+
+cleanup:
+  for (i = 0; i != plumps->len; i++)
+  {
+    const GumPageLump * plump = &g_array_index (plumps, GumPageLump, i);
+
+    if (plump->writable_start != NULL)
+    {
+      gum_memory_dispose_writable_pages (plump->writable_start,
+          plump->n_pages);
+    }
+  }
+
+  g_array_unref (plumps);
+
+  return result;
+}
+
+static gboolean
+gum_memory_patch_code_pages_via_mprotect (GPtrArray * sorted_addresses,
+                                          gboolean coalesce,
+                                          gsize page_size,
+                                          gboolean rwx_supported,
+                                          GumMemoryPatchPagesApplyFunc apply,
+                                          gpointer apply_data)
+{
+  gboolean result = TRUE;
+  guint i;
+  guint8 * apply_start, * apply_target_start;
+  guint apply_num_pages;
+  guint first_unswapped;
+  GumSuspendOperation suspend_op = { 0, };
+  guint num_suspended;
+  guint8 * scratch, * source_page, * pristine, * pristine_page;
+  GumPageProtection * original_protections;
+
+  if (rwx_supported)
+  {
+    original_protections = g_newa (GumPageProtection, sorted_addresses->len);
+
+#ifdef HAVE_LINUX
+    _gum_memory_query_protections (sorted_addresses, original_protections);
+#else
+    for (i = 0; i != sorted_addresses->len; i++)
+    {
+      gpointer target_page = g_ptr_array_index (sorted_addresses, i);
+
+      if (!gum_memory_query_protection (target_page, &original_protections[i]))
+        original_protections[i] = GUM_PAGE_RX;
+    }
+#endif
+
+    for (i = 0; i != sorted_addresses->len; i++)
+    {
+      gpointer target_page = g_ptr_array_index (sorted_addresses, i);
+
+      if (!gum_try_mprotect (target_page, page_size, GUM_PAGE_RWX))
+        return FALSE;
+    }
+
+    apply_start = NULL;
+    apply_num_pages = 0;
+    for (i = 0; i != sorted_addresses->len; i++)
+    {
+      gpointer target_page = g_ptr_array_index (sorted_addresses, i);
+
+      if (coalesce)
+      {
+        if (apply_start != 0)
+        {
+          if (target_page == apply_start + (page_size * apply_num_pages))
+          {
+            apply_num_pages++;
+          }
+          else
+          {
+            apply (apply_start, apply_target_start, apply_num_pages,
+                apply_data);
+            apply_start = 0;
+          }
+        }
+
+        if (apply_start == 0)
+        {
+          apply_start = target_page;
+          apply_target_start = target_page;
+          apply_num_pages = 1;
+        }
+      }
+      else
+      {
+        apply (target_page, target_page, 1, apply_data);
+      }
+    }
+
+    if (apply_num_pages != 0)
+      apply (apply_start, apply_target_start, apply_num_pages, apply_data);
+
+    for (i = 0; i != sorted_addresses->len; i++)
+    {
+      gpointer target_page = g_ptr_array_index (sorted_addresses, i);
+      GumPageProtection restored;
+
+      restored = ((original_protections[i] & GUM_PAGE_WRITE) != 0)
+          ? GUM_PAGE_RWX
+          : GUM_PAGE_RX;
+
+      if (!gum_try_mprotect (target_page, page_size, restored))
+        return FALSE;
+    }
+
+    for (i = 0; i != sorted_addresses->len; i++)
+    {
+      gpointer target_page = g_ptr_array_index (sorted_addresses, i);
+
+      gum_clear_cache (target_page, page_size);
+    }
+
+    return TRUE;
+  }
+
+  scratch = gum_memory_allocate (NULL, sorted_addresses->len * page_size,
+      page_size, GUM_PAGE_RW);
+  pristine = gum_memory_allocate (NULL, sorted_addresses->len * page_size,
+      page_size, GUM_PAGE_RW);
+
+  source_page = scratch;
+  for (i = 0; i != sorted_addresses->len; i++)
+  {
+    gpointer target_page = g_ptr_array_index (sorted_addresses, i);
+
+    memcpy (source_page, target_page, page_size);
+
+    source_page += page_size;
+  }
+
+  memcpy (pristine, scratch, sorted_addresses->len * page_size);
+
+  apply_start = NULL;
+  apply_num_pages = 0;
+  source_page = scratch;
+  for (i = 0; i != sorted_addresses->len; i++)
+  {
+    guint8 * target_page = g_ptr_array_index (sorted_addresses, i);
+
+    if (coalesce)
+    {
+      if (apply_start != NULL)
+      {
+        if (target_page == apply_target_start + (page_size * apply_num_pages))
+        {
+          apply_num_pages++;
+        }
+        else
+        {
+          apply (apply_start, apply_target_start, apply_num_pages,
+              apply_data);
+          apply_start = NULL;
+        }
+      }
+
+      if (apply_start == NULL)
+      {
+        apply_start = source_page;
+        apply_target_start = target_page;
+        apply_num_pages = 1;
+      }
+    }
+    else
+    {
+      apply (source_page, target_page, 1, apply_data);
+    }
+
+    source_page += page_size;
+  }
+
+  if (apply_num_pages != 0)
+    apply (apply_start, apply_target_start, apply_num_pages, apply_data);
+
+#if defined (HAVE_MACOS) && defined (HAVE_ARM64)
+  first_unswapped = gum_swap_in_code_pages (scratch, sorted_addresses,
+      page_size);
+#else
+  first_unswapped = 0;
+#endif
+
+  gum_metal_array_init (&suspend_op.suspended_threads, sizeof (GumThreadId));
+  if (first_unswapped != sorted_addresses->len)
+  {
+    suspend_op.current_thread_id = gum_process_get_current_thread_id ();
+    _gum_process_enumerate_threads (gum_maybe_suspend_thread, &suspend_op,
+        GUM_THREAD_FLAGS_NONE);
+  }
+
+  for (i = first_unswapped; i != sorted_addresses->len; i++)
+  {
+    gpointer target_page = g_ptr_array_index (sorted_addresses, i);
+
+    if (!gum_try_mprotect (target_page, page_size, GUM_PAGE_RW))
+    {
+      guint j;
+
+      for (j = first_unswapped; j != i; j++)
+      {
+        gum_try_mprotect (g_ptr_array_index (sorted_addresses, j), page_size,
+            GUM_PAGE_RX);
+      }
+
+      result = FALSE;
+      break;
+    }
+  }
+
+  if (result)
+  {
+    source_page = scratch + first_unswapped * page_size;
+    pristine_page = pristine + first_unswapped * page_size;
+    for (i = first_unswapped; i != sorted_addresses->len; i++)
+    {
+      guint8 * target_page = g_ptr_array_index (sorted_addresses, i);
+      gsize offset;
+
+      for (offset = 0; offset != page_size; offset++)
+      {
+        if (source_page[offset] != pristine_page[offset])
+          target_page[offset] = source_page[offset];
+      }
+
+      if (!gum_try_mprotect (target_page, page_size, GUM_PAGE_RX))
+      {
+        result = FALSE;
+        break;
+      }
+
+      source_page += page_size;
+      pristine_page += page_size;
+    }
+  }
+
+  if (result)
+  {
+    for (i = 0; i != sorted_addresses->len; i++)
+      gum_clear_cache (g_ptr_array_index (sorted_addresses, i), page_size);
+  }
+
+  num_suspended = suspend_op.suspended_threads.length;
+
+  for (i = 0; i != num_suspended; i++)
+  {
+    GumThreadId * raw_id = gum_metal_array_element_at (
+        &suspend_op.suspended_threads, i);
+
+    gum_thread_resume (*raw_id, NULL);
+#ifdef HAVE_DARWIN
+    mach_port_mod_refs (mach_task_self (), *raw_id, MACH_PORT_RIGHT_SEND, -1);
+#endif
+  }
+
+  gum_metal_array_free (&suspend_op.suspended_threads);
+
+  gum_memory_free (scratch, sorted_addresses->len * page_size);
+  gum_memory_free (pristine, sorted_addresses->len * page_size);
+
+  return result;
+}
+
+static gboolean
+gum_memory_patch_code_pages_via_code_segment (
+    GPtrArray * sorted_addresses,
+    gboolean coalesce,
+    gsize page_size,
+    GumMemoryPatchPagesApplyFunc apply,
+    gpointer apply_data)
+{
+  guint i;
+  guint8 * apply_start, * apply_target_start;
+  guint apply_num_pages;
+  GumCodeSegment * segment;
+  guint8 * source_page, * current_page;
+  gsize source_offset;
+
+  segment = gum_code_segment_new (sorted_addresses->len * page_size, NULL);
+
+  source_page = gum_code_segment_get_address (segment);
+
+  current_page = source_page;
+  for (i = 0; i != sorted_addresses->len; i++)
+  {
+    guint8 * target_page = g_ptr_array_index (sorted_addresses, i);
+
+    memcpy (current_page, target_page, page_size);
+
+    current_page += page_size;
+  }
+
+  apply_start = NULL;
+  apply_num_pages = 0;
+  for (i = 0; i != sorted_addresses->len; i++)
+  {
+    guint8 * target_page = g_ptr_array_index (sorted_addresses, i);
+
+    if (coalesce)
+    {
+      if (apply_start != NULL)
+      {
+        if (target_page == apply_target_start + (page_size * apply_num_pages))
+        {
+          apply_num_pages++;
+        }
+        else
+        {
+          apply (apply_start, apply_target_start, apply_num_pages,
+              apply_data);
+          apply_start = NULL;
+        }
+      }
+
+      if (apply_start == NULL)
+      {
+        apply_start = source_page;
+        apply_target_start = target_page;
+        apply_num_pages = 1;
+      }
+    }
+    else
+    {
+      apply (source_page, target_page, 1, apply_data);
+    }
+
+    source_page += page_size;
+  }
+
+  if (apply_num_pages != 0)
+    apply (apply_start, apply_target_start, apply_num_pages, apply_data);
+
+  gum_code_segment_realize (segment);
+
+  source_offset = 0;
+  for (i = 0; i != sorted_addresses->len; i++)
+  {
+    gpointer target_page = g_ptr_array_index (sorted_addresses, i);
+
+    gum_code_segment_map (segment, source_offset, page_size, target_page);
+
+    gum_clear_cache (target_page, page_size);
+
+    source_offset += page_size;
+  }
+
+  gum_code_segment_free (segment);
+
+  return TRUE;
+}
+
+static gboolean
+gum_memory_patch_code_pages_via_hooks (GPtrArray * sorted_addresses,
+                                       gboolean coalesce,
+                                       GumMemoryPatchPagesApplyFunc apply,
+                                       gpointer apply_data)
+{
+  gboolean success = FALSE;
+  gsize page_size, size;
+  guint8 * scratch, * pristine;
+  guint i;
+  GumSuspendOperation suspend_op = { 0, };
+
+  page_size = gum_query_page_size ();
+  size = sorted_addresses->len * page_size;
+
+  scratch = g_malloc (2 * size);
+  pristine = scratch + size;
+
+  for (i = 0; i != sorted_addresses->len; i++)
+  {
+    memcpy (pristine + i * page_size,
+        g_ptr_array_index (sorted_addresses, i), page_size);
+  }
+  memcpy (scratch, pristine, size);
+
+  for (i = 0; i != sorted_addresses->len;)
+  {
+    guint first, count;
+    guint8 * target;
+
+    first = i++;
+    target = g_ptr_array_index (sorted_addresses, first);
+    if (coalesce)
+    {
+      while (i != sorted_addresses->len &&
+          g_ptr_array_index (sorted_addresses, i) ==
+              target + (i - first) * page_size)
+        i++;
+    }
+    count = i - first;
+
+    apply (scratch + first * page_size, target, count, apply_data);
+  }
+
+  gum_metal_array_init (&suspend_op.suspended_threads, sizeof (GumThreadId));
+  if (!gum_query_is_rwx_supported ())
+  {
+    suspend_op.current_thread_id = gum_process_get_current_thread_id ();
+    _gum_process_enumerate_threads (gum_maybe_suspend_thread, &suspend_op,
+        GUM_THREAD_FLAGS_NONE);
+  }
+
+  for (i = 0; i != sorted_addresses->len; i++)
+  {
+    guint8 * target, * source, * original;
+    gsize offset;
+
+    target = g_ptr_array_index (sorted_addresses, i);
+    source = scratch + i * page_size;
+    original = pristine + i * page_size;
+
+    for (offset = 0; offset != page_size;)
+    {
+      const gsize granule_size = 4;
+      gsize start;
+
+      if (memcmp (source + offset, original + offset, granule_size) == 0)
+      {
+        offset += granule_size;
+        continue;
+      }
+
+      start = offset;
+      do
+      {
+        offset += granule_size;
+      }
+      while (offset != page_size &&
+          memcmp (source + offset, original + offset, granule_size) != 0);
+
+      if (!gum_memory_hooks.patch_code (target + start, source + start,
+          offset - start, gum_memory_hooks.user_data))
+      {
+        goto beach;
+      }
+    }
+  }
+
+  success = TRUE;
+
+beach:
+  for (i = 0; i != suspend_op.suspended_threads.length; i++)
+  {
+    GumThreadId * id = gum_metal_array_element_at (
+        &suspend_op.suspended_threads, i);
+
+    gum_thread_resume (*id, NULL);
+#ifdef HAVE_DARWIN
+    mach_port_mod_refs (mach_task_self (), *id, MACH_PORT_RIGHT_SEND, -1);
+#endif
+  }
+  gum_metal_array_free (&suspend_op.suspended_threads);
+  g_free (scratch);
+
+  return success;
+}
+
+#if defined (HAVE_MACOS) && defined (HAVE_ARM64)
+
+static guint
+gum_swap_in_code_pages (guint8 * scratch,
+                        GPtrArray * sorted_addresses,
+                        gsize page_size)
+{
+  guint num_swapped;
+  guint8 * run_start;
+  guint run_length;
+
+  if (!gum_try_mprotect (scratch, sorted_addresses->len * page_size,
+      GUM_PAGE_RX))
+  {
+    return 0;
+  }
+
+  gum_clear_cache (scratch, sorted_addresses->len * page_size);
+
+  num_swapped = 0;
+  while (num_swapped != sorted_addresses->len)
+  {
+    run_start = g_ptr_array_index (sorted_addresses, num_swapped);
+
+    run_length = 1;
+    while (num_swapped + run_length != sorted_addresses->len &&
+        (guint8 *) g_ptr_array_index (sorted_addresses,
+            num_swapped + run_length) == run_start + run_length * page_size)
+    {
+      run_length++;
+    }
+
+    if (!gum_try_swap_in_code_run (scratch + num_swapped * page_size,
+        run_start, run_length * page_size))
+    {
+      break;
+    }
+
+    num_swapped += run_length;
+  }
+
+  return num_swapped;
+}
+
+static gboolean
+gum_try_swap_in_code_run (gpointer source_pages,
+                          gpointer target_pages,
+                          gsize size)
+{
+  mach_vm_address_t address;
+  vm_prot_t cur_prot, max_prot;
+
+  address = GPOINTER_TO_SIZE (target_pages);
+  if (mach_vm_remap (mach_task_self (), &address, size, 0,
+      VM_FLAGS_FIXED | VM_FLAGS_OVERWRITE, mach_task_self (),
+      GPOINTER_TO_SIZE (source_pages), TRUE, &cur_prot, &max_prot,
+      VM_INHERIT_COPY) != KERN_SUCCESS)
+  {
+    return FALSE;
+  }
+
+  gum_clear_cache (target_pages, size);
+
+  return TRUE;
+}
+
+#endif
+
+static gboolean
+gum_maybe_suspend_thread (const GumThreadDetails * details,
+                          gpointer user_data)
+{
+  GumSuspendOperation * op = user_data;
+  GumThreadId * suspended_id;
+
+  if (details->id == op->current_thread_id)
+    goto skip;
+
+  if (!gum_thread_suspend (details->id, NULL))
+    goto skip;
+
+#ifdef HAVE_DARWIN
+  mach_port_mod_refs (mach_task_self (), details->id, MACH_PORT_RIGHT_SEND, 1);
+#endif
+  suspended_id = gum_metal_array_append (&op->suspended_threads);
+  *suspended_id = details->id;
+
+skip:
   return TRUE;
 }
 
@@ -377,8 +1353,10 @@ gum_memory_scan_raw (const GumMemoryRange * range,
   needle_len = needle->bytes->len;
   pattern_size = gum_match_pattern_get_size (pattern);
 
-  cur = GSIZE_TO_POINTER (range->base_address);
-  end_address = cur + range->size - (pattern_size - needle->offset) + 1;
+  cur = (guint8 *) GSIZE_TO_POINTER (range->base_address) + needle->offset;
+  end_address = cur + range->size - pattern_size + 1;
+
+  gum_suspend_tag_checks ();
 
   for (; cur < end_address; cur++)
   {
@@ -407,11 +1385,16 @@ gum_memory_scan_raw (const GumMemoryRange * range,
     if (gum_match_pattern_try_match_on (pattern, start))
     {
       if (!func (GUM_ADDRESS (start), pattern_size, user_data))
+      {
+        gum_resume_tag_checks ();
         return;
+      }
 
-      cur = start + pattern_size - 1;
+      cur = start + pattern_size + needle->offset - 1;
     }
   }
+
+  gum_resume_tag_checks ();
 }
 
 static void
@@ -767,23 +1750,13 @@ gum_match_pattern_push_token (GumMatchPattern * self,
 static gboolean
 gum_match_pattern_seal (GumMatchPattern * self)
 {
-  GumMatchToken * token;
-
   gum_match_pattern_update_computed_size (self);
 
   if (self->size == 0)
     return FALSE;
 
-  token = (GumMatchToken *) g_ptr_array_index (self->tokens, 0);
-  if (token->type == GUM_MATCH_WILDCARD)
-    return FALSE;
-
-  token = (GumMatchToken *) g_ptr_array_index (self->tokens,
-      self->tokens->len - 1);
-  if (token->type == GUM_MATCH_WILDCARD)
-    return FALSE;
-
-  return TRUE;
+  return gum_match_pattern_get_longest_token (self, GUM_MATCH_EXACT) != NULL ||
+      gum_match_pattern_get_longest_token (self, GUM_MATCH_MASK) != NULL;
 }
 
 static GumMatchToken *
@@ -829,14 +1802,491 @@ gum_match_token_append_with_mask (GumMatchToken * self,
   g_array_append_val (self->masks, mask);
 }
 
+/**
+ * gum_memory_find_pointers:
+ * @ranges: (array length=n_ranges): the #GumMemoryRange instances to scan
+ * @n_ranges: the number of @ranges
+ * @values: (array length=n_values): the pointer-width values to look for
+ * @n_values: the number of @values
+ * @mask: bitmask applied to each scanned word and each value before comparing
+ *
+ * Scans @ranges for pointer-aligned words matching any of @values, comparing
+ * under @mask. Use %G_MAXSIZE for an exact match, or e.g.
+ * 0x00007ffffffffff8 to strip arm64e PAC and non-pointer-isa bits. Memory that
+ * is or becomes inaccessible while scanning is skipped, as are the stacks of
+ * the worker threads the scan spawns.
+ *
+ * Returns: (element-type GumPointerMatch) (transfer full): the matches, sorted
+ *          by address
+ */
+GArray *
+gum_memory_find_pointers (const GumMemoryRange * ranges,
+                          guint n_ranges,
+                          const gsize * values,
+                          guint n_values,
+                          gsize mask)
+{
+  GArray * matches;
+  gsize * masked_values;
+  GumPointerScan scan;
+  guint i;
+
+  matches = g_array_new (FALSE, FALSE, sizeof (GumPointerMatch));
+
+  masked_values = g_newa (gsize, n_values);
+  for (i = 0; i != n_values; i++)
+    masked_values[i] = values[i] & mask;
+
+  scan.values = masked_values;
+  scan.n_values = n_values;
+  scan.mask = mask;
+  scan.tiles = gum_pointer_scan_tiles_from_ranges (ranges, n_ranges);
+  scan.exceptor = gum_exceptor_obtain ();
+
+  if (gum_pointer_scan_count_words (scan.tiles) < GUM_POINTER_SCAN_INLINE_LIMIT)
+    gum_pointer_scan_run_inline (&scan, matches);
+  else
+    gum_pointer_scan_run_parallel (&scan, matches);
+
+  g_array_sort (matches, gum_pointer_match_compare);
+
+  g_object_unref (scan.exceptor);
+  g_array_free (scan.tiles, TRUE);
+
+  return matches;
+}
+
+static GArray *
+gum_pointer_scan_tiles_from_ranges (const GumMemoryRange * ranges,
+                                    guint n_ranges)
+{
+  GArray * tiles;
+  guint range_index;
+
+  tiles = g_array_new (FALSE, FALSE, sizeof (GumPointerScanTile));
+
+  for (range_index = 0; range_index != n_ranges; range_index++)
+  {
+    const GumMemoryRange * range = &ranges[range_index];
+    gsize start, end;
+    const gsize * words;
+    gsize n_words, offset;
+
+    start = GUM_ALIGN_SIZE (range->base_address, sizeof (gpointer));
+    end = (range->base_address + range->size) & ~(sizeof (gpointer) - 1);
+    if (end <= start)
+      continue;
+
+    words = GSIZE_TO_POINTER (start);
+    n_words = (end - start) / sizeof (gpointer);
+
+    for (offset = 0; offset < n_words; offset += GUM_POINTER_SCAN_TILE_WORDS)
+    {
+      GumPointerScanTile tile;
+
+      tile.words = words + offset;
+      tile.n_words = MIN (GUM_POINTER_SCAN_TILE_WORDS, n_words - offset);
+
+      g_array_append_val (tiles, tile);
+    }
+  }
+
+  return tiles;
+}
+
+static gsize
+gum_pointer_scan_count_words (GArray * tiles)
+{
+  gsize n_words;
+  guint i;
+
+  n_words = 0;
+  for (i = 0; i != tiles->len; i++)
+    n_words += g_array_index (tiles, GumPointerScanTile, i).n_words;
+
+  return n_words;
+}
+
+static void
+gum_pointer_scan_run_parallel (GumPointerScan * self,
+                               GArray * matches)
+{
+  guint max_threads, n_workers, i;
+  GThreadPool * pool;
+  GumPointerScanTask registration;
+  GArray * tasks;
+
+  max_threads = MIN (g_get_num_processors (), GUM_POINTER_SCAN_MAX_WORKERS);
+  self->worker_ranges = g_array_sized_new (FALSE, FALSE,
+      sizeof (GumMemoryRange), GUM_MAX_THREAD_RANGES * max_threads);
+  g_mutex_init (&self->mutex);
+  g_cond_init (&self->cond);
+
+  pool = g_thread_pool_new (gum_pointer_scan_process_task, NULL, max_threads,
+      TRUE, NULL);
+  n_workers = g_thread_pool_get_num_threads (pool);
+
+  registration.scan = self;
+  registration.tile = NULL;
+  registration.matches = NULL;
+
+  self->n_workers_registering = n_workers;
+  for (i = 0; i != n_workers; i++)
+    g_thread_pool_push (pool, &registration, NULL);
+
+  tasks = g_array_sized_new (FALSE, FALSE, sizeof (GumPointerScanTask),
+      self->tiles->len);
+  g_array_set_size (tasks, self->tiles->len);
+
+  for (i = 0; i != self->tiles->len; i++)
+  {
+    GumPointerScanTask * task = &g_array_index (tasks, GumPointerScanTask, i);
+
+    task->scan = self;
+    task->tile = &g_array_index (self->tiles, GumPointerScanTile, i);
+    task->matches = g_array_new (FALSE, FALSE, sizeof (GumPointerMatch));
+
+    g_thread_pool_push (pool, task, NULL);
+  }
+
+  g_thread_pool_free (pool, FALSE, TRUE);
+
+  for (i = 0; i != tasks->len; i++)
+  {
+    GArray * task_matches =
+        g_array_index (tasks, GumPointerScanTask, i).matches;
+
+    g_array_append_vals (matches, task_matches->data, task_matches->len);
+
+    g_array_free (task_matches, TRUE);
+  }
+
+  g_array_free (tasks, TRUE);
+
+  g_cond_clear (&self->cond);
+  g_mutex_clear (&self->mutex);
+  g_array_free (self->worker_ranges, TRUE);
+}
+
+static void
+gum_pointer_scan_process_task (gpointer data,
+                               gpointer user_data)
+{
+  GumPointerScanTask * task = data;
+
+  if (task->tile == NULL)
+    gum_pointer_scan_register_worker (task->scan);
+  else
+    gum_pointer_scan_process_tile (task->scan, task->tile, task->matches);
+}
+
+static void
+gum_pointer_scan_register_worker (GumPointerScan * self)
+{
+  GumMemoryRange ranges[GUM_MAX_THREAD_RANGES];
+  guint n;
+
+  n = gum_thread_try_get_ranges (ranges, G_N_ELEMENTS (ranges));
+
+  g_mutex_lock (&self->mutex);
+
+  g_array_append_vals (self->worker_ranges, ranges, n);
+
+  if (--self->n_workers_registering == 0)
+    g_cond_broadcast (&self->cond);
+  while (self->n_workers_registering != 0)
+    g_cond_wait (&self->cond, &self->mutex);
+
+  g_mutex_unlock (&self->mutex);
+}
+
+static void
+gum_pointer_scan_process_tile (GumPointerScan * self,
+                               const GumPointerScanTile * tile,
+                               GArray * matches)
+{
+  GArray * worker_ranges = self->worker_ranges;
+  gsize cursor, end;
+
+  cursor = GPOINTER_TO_SIZE (tile->words);
+  end = cursor + (tile->n_words * sizeof (gsize));
+
+  while (cursor < end)
+  {
+    gsize stop = end;
+    gboolean inside_worker_range = FALSE;
+    guint i;
+
+    for (i = 0; i != worker_ranges->len; i++)
+    {
+      const GumMemoryRange * range =
+          &g_array_index (worker_ranges, GumMemoryRange, i);
+      gsize range_start = range->base_address;
+      gsize range_end = range_start + range->size;
+
+      if (range_start <= cursor && cursor < range_end)
+      {
+        cursor = range_end;
+        inside_worker_range = TRUE;
+        break;
+      }
+
+      if (range_start > cursor && range_start < stop)
+        stop = range_start;
+    }
+
+    if (inside_worker_range)
+      continue;
+
+    gum_pointer_scan_process_words (self, GSIZE_TO_POINTER (cursor),
+        (stop - cursor) / sizeof (gsize), matches);
+    cursor = stop;
+  }
+}
+
+static void
+gum_pointer_scan_run_inline (GumPointerScan * self,
+                             GArray * matches)
+{
+  guint i;
+
+  for (i = 0; i != self->tiles->len; i++)
+  {
+    const GumPointerScanTile * tile =
+        &g_array_index (self->tiles, GumPointerScanTile, i);
+
+    gum_pointer_scan_process_words (self, tile->words, tile->n_words, matches);
+  }
+}
+
+static void
+gum_pointer_scan_process_words (GumPointerScan * self,
+                                const gsize * words,
+                                gsize n_words,
+                                GArray * matches)
+{
+  GumExceptorScope scope;
+
+  gum_suspend_tag_checks ();
+
+  if (gum_exceptor_try (self->exceptor, &scope))
+  {
+    gsize i = 0;
+
+#ifdef GUM_HAVE_POINTER_SCAN_SIMD
+    i = gum_pointer_scan_process_vectors (self, words, n_words, matches);
+#endif
+
+    for (; i != n_words; i++)
+      gum_pointer_scan_check_word (self, words + i, matches);
+  }
+
+  gum_resume_tag_checks ();
+
+  gum_exceptor_catch (self->exceptor, &scope);
+}
+
+#ifdef GUM_HAVE_POINTER_SCAN_SIMD
+
+static gsize
+gum_pointer_scan_process_vectors (GumPointerScan * self,
+                                  const gsize * words,
+                                  gsize n_words,
+                                  GArray * matches)
+{
+  gsize n_vectors = n_words / 2;
+  guint n_values = self->n_values;
+
+  if (n_values == 1)
+    gum_pointer_scan_process_single (self, words, n_vectors, matches);
+  else if (n_values >= 2 && n_values <= 4)
+    gum_pointer_scan_process_few (self, words, n_vectors, matches);
+  else if (n_values > 4)
+    gum_pointer_scan_process_many (self, words, n_vectors, matches);
+
+  return n_vectors * 2;
+}
+
+static void
+gum_pointer_scan_process_single (GumPointerScan * self,
+                                 const gsize * words,
+                                 gsize n_vectors,
+                                 GArray * matches)
+{
+  GumScanVec mask = GUM_SCAN_VEC_SET1 (self->mask);
+  GumScanVec value = GUM_SCAN_VEC_SET1 (self->values[0]);
+  gsize i;
+
+  for (i = 0; i != n_vectors; i++)
+  {
+    const gsize * pair = words + i * 2;
+    GumScanVec masked = GUM_SCAN_VEC_AND (GUM_SCAN_VEC_LOAD (pair), mask);
+
+    gum_pointer_scan_emit (matches, pair,
+        gum_pointer_scan_cmpeq (value, masked));
+  }
+}
+
+static void
+gum_pointer_scan_process_few (GumPointerScan * self,
+                              const gsize * words,
+                              gsize n_vectors,
+                              GArray * matches)
+{
+  const gsize * values = self->values;
+  guint n = self->n_values;
+  GumScanVec mask = GUM_SCAN_VEC_SET1 (self->mask);
+  GumScanVec v0 = GUM_SCAN_VEC_SET1 (values[0]);
+  GumScanVec v1 = GUM_SCAN_VEC_SET1 (values[1]);
+  GumScanVec v2 = GUM_SCAN_VEC_SET1 (values[(n > 2) ? 2 : 0]);
+  GumScanVec v3 = GUM_SCAN_VEC_SET1 (values[(n > 3) ? 3 : 0]);
+  gsize i;
+
+  for (i = 0; i != n_vectors; i++)
+  {
+    const gsize * pair = words + i * 2;
+    GumScanVec masked = GUM_SCAN_VEC_AND (GUM_SCAN_VEC_LOAD (pair), mask);
+    GumScanVec cmp = GUM_SCAN_VEC_OR (
+        GUM_SCAN_VEC_OR (gum_pointer_scan_cmpeq (v0, masked),
+            gum_pointer_scan_cmpeq (v1, masked)),
+        GUM_SCAN_VEC_OR (gum_pointer_scan_cmpeq (v2, masked),
+            gum_pointer_scan_cmpeq (v3, masked)));
+
+    gum_pointer_scan_emit (matches, pair, cmp);
+  }
+}
+
+static void
+gum_pointer_scan_process_many (GumPointerScan * self,
+                               const gsize * words,
+                               gsize n_vectors,
+                               GArray * matches)
+{
+  const gsize * values = self->values;
+  guint n_values = self->n_values;
+  GumScanVec mask = GUM_SCAN_VEC_SET1 (self->mask);
+  GumScanVec * value_vecs = g_newa (GumScanVec, n_values);
+  guint v;
+  gsize i;
+
+  for (v = 0; v != n_values; v++)
+    value_vecs[v] = GUM_SCAN_VEC_SET1 (values[v]);
+
+  for (i = 0; i != n_vectors; i++)
+  {
+    const gsize * pair = words + i * 2;
+    GumScanVec masked = GUM_SCAN_VEC_AND (GUM_SCAN_VEC_LOAD (pair), mask);
+    GumScanVec cmp = gum_pointer_scan_cmpeq (value_vecs[0], masked);
+
+    for (v = 1; v != n_values; v++)
+    {
+      cmp = GUM_SCAN_VEC_OR (cmp,
+          gum_pointer_scan_cmpeq (value_vecs[v], masked));
+    }
+
+    gum_pointer_scan_emit (matches, pair, cmp);
+  }
+}
+
+# if defined (HAVE_I386)
+
+static GumScanVec
+gum_pointer_scan_cmpeq (GumScanVec value,
+                        GumScanVec masked)
+{
+  GumScanVec eq = _mm_cmpeq_epi32 (masked, value);
+
+  return _mm_and_si128 (eq, _mm_shuffle_epi32 (eq, _MM_SHUFFLE (2, 3, 0, 1)));
+}
+
+static void
+gum_pointer_scan_emit (GArray * matches,
+                       const gsize * pair,
+                       GumScanVec cmp)
+{
+  int lanes = _mm_movemask_epi8 (cmp);
+
+  if ((lanes & 0x00ff) != 0)
+    gum_pointer_scan_record_match (matches, pair);
+  if ((lanes & 0xff00) != 0)
+    gum_pointer_scan_record_match (matches, pair + 1);
+}
+
+# elif defined (HAVE_ARM64)
+
+static GumScanVec
+gum_pointer_scan_cmpeq (GumScanVec value,
+                        GumScanVec masked)
+{
+  return vceqq_u64 (masked, value);
+}
+
+static void
+gum_pointer_scan_emit (GArray * matches,
+                       const gsize * pair,
+                       GumScanVec cmp)
+{
+  if (vgetq_lane_u64 (cmp, 0) != 0)
+    gum_pointer_scan_record_match (matches, pair);
+  if (vgetq_lane_u64 (cmp, 1) != 0)
+    gum_pointer_scan_record_match (matches, pair + 1);
+}
+
+# endif
+
+#endif
+
+static void
+gum_pointer_scan_check_word (GumPointerScan * self,
+                             const gsize * word,
+                             GArray * matches)
+{
+  gsize masked = *word & self->mask;
+  guint v;
+
+  for (v = 0; v != self->n_values; v++)
+  {
+    if (masked == self->values[v])
+    {
+      gum_pointer_scan_record_match (matches, word);
+      break;
+    }
+  }
+}
+
+static void
+gum_pointer_scan_record_match (GArray * matches,
+                               const gsize * word)
+{
+  GumPointerMatch match;
+
+  match.address = GUM_ADDRESS (word);
+  match.value = *word;
+
+  g_array_append_val (matches, match);
+}
+
+static gint
+gum_pointer_match_compare (gconstpointer a,
+                           gconstpointer b)
+{
+  const GumPointerMatch * ma = a;
+  const GumPointerMatch * mb = b;
+
+  if (ma->address < mb->address)
+    return -1;
+
+  if (ma->address > mb->address)
+    return 1;
+
+  return 0;
+}
+
 void
 gum_ensure_code_readable (gconstpointer address,
                           gsize size)
 {
-  /*
-   * We will make this more generic once it's needed on other OSes.
-   */
-#ifdef HAVE_ANDROID
+#if defined (HAVE_ANDROID)
   gsize page_size;
   gconstpointer start_page, end_page, cur_page;
 
@@ -856,14 +2306,46 @@ gum_ensure_code_readable (gconstpointer address,
 
   for (cur_page = start_page; cur_page != end_page; cur_page += page_size)
   {
-    if (!g_hash_table_contains (gum_softened_code_pages, cur_page))
+    GumPageProtection prot;
+
+    if (g_hash_table_contains (gum_softened_code_pages, cur_page))
+      continue;
+
+    if (!gum_memory_query_protection (cur_page, &prot))
+      continue;
+
+    if ((prot & GUM_PAGE_READ) != 0)
     {
-      if (gum_try_mprotect ((gpointer) cur_page, page_size, GUM_PAGE_RWX))
-        g_hash_table_add (gum_softened_code_pages, (gpointer) cur_page);
+      g_hash_table_add (gum_softened_code_pages, (gpointer) cur_page);
+      continue;
     }
+
+    if (gum_try_mprotect ((gpointer) cur_page, page_size,
+        prot | GUM_PAGE_READ))
+      g_hash_table_add (gum_softened_code_pages, (gpointer) cur_page);
   }
 
   G_UNLOCK (gum_softened_code_pages);
+#elif defined (HAVE_PROSPERO)
+  _gum_prospero_make_code_readable (address, size);
+#endif
+}
+
+void
+gum_suspend_tag_checks (void)
+{
+#if defined (HAVE_ARM64) && !defined (_MSC_VER)
+  if ((gum_query_cpu_features () & GUM_CPU_MTE) != 0)
+    asm volatile (".inst 0xd503419f" ::: "memory");
+#endif
+}
+
+void
+gum_resume_tag_checks (void)
+{
+#if defined (HAVE_ARM64) && !defined (_MSC_VER)
+  if ((gum_query_cpu_features () & GUM_CPU_MTE) != 0)
+    asm volatile (".inst 0xd503409f" ::: "memory");
 #endif
 }
 
@@ -1075,39 +2557,16 @@ gum_internal_free (gpointer mem)
 
 #endif
 
-gpointer
-gum_alloc_n_pages (guint n_pages,
-                   GumPageProtection prot)
-{
-  gpointer result;
-
-  result = gum_try_alloc_n_pages (n_pages, prot);
-  g_assert (result != NULL);
-
-  return result;
-}
-
-gpointer
-gum_alloc_n_pages_near (guint n_pages,
-                        GumPageProtection prot,
-                        const GumAddressSpec * spec)
-{
-  gpointer result;
-
-  result = gum_try_alloc_n_pages_near (n_pages, prot, spec);
-  g_assert (result != NULL);
-
-  return result;
-}
-
 gboolean
 gum_address_spec_is_satisfied_by (const GumAddressSpec * spec,
                                   gconstpointer address)
 {
-  gsize distance;
+  gsize near_address, candidate_address, distance;
 
-  distance =
-      ABS ((const guint8 *) spec->near_address - (const guint8 *) address);
+  near_address = GPOINTER_TO_SIZE (spec->near_address);
+  candidate_address = GPOINTER_TO_SIZE (address);
+  distance = MAX (near_address, candidate_address) -
+      MIN (near_address, candidate_address);
 
   return distance <= spec->max_distance;
 }

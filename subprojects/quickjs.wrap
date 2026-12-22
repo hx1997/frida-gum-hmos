@@ -1,6 +1,6 @@
 [wrap-git]
-url = https://github.com/frida/quickjs.git
-revision = 12de2e4904b63405052508c891b215d056962c18
+url = https://github.com/frida-forks/quickjs.git
+revision = b3362371b6ebadbd97777977a01cc7bf07495750
 depth = 1
 
 [provide]

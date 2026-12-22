@@ -1,5 +1,5 @@
 /*
- * Copyright (C) 2020-2025 Ole André Vadla Ravnås <oleavr@nowsecure.com>
+ * Copyright (C) 2020-2026 Ole André Vadla Ravnås <oleavr@nowsecure.com>
  * Copyright (C) 2020-2023 Francesco Tamagni <mrmacete@protonmail.ch>
  * Copyright (C) 2023 Grant Douglas <me@hexplo.it>
  *
@@ -9,6 +9,9 @@
 #include "gumquickprocess.h"
 
 #include "gumquickmacros.h"
+#ifdef G_OS_NONE
+# include "gum/gumbarebone.h"
+#endif
 
 #ifdef HAVE_DARWIN
 # include <gum/gumdarwin.h>
@@ -38,6 +41,8 @@
 # define GUM_SCRIPT_PLATFORM "freebsd"
 #elif defined (HAVE_QNX)
 # define GUM_SCRIPT_PLATFORM "qnx"
+#elif defined (G_OS_NONE)
+# define GUM_SCRIPT_PLATFORM gum_barebone_query_platform ()
 #endif
 
 typedef struct _GumQuickEnumerateContext GumQuickEnumerateContext;
@@ -116,9 +121,10 @@ GUMJS_DECLARE_FUNCTION (gumjs_process_get_home_dir)
 GUMJS_DECLARE_FUNCTION (gumjs_process_get_tmp_dir)
 GUMJS_DECLARE_FUNCTION (gumjs_process_is_debugger_attached)
 GUMJS_DECLARE_FUNCTION (gumjs_process_get_current_thread_id)
+GUMJS_DECLARE_FUNCTION (gumjs_process_find_thread_by_id)
 GUMJS_DECLARE_FUNCTION (gumjs_process_enumerate_threads)
-static gboolean gum_emit_thread (const GumThreadDetails * details,
-    GumQuickEnumerateContext * ec);
+static gboolean gum_collect_thread (const GumThreadDetails * details,
+    GPtrArray * threads);
 GUMJS_DECLARE_FUNCTION (gumjs_process_attach_thread_observer)
 static GumQuickThreadObserver * gum_quick_thread_observer_ref (
     GumQuickThreadObserver * observer);
@@ -154,8 +160,10 @@ static GumQuickModuleObserver * gum_quick_module_observer_ref (
     GumQuickModuleObserver * observer);
 static void gum_quick_module_observer_unref (GumQuickModuleObserver * observer);
 static void gum_quick_module_observer_destroy (GumQuickModuleObserver * self);
-static gboolean gum_emit_existing_module (GumModule * module,
-    GumQuickModuleObserver * observer);
+static gboolean gum_store_existing_module (GumModule * module,
+    GPtrArray * modules);
+static void gum_quick_module_observer_replay (GumQuickModuleObserver * self,
+    GPtrArray * modules);
 static void gum_emit_added_module (GumModuleRegistry * registry,
     GumModule * module, GumQuickModuleObserver * observer);
 static void gum_emit_removed_module (GumModuleRegistry * registry,
@@ -165,6 +173,7 @@ static void gum_quick_module_observer_invoke (GumQuickModuleObserver * self,
 GUMJS_DECLARE_FUNCTION (gumjs_process_find_range_by_address)
 static gboolean gum_store_range_if_containing_address (
     const GumRangeDetails * details, GumQuickFindRangeByAddressContext * fc);
+GUMJS_DECLARE_FUNCTION (gumjs_process_find_function_range)
 GUMJS_DECLARE_FUNCTION (gumjs_process_enumerate_ranges)
 static gboolean gum_emit_range (const GumRangeDetails * details,
     GumQuickEnumerateContext * ec);
@@ -192,7 +201,6 @@ GUMJS_DECLARE_FUNCTION (gumjs_module_observer_detach)
 static const JSCFunctionListEntry gumjs_process_entries[] =
 {
   JS_PROP_STRING_DEF ("arch", GUM_SCRIPT_ARCH, JS_PROP_C_W_E),
-  JS_PROP_STRING_DEF ("platform", GUM_SCRIPT_PLATFORM, JS_PROP_C_W_E),
   JS_PROP_INT32_DEF ("pointerSize", GLIB_SIZEOF_VOID_P, JS_PROP_C_W_E),
   JS_CGETSET_DEF ("mainModule", gumjs_process_get_main_module, NULL),
   JS_CFUNC_DEF ("getCurrentDir", 0, gumjs_process_get_current_dir),
@@ -200,6 +208,7 @@ static const JSCFunctionListEntry gumjs_process_entries[] =
   JS_CFUNC_DEF ("getTmpDir", 0, gumjs_process_get_tmp_dir),
   JS_CFUNC_DEF ("isDebuggerAttached", 0, gumjs_process_is_debugger_attached),
   JS_CFUNC_DEF ("getCurrentThreadId", 0, gumjs_process_get_current_thread_id),
+  JS_CFUNC_DEF ("findThreadById", 0, gumjs_process_find_thread_by_id),
   JS_CFUNC_DEF ("enumerateThreads", 0, gumjs_process_enumerate_threads),
   JS_CFUNC_DEF ("attachThreadObserver", 0,
       gumjs_process_attach_thread_observer),
@@ -210,6 +219,7 @@ static const JSCFunctionListEntry gumjs_process_entries[] =
   JS_CFUNC_DEF ("attachModuleObserver", 0,
       gumjs_process_attach_module_observer),
   JS_CFUNC_DEF ("findRangeByAddress", 0, gumjs_process_find_range_by_address),
+  JS_CFUNC_DEF ("findFunctionRange", 0, gumjs_process_find_function_range),
   JS_CFUNC_DEF ("_enumerateRanges", 0, gumjs_process_enumerate_ranges),
   JS_CFUNC_DEF ("enumerateSystemRanges", 0,
       gumjs_process_enumerate_system_ranges),
@@ -267,8 +277,10 @@ _gum_quick_process_init (GumQuickProcess * self,
   obj = JS_NewObject (ctx);
   JS_SetPropertyFunctionList (ctx, obj, gumjs_process_entries,
       G_N_ELEMENTS (gumjs_process_entries));
+  JS_DefinePropertyValueStr (ctx, obj, "platform",
+      JS_NewString (ctx, GUM_SCRIPT_PLATFORM), JS_PROP_C_W_E);
   JS_DefinePropertyValueStr (ctx, obj, "id",
-      JS_NewInt32 (ctx, gum_process_get_id ()), JS_PROP_C_W_E);
+      JS_NewUint32 (ctx, gum_process_get_id ()), JS_PROP_C_W_E);
   JS_DefinePropertyValueStr (ctx, obj, "pageSize",
       JS_NewInt32 (ctx, gum_query_page_size ()), JS_PROP_C_W_E);
   JS_DefinePropertyValueStr (ctx, obj, "codeSigningPolicy",
@@ -396,24 +408,73 @@ GUMJS_DEFINE_FUNCTION (gumjs_process_get_current_thread_id)
   return JS_NewInt64 (ctx, gum_process_get_current_thread_id ());
 }
 
+GUMJS_DEFINE_FUNCTION (gumjs_process_find_thread_by_id)
+{
+  GumThreadId thread_id;
+  GumQuickScope scope = GUM_QUICK_SCOPE_INIT (core);
+  GumThreadDetails * details;
+  JSValue result;
+
+  if (!_gum_quick_args_parse (args, "Z", &thread_id))
+    return JS_EXCEPTION;
+
+  _gum_quick_scope_suspend (&scope);
+
+  details = gum_process_find_thread_by_id (thread_id, GUM_THREAD_FLAGS_ALL);
+
+  _gum_quick_scope_resume (&scope);
+
+  if (details == NULL)
+    return JS_NULL;
+
+  result = _gum_quick_thread_new (ctx, details,
+      gumjs_get_parent_module (core)->thread);
+
+  gum_thread_details_free (details);
+
+  return result;
+}
+
 GUMJS_DEFINE_FUNCTION (gumjs_process_enumerate_threads)
 {
+  GumQuickScope scope = GUM_QUICK_SCOPE_INIT (core);
+  GPtrArray * threads;
   GumQuickEnumerateContext ec;
+  guint i;
+
+  threads = g_ptr_array_new_with_free_func (
+      (GDestroyNotify) gum_thread_details_free);
+
+  _gum_quick_scope_suspend (&scope);
+
+  gum_process_enumerate_threads ((GumFoundThreadFunc) gum_collect_thread,
+      threads, GUM_THREAD_FLAGS_ALL);
+
+  _gum_quick_scope_resume (&scope);
 
   gum_quick_enumerate_context_begin (&ec, core);
 
-  gum_process_enumerate_threads ((GumFoundThreadFunc) gum_emit_thread, &ec,
-      GUM_THREAD_FLAGS_ALL);
+  for (i = 0; i != threads->len; i++)
+  {
+    const GumThreadDetails * details = g_ptr_array_index (threads, i);
+
+    if (!gum_quick_enumerate_context_collect (&ec,
+        _gum_quick_thread_new (ec.ctx, details, ec.parent->thread)))
+      break;
+  }
+
+  g_ptr_array_unref (threads);
 
   return gum_quick_enumerate_context_end (&ec);
 }
 
 static gboolean
-gum_emit_thread (const GumThreadDetails * details,
-                 GumQuickEnumerateContext * ec)
+gum_collect_thread (const GumThreadDetails * details,
+                    GPtrArray * threads)
 {
-  return gum_quick_enumerate_context_collect (ec,
-      _gum_quick_thread_new (ec->ctx, details, ec->parent->thread));
+  g_ptr_array_add (threads, gum_thread_details_copy (details));
+
+  return TRUE;
 }
 
 GUMJS_DEFINE_FUNCTION (gumjs_process_attach_thread_observer)
@@ -855,6 +916,7 @@ GUMJS_DEFINE_FUNCTION (gumjs_process_attach_module_observer)
   GumQuickModuleObserver * observer;
   GumQuickScope scope = GUM_QUICK_SCOPE_INIT (core);
   GumModuleRegistry * registry;
+  GPtrArray * existing_modules = NULL;
 
   parent = gumjs_get_parent_module (core);
 
@@ -884,7 +946,7 @@ GUMJS_DEFINE_FUNCTION (gumjs_process_attach_module_observer)
 
   registry = gum_module_registry_obtain ();
 
-  gum_module_registry_lock (registry);
+  gum_module_registry_begin_replay (registry);
 
   if (observe_added)
   {
@@ -908,11 +970,17 @@ GUMJS_DEFINE_FUNCTION (gumjs_process_attach_module_observer)
 
   if (observe_added)
   {
+    existing_modules = g_ptr_array_new_with_free_func (g_object_unref);
     gum_module_registry_enumerate_modules (registry,
-        (GumFoundModuleFunc) gum_emit_existing_module, observer);
+        (GumFoundModuleFunc) gum_store_existing_module, existing_modules);
   }
 
   gum_module_registry_unlock (registry);
+
+  if (observe_added)
+    gum_quick_module_observer_replay (observer, existing_modules);
+
+  gum_module_registry_end_replay (registry);
 
   _gum_quick_scope_resume (&scope);
 
@@ -1000,12 +1068,27 @@ gum_quick_process_detach_module_observer (GumQuickProcess * self,
 }
 
 static gboolean
-gum_emit_existing_module (GumModule * module,
-                          GumQuickModuleObserver * observer)
+gum_store_existing_module (GumModule * module,
+                           GPtrArray * modules)
 {
-  gum_quick_module_observer_invoke (observer, observer->on_added, module);
+  g_ptr_array_add (modules, g_object_ref (module));
 
   return TRUE;
+}
+
+static void
+gum_quick_module_observer_replay (GumQuickModuleObserver * self,
+                                  GPtrArray * modules)
+{
+  guint i;
+
+  for (i = 0; i != modules->len; i++)
+  {
+    gum_quick_module_observer_invoke (self, self->on_added,
+        g_ptr_array_index (modules, i));
+  }
+
+  g_ptr_array_unref (modules);
 }
 
 static void
@@ -1077,6 +1160,20 @@ gum_store_range_if_containing_address (const GumRangeDetails * details,
   }
 
   return proceed;
+}
+
+GUMJS_DEFINE_FUNCTION (gumjs_process_find_function_range)
+{
+  gpointer ptr;
+  GumMemoryRange range;
+
+  if (!_gum_quick_args_parse (args, "p", &ptr))
+    return JS_EXCEPTION;
+
+  if (!gum_process_find_function_range (ptr, &range))
+    return JS_NULL;
+
+  return _gum_quick_memory_range_new (ctx, &range, core);
 }
 
 GUMJS_DEFINE_FUNCTION (gumjs_process_enumerate_ranges)
@@ -1166,8 +1263,8 @@ gum_emit_malloc_range (const GumMallocRangeDetails * details,
 
 GUMJS_DEFINE_FUNCTION (gumjs_process_enumerate_malloc_ranges)
 {
-  return _gum_quick_throw_literal (ctx,
-      "not yet implemented for " GUM_SCRIPT_PLATFORM);
+  return _gum_quick_throw (ctx,
+      "not yet implemented for %s", GUM_SCRIPT_PLATFORM);
 }
 
 #endif

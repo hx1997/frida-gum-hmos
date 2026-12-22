@@ -1,5 +1,5 @@
 /*
- * Copyright (C) 2020-2025 Ole André Vadla Ravnås <oleavr@nowsecure.com>
+ * Copyright (C) 2020-2026 Ole André Vadla Ravnås <oleavr@nowsecure.com>
  * Copyright (C) 2020-2021 Francesco Tamagni <mrmacete@protonmail.ch>
  * Copyright (C) 2021 Abdelrahman Eid <hot3eed@gmail.com>
  *
@@ -19,12 +19,6 @@
     core->G_PASTE (atom_for_, name)
 
 #define GUM_QUICK_SCOPE_INIT(core) { core, NULL, }
-
-#ifdef HAVE_WINDOWS
-# define GUMJS_SYSTEM_ERROR_FIELD "lastError"
-#else
-# define GUMJS_SYSTEM_ERROR_FIELD "errno"
-#endif
 
 G_BEGIN_DECLS
 
@@ -69,6 +63,7 @@ struct _GumQuickCore
   GHashTable * module_data;
   GumQuickScope * current_scope;
   GumThreadId current_owner;
+  GumThreadId transaction_released_owner;
 
   GRecMutex * mutex;
   guint usage_count;
@@ -247,6 +242,9 @@ struct _GumQuickNativeResource
 {
   GumQuickNativePointer native_pointer;
 
+  gint ref_count;
+  gsize size;
+  gboolean owns_pages;
   GDestroyNotify notify;
 };
 
@@ -276,6 +274,10 @@ G_GNUC_INTERNAL void _gum_quick_core_init (GumQuickCore * self,
     GumESProgram * program, GumQuickInterceptor * interceptor,
     GumQuickStalker * stalker, GumQuickMessageEmitter message_emitter,
     gpointer message_emitter_data, GumScriptScheduler * scheduler);
+G_GNUC_INTERNAL void _gum_quick_core_define_system_error_accessors (
+    GumQuickCore * self, JSValue proto, JSCFunction * getter,
+    JSCFunction * setter);
+
 G_GNUC_INTERNAL gboolean _gum_quick_core_flush (GumQuickCore * self,
     GumQuickFlushNotify flush_notify, gpointer flush_data,
     GDestroyNotify flush_data_destroy);

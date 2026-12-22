@@ -1,5 +1,5 @@
 /*
- * Copyright (C) 2022-2024 Ole André Vadla Ravnås <oleavr@nowsecure.com>
+ * Copyright (C) 2022-2026 Ole André Vadla Ravnås <oleavr@nowsecure.com>
  *
  * Licence: wxWindows Library Licence, Version 3.1
  */
@@ -33,11 +33,10 @@ struct _GumNativeModule
 
   GRecMutex mutex;
 
-  gpointer cached_handle;
-  gboolean attempted_handle_creation;
+  gint initialized;
 
-  GumElfModule * cached_elf_module;
-  gboolean attempted_elf_module_creation;
+  GumElfModule * cached_elf;
+  gboolean attempted_elf_creation;
 };
 
 G_GNUC_INTERNAL GumNativeModule * _gum_native_module_make (const gchar * path,
@@ -47,7 +46,6 @@ G_GNUC_INTERNAL GumNativeModule * _gum_native_module_make (const gchar * path,
 G_GNUC_INTERNAL GumNativeModule * _gum_native_module_make_handleless (
     const gchar * path, const GumMemoryRange * range);
 
-G_GNUC_INTERNAL gpointer _gum_native_module_get_handle (GumNativeModule * self);
 G_GNUC_INTERNAL GumElfModule * _gum_native_module_get_elf_module (
     GumNativeModule * self);
 

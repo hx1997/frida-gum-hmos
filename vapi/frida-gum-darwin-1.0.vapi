@@ -2,6 +2,7 @@
 namespace Gum.Darwin {
 	public bool check_xnu_version (uint major, uint minor, uint micro);
 
+	[CCode (array_length_type = "gsize")]
 	public uint8[]? read (Gum.DarwinPort task, Gum.Address address, size_t len);
 	public bool write (Gum.DarwinPort task, Gum.Address address, uint8[] bytes);
 
@@ -10,7 +11,7 @@ namespace Gum.Darwin {
 	public bool query_page_size (Gum.DarwinPort task, out uint page_size);
 	public unowned string query_sysroot ();
 	public bool query_hardened ();
-	public bool query_all_image_infos (Gum.DarwinPort task, out Gum.Darwin.AllImageInfos infos);
+	public bool query_all_image_infos (Gum.DarwinPort task, out Gum.Darwin.AllImageInfos infos) throws Gum.Error;
 	public bool query_mapped_address (Gum.DarwinPort task, Gum.Address address, out Gum.Darwin.MappingDetails details);
 
 	public Gum.Address find_entrypoint (Gum.DarwinPort task);

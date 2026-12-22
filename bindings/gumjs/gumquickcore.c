@@ -1,9 +1,11 @@
 /*
- * Copyright (C) 2020-2025 Ole André Vadla Ravnås <oleavr@nowsecure.com>
+ * Copyright (C) 2020-2026 Ole André Vadla Ravnås <oleavr@nowsecure.com>
  * Copyright (C) 2020-2022 Francesco Tamagni <mrmacete@protonmail.ch>
  * Copyright (C) 2020 Marcus Mengs <mame8282@googlemail.com>
  * Copyright (C) 2021 Abdelrahman Eid <hot3eed@gmail.com>
  * Copyright (C) 2024 Simon Zuckerbraun <Simon_Zuckerbraun@trendmicro.com>
+ * Copyright (C) 2026 Thanos Petsas <thanpetsas@gmail.com>
+ * Copyright (C) 2026 Håvard Sørbø <havard@hsorbo.no>
  *
  * Licence: wxWindows Library Licence, Version 3.1
  */
@@ -25,6 +27,9 @@
 #endif
 #ifdef HAVE_PTRAUTH
 # include <ptrauth.h>
+#endif
+#if defined (G_OS_NONE) || defined (HAVE_TINY_STACK)
+# include <gum/gumbarebone.h>
 #endif
 
 #define GUM_QUICK_FFI_FUNCTION_PARAMS_EMPTY { NULL, }
@@ -181,6 +186,8 @@ struct _GumQuickCallbackContext
 
 static gboolean gum_quick_core_handle_crashed_js (GumExceptionDetails * details,
     gpointer user_data);
+static gboolean gum_quick_exception_is_interrupt (JSContext * ctx,
+    JSValueConst exception);
 
 static void gum_quick_flush_callback_free (GumQuickFlushCallback * self);
 static gboolean gum_quick_flush_callback_notify (GumQuickFlushCallback * self);
@@ -445,9 +452,10 @@ static gboolean gum_quick_ffi_abi_get (JSContext * ctx, const gchar * name,
 static gboolean gum_quick_value_to_ffi (JSContext * ctx, JSValueConst sval,
     const ffi_type * type, GumQuickCore * core, GumFFIArg * val);
 static JSValue gum_quick_value_from_ffi (JSContext * ctx,
-    const GumFFIRet * val, const ffi_type * type, GumQuickCore * core);
+    const GumFFIArg * val, const ffi_type * type, GumQuickCore * core);
 
 static void gum_quick_core_setup_atoms (GumQuickCore * self);
+static const gchar * gum_quick_core_system_error_field_name (void);
 static void gum_quick_core_teardown_atoms (GumQuickCore * self);
 
 static const JSCFunctionListEntry gumjs_root_entries[] =
@@ -658,9 +666,6 @@ static const JSCFunctionListEntry gumjs_callback_context_entries[] =
   JS_CGETSET_DEF ("returnAddress", gumjs_callback_context_get_return_address,
       NULL),
   JS_CGETSET_DEF ("context", gumjs_callback_context_get_cpu_context, NULL),
-  JS_CGETSET_DEF (GUMJS_SYSTEM_ERROR_FIELD,
-      gumjs_callback_context_get_system_error,
-      gumjs_callback_context_set_system_error),
 };
 
 static const JSClassDef gumjs_cpu_context_def =
@@ -715,6 +720,36 @@ static const JSClassDef gumjs_cpu_context_def =
       \
       return gumjs_cpu_context_set_vector (self, ctx, val, self->handle->R, \
           sizeof (self->handle->R)); \
+    }
+
+#define GUM_DEFINE_CPU_CONTEXT_ACCESSOR_XMM(A, INDEX) \
+    GUMJS_DEFINE_GETTER (gumjs_cpu_context_get_##A) \
+    { \
+      GumQuickCpuContext * self; \
+      \
+      if (!_gum_quick_cpu_context_unwrap (ctx, this_val, core, &self)) \
+        return JS_EXCEPTION; \
+      \
+      if (self->handle->xmm == NULL) \
+        return JS_NULL; \
+      \
+      return JS_NewArrayBufferCopy (ctx, self->handle->xmm[INDEX].q, \
+          sizeof (self->handle->xmm[INDEX].q)); \
+    } \
+    \
+    GUMJS_DEFINE_SETTER (gumjs_cpu_context_set_##A) \
+    { \
+      GumQuickCpuContext * self; \
+      \
+      if (!_gum_quick_cpu_context_unwrap (ctx, this_val, core, &self)) \
+        return JS_EXCEPTION; \
+      \
+      if (self->handle->xmm == NULL) \
+        return _gum_quick_throw_literal (ctx, \
+            "vector registers are not available"); \
+      \
+      return gumjs_cpu_context_set_vector (self, ctx, val, \
+          self->handle->xmm[INDEX].q, sizeof (self->handle->xmm[INDEX].q)); \
     }
 
 #define GUM_DEFINE_CPU_CONTEXT_ACCESSOR_DOUBLE(A, R) \
@@ -798,6 +833,15 @@ GUM_DEFINE_CPU_CONTEXT_ACCESSOR_GPR (esi)
 GUM_DEFINE_CPU_CONTEXT_ACCESSOR_GPR (edi)
 
 GUM_DEFINE_CPU_CONTEXT_ACCESSOR_GPR (eip)
+
+GUM_DEFINE_CPU_CONTEXT_ACCESSOR_XMM (xmm0, 0)
+GUM_DEFINE_CPU_CONTEXT_ACCESSOR_XMM (xmm1, 1)
+GUM_DEFINE_CPU_CONTEXT_ACCESSOR_XMM (xmm2, 2)
+GUM_DEFINE_CPU_CONTEXT_ACCESSOR_XMM (xmm3, 3)
+GUM_DEFINE_CPU_CONTEXT_ACCESSOR_XMM (xmm4, 4)
+GUM_DEFINE_CPU_CONTEXT_ACCESSOR_XMM (xmm5, 5)
+GUM_DEFINE_CPU_CONTEXT_ACCESSOR_XMM (xmm6, 6)
+GUM_DEFINE_CPU_CONTEXT_ACCESSOR_XMM (xmm7, 7)
 #elif defined (HAVE_I386) && GLIB_SIZEOF_VOID_P == 8
 GUM_DEFINE_CPU_CONTEXT_ACCESSOR_GPR (rax)
 GUM_DEFINE_CPU_CONTEXT_ACCESSOR_GPR (rcx)
@@ -818,6 +862,23 @@ GUM_DEFINE_CPU_CONTEXT_ACCESSOR_GPR (r14)
 GUM_DEFINE_CPU_CONTEXT_ACCESSOR_GPR (r15)
 
 GUM_DEFINE_CPU_CONTEXT_ACCESSOR_GPR (rip)
+
+GUM_DEFINE_CPU_CONTEXT_ACCESSOR_XMM (xmm0, 0)
+GUM_DEFINE_CPU_CONTEXT_ACCESSOR_XMM (xmm1, 1)
+GUM_DEFINE_CPU_CONTEXT_ACCESSOR_XMM (xmm2, 2)
+GUM_DEFINE_CPU_CONTEXT_ACCESSOR_XMM (xmm3, 3)
+GUM_DEFINE_CPU_CONTEXT_ACCESSOR_XMM (xmm4, 4)
+GUM_DEFINE_CPU_CONTEXT_ACCESSOR_XMM (xmm5, 5)
+GUM_DEFINE_CPU_CONTEXT_ACCESSOR_XMM (xmm6, 6)
+GUM_DEFINE_CPU_CONTEXT_ACCESSOR_XMM (xmm7, 7)
+GUM_DEFINE_CPU_CONTEXT_ACCESSOR_XMM (xmm8, 8)
+GUM_DEFINE_CPU_CONTEXT_ACCESSOR_XMM (xmm9, 9)
+GUM_DEFINE_CPU_CONTEXT_ACCESSOR_XMM (xmm10, 10)
+GUM_DEFINE_CPU_CONTEXT_ACCESSOR_XMM (xmm11, 11)
+GUM_DEFINE_CPU_CONTEXT_ACCESSOR_XMM (xmm12, 12)
+GUM_DEFINE_CPU_CONTEXT_ACCESSOR_XMM (xmm13, 13)
+GUM_DEFINE_CPU_CONTEXT_ACCESSOR_XMM (xmm14, 14)
+GUM_DEFINE_CPU_CONTEXT_ACCESSOR_XMM (xmm15, 15)
 #elif defined (HAVE_ARM)
 GUM_DEFINE_CPU_CONTEXT_ACCESSOR_GPR (pc)
 GUM_DEFINE_CPU_CONTEXT_ACCESSOR_GPR (sp)
@@ -960,6 +1021,7 @@ GUM_DEFINE_CPU_CONTEXT_ACCESSOR_GPR_ALIASED (x28, x[28])
 GUM_DEFINE_CPU_CONTEXT_ACCESSOR_GPR (fp)
 GUM_DEFINE_CPU_CONTEXT_ACCESSOR_GPR (lr)
 
+#ifndef G_OS_NONE
 GUM_DEFINE_CPU_CONTEXT_ACCESSOR_VECTOR (q0, v[0].q)
 GUM_DEFINE_CPU_CONTEXT_ACCESSOR_VECTOR (q1, v[1].q)
 GUM_DEFINE_CPU_CONTEXT_ACCESSOR_VECTOR (q2, v[2].q)
@@ -1058,6 +1120,7 @@ GUM_DEFINE_CPU_CONTEXT_ACCESSOR_FLOAT (s28, v[28].s)
 GUM_DEFINE_CPU_CONTEXT_ACCESSOR_FLOAT (s29, v[29].s)
 GUM_DEFINE_CPU_CONTEXT_ACCESSOR_FLOAT (s30, v[30].s)
 GUM_DEFINE_CPU_CONTEXT_ACCESSOR_FLOAT (s31, v[31].s)
+#endif
 #elif defined (HAVE_MIPS)
 GUM_DEFINE_CPU_CONTEXT_ACCESSOR_GPR (pc)
 
@@ -1119,6 +1182,15 @@ static const JSCFunctionListEntry gumjs_cpu_context_entries[] =
   GUM_EXPORT_CPU_CONTEXT_ACCESSOR (edi),
 
   GUM_EXPORT_CPU_CONTEXT_ACCESSOR (eip),
+
+  GUM_EXPORT_CPU_CONTEXT_ACCESSOR (xmm0),
+  GUM_EXPORT_CPU_CONTEXT_ACCESSOR (xmm1),
+  GUM_EXPORT_CPU_CONTEXT_ACCESSOR (xmm2),
+  GUM_EXPORT_CPU_CONTEXT_ACCESSOR (xmm3),
+  GUM_EXPORT_CPU_CONTEXT_ACCESSOR (xmm4),
+  GUM_EXPORT_CPU_CONTEXT_ACCESSOR (xmm5),
+  GUM_EXPORT_CPU_CONTEXT_ACCESSOR (xmm6),
+  GUM_EXPORT_CPU_CONTEXT_ACCESSOR (xmm7),
 #elif defined (HAVE_I386) && GLIB_SIZEOF_VOID_P == 8
   GUM_EXPORT_CPU_CONTEXT_ACCESSOR_ALIASED (pc, rip),
   GUM_EXPORT_CPU_CONTEXT_ACCESSOR_ALIASED (sp, rsp),
@@ -1142,6 +1214,23 @@ static const JSCFunctionListEntry gumjs_cpu_context_entries[] =
   GUM_EXPORT_CPU_CONTEXT_ACCESSOR (r15),
 
   GUM_EXPORT_CPU_CONTEXT_ACCESSOR (rip),
+
+  GUM_EXPORT_CPU_CONTEXT_ACCESSOR (xmm0),
+  GUM_EXPORT_CPU_CONTEXT_ACCESSOR (xmm1),
+  GUM_EXPORT_CPU_CONTEXT_ACCESSOR (xmm2),
+  GUM_EXPORT_CPU_CONTEXT_ACCESSOR (xmm3),
+  GUM_EXPORT_CPU_CONTEXT_ACCESSOR (xmm4),
+  GUM_EXPORT_CPU_CONTEXT_ACCESSOR (xmm5),
+  GUM_EXPORT_CPU_CONTEXT_ACCESSOR (xmm6),
+  GUM_EXPORT_CPU_CONTEXT_ACCESSOR (xmm7),
+  GUM_EXPORT_CPU_CONTEXT_ACCESSOR (xmm8),
+  GUM_EXPORT_CPU_CONTEXT_ACCESSOR (xmm9),
+  GUM_EXPORT_CPU_CONTEXT_ACCESSOR (xmm10),
+  GUM_EXPORT_CPU_CONTEXT_ACCESSOR (xmm11),
+  GUM_EXPORT_CPU_CONTEXT_ACCESSOR (xmm12),
+  GUM_EXPORT_CPU_CONTEXT_ACCESSOR (xmm13),
+  GUM_EXPORT_CPU_CONTEXT_ACCESSOR (xmm14),
+  GUM_EXPORT_CPU_CONTEXT_ACCESSOR (xmm15),
 #elif defined (HAVE_ARM)
   GUM_EXPORT_CPU_CONTEXT_ACCESSOR (pc),
   GUM_EXPORT_CPU_CONTEXT_ACCESSOR (sp),
@@ -1284,6 +1373,7 @@ static const JSCFunctionListEntry gumjs_cpu_context_entries[] =
   GUM_EXPORT_CPU_CONTEXT_ACCESSOR (fp),
   GUM_EXPORT_CPU_CONTEXT_ACCESSOR (lr),
 
+#ifndef G_OS_NONE
   GUM_EXPORT_CPU_CONTEXT_ACCESSOR (q0),
   GUM_EXPORT_CPU_CONTEXT_ACCESSOR (q1),
   GUM_EXPORT_CPU_CONTEXT_ACCESSOR (q2),
@@ -1382,6 +1472,7 @@ static const JSCFunctionListEntry gumjs_cpu_context_entries[] =
   GUM_EXPORT_CPU_CONTEXT_ACCESSOR (s29),
   GUM_EXPORT_CPU_CONTEXT_ACCESSOR (s30),
   GUM_EXPORT_CPU_CONTEXT_ACCESSOR (s31),
+#endif
 #elif defined (HAVE_MIPS)
   GUM_EXPORT_CPU_CONTEXT_ACCESSOR (pc),
 
@@ -1495,6 +1586,7 @@ _gum_quick_core_init (GumQuickCore * self,
       g_hash_table_new_full (g_str_hash, g_str_equal, g_free, NULL);
   self->current_scope = NULL;
   self->current_owner = GUM_THREAD_ID_INVALID;
+  self->transaction_released_owner = GUM_THREAD_ID_INVALID;
 
   gum_quick_core_setup_atoms (self);
 
@@ -1634,6 +1726,9 @@ _gum_quick_core_init (GumQuickCore * self,
       &self->callback_context_class, &proto);
   JS_SetPropertyFunctionList (ctx, proto, gumjs_callback_context_entries,
       G_N_ELEMENTS (gumjs_callback_context_entries));
+  _gum_quick_core_define_system_error_accessors (self, proto,
+      (JSCFunction *) gumjs_callback_context_get_system_error,
+      (JSCFunction *) gumjs_callback_context_set_system_error);
 
   _gum_quick_create_class (ctx, &gumjs_cpu_context_def, self,
       &self->cpu_context_class, &proto);
@@ -1684,13 +1779,29 @@ gum_quick_core_handle_crashed_js (GumExceptionDetails * details,
   if (gum_exceptor_has_scope (self->exceptor, thread_id))
     return FALSE;
 
-  if (self->current_owner == thread_id)
+  if (self->current_owner == thread_id &&
+      self->transaction_released_owner != thread_id)
   {
     gum_interceptor_end_transaction (self->interceptor->interceptor);
+    self->transaction_released_owner = thread_id;
     gum_quick_script_backend_mark_scope_mutex_trapped (self->backend);
   }
 
   return FALSE;
+}
+
+void
+_gum_quick_core_define_system_error_accessors (GumQuickCore * self,
+                                               JSValue proto,
+                                               JSCFunction * getter,
+                                               JSCFunction * setter)
+{
+  JSContext * ctx = self->ctx;
+
+  JS_DefinePropertyGetSet (ctx, proto, GUM_QUICK_CORE_ATOM (self, system_error),
+      JS_NewCFunction2 (ctx, getter, "get", 0, JS_CFUNC_getter, 0),
+      JS_NewCFunction2 (ctx, setter, "set", 1, JS_CFUNC_setter, 0),
+      JS_PROP_CONFIGURABLE);
 }
 
 gboolean
@@ -1957,6 +2068,15 @@ _gum_quick_scope_enter (GumQuickScope * self,
     core->current_owner = gum_process_get_current_thread_id ();
 
     JS_Enter (core->rt);
+#ifdef HAVE_TINY_STACK
+    {
+      gsize available = gum_barebone_query_stack_size ();
+      if (available != 0)
+        JS_SetMaxStackSize (core->rt, available - available / 4);
+    }
+#endif
+
+    _gum_quick_script_on_scope_entered (core);
   }
 
   g_queue_init (&self->tick_callbacks);
@@ -2056,13 +2176,35 @@ _gum_quick_scope_catch_and_emit (GumQuickScope * self)
   JSContext * ctx = core->ctx;
   JSValue exception;
 
-  exception = JS_GetException (ctx);
-  if (JS_IsNull (exception))
+  if (!JS_HasException (ctx))
     return;
+  exception = JS_GetException (ctx);
+
+  if (gum_quick_exception_is_interrupt (ctx, exception))
+  {
+    JS_FreeValue (ctx, exception);
+    return;
+  }
 
   _gum_quick_core_on_unhandled_exception (core, exception);
 
   JS_FreeValue (ctx, exception);
+}
+
+static gboolean
+gum_quick_exception_is_interrupt (JSContext * ctx,
+                                  JSValueConst exception)
+{
+  gboolean is_interrupt;
+  const char * message;
+
+  message = JS_ToCString (ctx, exception);
+  if (message == NULL)
+    return FALSE;
+  is_interrupt = strstr (message, "InternalError: interrupted") != NULL;
+  JS_FreeCString (ctx, message);
+
+  return is_interrupt;
 }
 
 void
@@ -2126,6 +2268,10 @@ _gum_quick_scope_leave (GumQuickScope * self)
 
   if (core->mutex_depth == 1)
   {
+    JS_SweepDeadWeakRefs (core->rt);
+
+    _gum_quick_script_on_scope_left (core);
+
     JS_Leave (core->rt);
 
     core->current_scope = NULL;
@@ -2144,8 +2290,20 @@ _gum_quick_scope_leave (GumQuickScope * self)
 
   g_rec_mutex_unlock (core->mutex);
 
-  if (self->core->interceptor != NULL)
-    gum_interceptor_end_transaction (self->core->interceptor->interceptor);
+  if (core->interceptor != NULL)
+  {
+    GumThreadId thread_id = gum_process_get_current_thread_id ();
+
+    if (core->transaction_released_owner == thread_id)
+    {
+      core->transaction_released_owner = GUM_THREAD_ID_INVALID;
+      gum_quick_script_backend_unmark_scope_mutex_trapped (core->backend);
+    }
+    else
+    {
+      gum_interceptor_end_transaction (core->interceptor->interceptor);
+    }
+  }
 
   if (flush_notify != NULL)
   {
@@ -2179,7 +2337,7 @@ GUMJS_DEFINE_FUNCTION (gumjs_script_evaluate)
         ctx, name);
   }
 
-  source_map = gum_script_backend_extract_inline_source_map (source);
+  source_map = gum_source_map_try_extract_inline (source);
   if (source_map != NULL)
   {
     gchar * map_name;
@@ -2223,7 +2381,7 @@ GUMJS_DEFINE_FUNCTION (gumjs_script_load)
   g_hash_table_insert (es_assets, name_copy,
       gum_es_asset_new (name_copy, NULL, 0, NULL));
 
-  source_map = gum_script_backend_extract_inline_source_map (source);
+  source_map = gum_source_map_try_extract_inline (source);
   if (source_map != NULL)
   {
     gchar * map_name;
@@ -2487,7 +2645,7 @@ GUMJS_DEFINE_FUNCTION (gumjs_script_deref_weak)
     return JS_EXCEPTION;
 
   ref = g_hash_table_lookup (core->weak_callbacks, GUINT_TO_POINTER (id));
-  if (ref == NULL)
+  if (ref == NULL || !JS_IsLiveObject (core->rt, ref->target))
     return JS_UNDEFINED;
 
   return JS_DupValue (ctx, ref->target);
@@ -3442,28 +3600,34 @@ gumjs_native_pointer_handle_read (JSContext * ctx,
   gpointer address;
   GumExceptor * exceptor = core->exceptor;
   gssize length = -1;
+  gssize offset = 0;
   GumExceptorScope scope;
 
   if (!_gum_quick_native_pointer_unwrap (ctx, this_val, core, &self))
     return JS_EXCEPTION;
-  address = self->value;
 
   switch (type)
   {
     case GUM_MEMORY_VALUE_BYTE_ARRAY:
-      if (!_gum_quick_args_parse (args, "Z", &length))
+      if (!_gum_quick_args_parse (args, "Z|z", &length, &offset))
         return JS_EXCEPTION;
       break;
     case GUM_MEMORY_VALUE_C_STRING:
     case GUM_MEMORY_VALUE_UTF8_STRING:
     case GUM_MEMORY_VALUE_UTF16_STRING:
     case GUM_MEMORY_VALUE_ANSI_STRING:
-      if (!_gum_quick_args_parse (args, "|z", &length))
+      if (!_gum_quick_args_parse (args, "|zz", &length, &offset))
         return JS_EXCEPTION;
       break;
     default:
+      if (!_gum_quick_args_parse (args, "|z", &offset))
+        return JS_EXCEPTION;
       break;
   }
+
+  address = (guint8 *) self->value + offset;
+
+  gum_suspend_tag_checks ();
 
   if (gum_exceptor_try (exceptor, &scope))
   {
@@ -3606,8 +3770,14 @@ gumjs_native_pointer_handle_read (JSContext * ctx,
       }
       case GUM_MEMORY_VALUE_ANSI_STRING:
       {
-#ifdef HAVE_WINDOWS
         const gchar * str_ansi = address;
+
+        if (!_gum_ansi_is_supported ())
+        {
+          result = _gum_quick_throw_literal (ctx,
+              "ANSI API is only applicable on Windows");
+          break;
+        }
 
         if (str_ansi == NULL)
         {
@@ -3630,10 +3800,6 @@ gumjs_native_pointer_handle_read (JSContext * ctx,
         {
           result = JS_NewString (ctx, "");
         }
-#else
-        result = _gum_quick_throw_literal (ctx,
-            "ANSI API is only applicable on Windows");
-#endif
 
         break;
       }
@@ -3641,6 +3807,8 @@ gumjs_native_pointer_handle_read (JSContext * ctx,
         g_assert_not_reached ();
     }
   }
+
+  gum_resume_tag_checks ();
 
   if (gum_exceptor_catch (exceptor, &scope))
   {
@@ -3672,69 +3840,78 @@ gumjs_native_pointer_handle_write (JSContext * ctx,
   const gchar * str = NULL;
   gsize str_length = 0;
   gunichar2 * str_utf16 = NULL;
-#ifdef HAVE_WINDOWS
   gchar * str_ansi = NULL;
-#endif
+  gssize offset = 0;
   GumExceptorScope scope;
 
   if (!_gum_quick_native_pointer_unwrap (ctx, this_val, core, &self))
     return JS_EXCEPTION;
-  address = self->value;
 
   switch (type)
   {
     case GUM_MEMORY_VALUE_POINTER:
-      if (!_gum_quick_args_parse (args, "p", &pointer))
+      if (!_gum_quick_args_parse (args, "p|z", &pointer, &offset))
         return JS_EXCEPTION;
       break;
     case GUM_MEMORY_VALUE_S8:
     case GUM_MEMORY_VALUE_S16:
     case GUM_MEMORY_VALUE_S32:
-      if (!_gum_quick_args_parse (args, "z", &s))
+      if (!_gum_quick_args_parse (args, "z|z", &s, &offset))
         return JS_EXCEPTION;
       break;
     case GUM_MEMORY_VALUE_U8:
     case GUM_MEMORY_VALUE_U16:
     case GUM_MEMORY_VALUE_U32:
-      if (!_gum_quick_args_parse (args, "Z", &u))
+      if (!_gum_quick_args_parse (args, "Z|z", &u, &offset))
         return JS_EXCEPTION;
       break;
     case GUM_MEMORY_VALUE_S64:
     case GUM_MEMORY_VALUE_LONG:
-      if (!_gum_quick_args_parse (args, "q", &s64))
+      if (!_gum_quick_args_parse (args, "q|z", &s64, &offset))
         return JS_EXCEPTION;
       break;
     case GUM_MEMORY_VALUE_U64:
     case GUM_MEMORY_VALUE_ULONG:
-      if (!_gum_quick_args_parse (args, "Q", &u64))
+      if (!_gum_quick_args_parse (args, "Q|z", &u64, &offset))
         return JS_EXCEPTION;
       break;
     case GUM_MEMORY_VALUE_FLOAT:
     case GUM_MEMORY_VALUE_DOUBLE:
-      if (!_gum_quick_args_parse (args, "n", &number))
+      if (!_gum_quick_args_parse (args, "n|z", &number, &offset))
         return JS_EXCEPTION;
       break;
     case GUM_MEMORY_VALUE_BYTE_ARRAY:
-      if (!_gum_quick_args_parse (args, "B", &bytes))
+      if (!_gum_quick_args_parse (args, "B|z", &bytes, &offset))
         return JS_EXCEPTION;
       break;
     case GUM_MEMORY_VALUE_UTF8_STRING:
     case GUM_MEMORY_VALUE_UTF16_STRING:
     case GUM_MEMORY_VALUE_ANSI_STRING:
-      if (!_gum_quick_args_parse (args, "s", &str))
+      if (!_gum_quick_args_parse (args, "s|z", &str, &offset))
         return JS_EXCEPTION;
 
       str_length = g_utf8_strlen (str, -1);
       if (type == GUM_MEMORY_VALUE_UTF16_STRING)
+      {
         str_utf16 = g_utf8_to_utf16 (str, -1, NULL, NULL, NULL);
-#ifdef HAVE_WINDOWS
+      }
       else if (type == GUM_MEMORY_VALUE_ANSI_STRING)
+      {
+        if (!_gum_ansi_is_supported ())
+        {
+          return _gum_quick_throw_literal (ctx,
+              "ANSI API is only applicable on Windows");
+        }
         str_ansi = _gum_ansi_string_from_utf8 (str);
-#endif
+      }
       break;
     default:
       g_assert_not_reached ();
   }
+
+  address = (guint8 *) self->value + offset;
+
+  gum_suspend_tag_checks ();
 
   if (gum_exceptor_try (exceptor, &scope))
   {
@@ -3807,12 +3984,7 @@ gumjs_native_pointer_handle_write (JSContext * ctx,
       }
       case GUM_MEMORY_VALUE_ANSI_STRING:
       {
-#ifdef HAVE_WINDOWS
         strcpy (address, str_ansi);
-#else
-        result = _gum_quick_throw_literal (ctx,
-            "ANSI API is only applicable on Windows");
-#endif
 
         break;
       }
@@ -3821,15 +3993,15 @@ gumjs_native_pointer_handle_write (JSContext * ctx,
     }
   }
 
+  gum_resume_tag_checks ();
+
   if (gum_exceptor_catch (exceptor, &scope))
     result = _gum_quick_throw_native (ctx, &scope.exception, core);
   else if (JS_IsUndefined (result))
     result = JS_DupValue (ctx, this_val);
 
   g_free (str_utf16);
-#ifdef HAVE_WINDOWS
   g_free (str_ansi);
-#endif
 
   return result;
 }
@@ -3838,16 +4010,18 @@ GUMJS_DEFINE_FUNCTION (gumjs_native_pointer_read_volatile)
 {
   GumQuickNativePointer * self;
   gsize length;
+  gssize offset = 0;
   gsize n_bytes_read;
   guint8 * data;
 
   if (!_gum_quick_native_pointer_unwrap (ctx, this_val, core, &self))
     return JS_EXCEPTION;
 
-  if (!_gum_quick_args_parse (args, "z", &length))
+  if (!_gum_quick_args_parse (args, "z|z", &length, &offset))
     return JS_EXCEPTION;
 
-  data = gum_memory_read (self->value, length, &n_bytes_read);
+  data = gum_memory_read ((guint8 *) self->value + offset, length,
+      &n_bytes_read);
   if (data == NULL)
     return _gum_quick_throw_literal (ctx, "memory read failed");
 
@@ -3860,21 +4034,22 @@ GUMJS_DEFINE_FUNCTION (gumjs_native_pointer_write_volatile)
   JSValue result;
   GumQuickNativePointer * self;
   GBytes * bytes = NULL;
+  gssize offset = 0;
   gconstpointer data;
   gsize size;
 
   if (!_gum_quick_native_pointer_unwrap (ctx, this_val, core, &self))
     return JS_EXCEPTION;
 
-  if (!_gum_quick_args_parse (args, "B", &bytes))
+  if (!_gum_quick_args_parse (args, "B|z", &bytes, &offset))
     goto propagate_exception;
 
   data = g_bytes_get_data (bytes, &size);
 
-  if (!gum_memory_write (self->value, data, size))
+  if (!gum_memory_write ((guint8 *) self->value + offset, data, size))
     goto write_failed;
 
-  result = JS_UNDEFINED;
+  result = JS_DupValue (ctx, this_val);
   goto beach;
 
 write_failed:
@@ -3926,10 +4101,7 @@ GUMJS_DEFINE_FINALIZER (gumjs_native_resource_finalize)
   if (r == NULL)
     return;
 
-  if (r->notify != NULL)
-    r->notify (r->native_pointer.value);
-
-  g_slice_free (GumQuickNativeResource, r);
+  _gum_quick_native_resource_unref (r);
 }
 
 GUMJS_DEFINE_FINALIZER (gumjs_kernel_resource_finalize)
@@ -4164,7 +4336,7 @@ gumjs_ffi_function_new (JSContext * ctx,
   }
   else
   {
-    abi = FFI_DEFAULT_ABI;
+    abi = GUM_DEFAULT_FFI_ABI;
   }
 
   if (is_variadic)
@@ -4251,7 +4423,7 @@ gum_quick_ffi_function_invoke (GumQuickFFIFunction * self,
   ffi_type * rtype;
   ffi_type ** atypes;
   gsize rsize, ralign;
-  GumFFIRet * rvalue;
+  gpointer rvalue;
   void ** avalue;
   guint8 * avalues;
   ffi_cif tmp_cif;
@@ -4277,7 +4449,7 @@ gum_quick_ffi_function_invoke (GumQuickFFIFunction * self,
   rsize = MAX (rtype->size, sizeof (gsize));
   ralign = MAX (rtype->alignment, sizeof (gsize));
   rvalue = g_alloca (rsize + ralign - 1);
-  rvalue = GUM_ALIGN_POINTER (GumFFIRet *, rvalue, ralign);
+  rvalue = GUM_ALIGN_POINTER (gpointer, rvalue, ralign);
 
   if (argc > 0)
   {
@@ -4421,7 +4593,8 @@ gum_quick_ffi_function_invoke (GumQuickFFIFunction * self,
     return _gum_quick_throw_native (ctx, &exceptor_scope.exception, core);
   }
 
-  result = gum_quick_value_from_ffi (ctx, rvalue, rtype, core);
+  result = gum_quick_value_from_ffi (ctx, gum_ffi_ret_value (rtype, rvalue),
+      rtype, core);
 
   if (return_shape == GUM_QUICK_RETURN_DETAILED)
   {
@@ -4862,7 +5035,7 @@ GUMJS_DEFINE_CONSTRUCTOR (gumjs_native_callback_construct)
   }
   else
   {
-    abi = FFI_DEFAULT_ABI;
+    abi = GUM_DEFAULT_FFI_ABI;
   }
 
 #ifdef __OHOS__
@@ -4968,8 +5141,8 @@ gum_quick_native_callback_invoke (ffi_cif * cif,
   GumQuickScope scope;
   JSContext * ctx = core->ctx;
   ffi_type * rtype = cif->rtype;
-  GumFFIArg tmp_value = { 0, };
-  GumFFIRet * retval = return_value;
+  GumFFIArg * tmp_value;
+  GumFFIArg * retval = gum_ffi_ret_value (rtype, return_value);
   GumInvocationContext * ic;
   GumQuickInvocationContext * jic = NULL;
   JSValue this_obj;
@@ -4977,6 +5150,8 @@ gum_quick_native_callback_invoke (ffi_cif * cif,
   int argc, i;
   JSValue * argv;
   JSValue result;
+
+  tmp_value = g_alloca (rtype->size);
 
   saved_system_error = gum_thread_get_system_error ();
 
@@ -5015,14 +5190,7 @@ gum_quick_native_callback_invoke (ffi_cif * cif,
   JS_DupValue (ctx, self->wrapper);
 
   if (rtype != &ffi_type_void)
-  {
-    /*
-     * Ensure:
-     * - high bits of values smaller than a pointer are cleared to zero
-     * - we return something predictable in case of a JS exception
-     */
-    retval->v_pointer = NULL;
-  }
+    memset (retval, 0, rtype->size);
 
   if (core->interceptor != NULL &&
       (ic = gum_interceptor_get_live_replacement_invocation (
@@ -5058,7 +5226,10 @@ gum_quick_native_callback_invoke (ffi_cif * cif,
   argv = g_newa (JSValue, argc);
 
   for (i = 0; i != argc; i++)
-    argv[i] = gum_quick_value_from_ffi (ctx, args[i], cif->arg_types[i], core);
+  {
+    argv[i] = gum_quick_value_from_ffi (ctx, args[i], cif->arg_types[i],
+        core);
+  }
 
   result = _gum_quick_scope_call (&scope, self->func, this_obj, argc, argv);
 
@@ -5081,10 +5252,10 @@ gum_quick_native_callback_invoke (ffi_cif * cif,
 
   if (!JS_IsException (result) && cif->rtype != &ffi_type_void)
   {
-    if (!gum_quick_value_to_ffi (ctx, result, cif->rtype, core, &tmp_value))
+    if (gum_quick_value_to_ffi (ctx, result, cif->rtype, core, tmp_value))
+      memcpy (retval, tmp_value, rtype->size);
+    else
       _gum_quick_scope_catch_and_emit (&scope);
-
-    gum_ffi_arg_to_ret (cif->rtype, &tmp_value, retval);
   }
   JS_FreeValue (ctx, result);
 
@@ -5610,6 +5781,9 @@ GUMJS_DEFINE_FUNCTION (gumjs_worker_post)
   if (!gum_quick_worker_get (ctx, this_val, core, &self))
     return JS_EXCEPTION;
 
+  if (self == NULL)
+    return _gum_quick_throw_literal (ctx, "worker is terminated");
+
   if (!_gum_quick_args_parse (args, "sB?", &message, &data))
     return JS_EXCEPTION;
 
@@ -5760,9 +5934,9 @@ gum_quick_exception_sink_handle_exception (GumQuickExceptionSink * self,
 
   result = JS_Call (ctx, self->callback, JS_UNDEFINED, 1, &exception);
   if (JS_IsException (result))
-    _gum_quick_panic (ctx, "Error handler crashed");
-
-  JS_FreeValue (ctx, result);
+    JS_FreeValue (ctx, JS_GetException (ctx));
+  else
+    JS_FreeValue (ctx, result);
 }
 
 static GumQuickMessageSink *
@@ -6029,7 +6203,11 @@ gum_quick_value_to_ffi (JSContext * ctx,
       expected_length++;
 
     if (length != expected_length)
+    {
+      _gum_quick_throw_literal (ctx,
+          "provided array length does not match number of fields");
       return FALSE;
+    }
 
     field_values = (guint8 *) val;
     offset = 0;
@@ -6070,7 +6248,7 @@ gum_quick_value_to_ffi (JSContext * ctx,
 
 static JSValue
 gum_quick_value_from_ffi (JSContext * ctx,
-                          const GumFFIRet * val,
+                          const GumFFIArg * val,
                           const ffi_type * type,
                           GumQuickCore * core)
 {
@@ -6186,11 +6364,11 @@ gum_quick_value_from_ffi (JSContext * ctx,
     for (i = 0; i != length; i++)
     {
       const ffi_type * field_type = field_types[i];
-      const GumFFIRet * field_val;
+      const GumFFIArg * field_val;
       JSValue field_sval;
 
       offset = GUM_ALIGN_SIZE (offset, field_type->alignment);
-      field_val = (const GumFFIRet *) (field_values + offset);
+      field_val = (const GumFFIArg *) (field_values + offset);
 
       field_sval = gum_quick_value_from_ffi (ctx, field_val, field_type, core);
 
@@ -6255,7 +6433,8 @@ gum_quick_core_setup_atoms (GumQuickCore * self)
   GUM_SETUP_ATOM (size);
   GUM_SETUP_ATOM (slot);
   GUM_SETUP_ATOM (state);
-  GUM_SETUP_ATOM_NAMED (system_error, GUMJS_SYSTEM_ERROR_FIELD);
+  GUM_SETUP_ATOM_NAMED (system_error,
+      gum_quick_core_system_error_field_name ());
   GUM_SETUP_ATOM (toolchain);
   GUM_SETUP_ATOM (traps);
   GUM_SETUP_ATOM (type);
@@ -6286,6 +6465,20 @@ gum_quick_core_setup_atoms (GumQuickCore * self)
 #endif
 
 #undef GUM_SETUP_ATOM
+}
+
+static const gchar *
+gum_quick_core_system_error_field_name (void)
+{
+#if defined (HAVE_WINDOWS)
+  return "lastError";
+#elif defined (G_OS_UNIX)
+  return "errno";
+#else
+  return (strcmp (gum_barebone_query_platform (), "windows") == 0)
+      ? "lastError"
+      : "errno";
+#endif
 }
 
 static void

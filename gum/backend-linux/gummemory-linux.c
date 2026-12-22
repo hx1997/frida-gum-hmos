@@ -1,6 +1,7 @@
 /*
- * Copyright (C) 2008-2025 Ole André Vadla Ravnås <oleavr@nowsecure.com>
+ * Copyright (C) 2008-2026 Ole André Vadla Ravnås <oleavr@nowsecure.com>
  * Copyright (C) 2025 Kenjiro Ichise <ichise@doranekosystems.com>
+ * Copyright (C) 2025 Francesco Tamagni <mrmacete@protonmail.ch>
  *
  * Licence: wxWindows Library Licence, Version 3.1
  */
@@ -12,10 +13,13 @@
 #include "gum/gumlinux.h"
 #include "valgrind.h"
 
+#include <errno.h>
+#include <fcntl.h>
 #include <stdio.h>
 #include <string.h>
 #include <unistd.h>
 #include <linux/unistd.h>
+#include <sys/ioctl.h>
 #include <sys/mman.h>
 #include <sys/syscall.h>
 #include <sys/uio.h>
@@ -56,8 +60,52 @@
 # error FIXME
 #endif
 
+#define GUM_PROCMAP_QUERY \
+    _IOWR ('f', 17, GumProcmapQuery)
+
+#define GUM_PROCMAP_QUERY_VMA_READABLE         0x01
+#define GUM_PROCMAP_QUERY_VMA_WRITABLE         0x02
+#define GUM_PROCMAP_QUERY_VMA_EXECUTABLE       0x04
+#define GUM_PROCMAP_QUERY_COVERING_OR_NEXT_VMA 0x10
+
+typedef struct _GumProcmapQuery GumProcmapQuery;
+
+struct _GumProcmapQuery
+{
+  guint64 size;
+  guint64 query_flags;
+  guint64 query_addr;
+  guint64 vma_start;
+  guint64 vma_end;
+  guint64 vma_flags;
+  guint64 vma_page_size;
+  guint64 vma_offset;
+  guint64 inode;
+  guint32 dev_major;
+  guint32 dev_minor;
+  guint32 vma_name_size;
+  guint32 build_id_size;
+  guint64 vma_name_addr;
+  guint64 build_id_addr;
+};
+
+static gboolean gum_memory_query_region_using_procmap_query (
+    gconstpointer address, gboolean * success, GumMemoryRange * range,
+    GumPageProtection * prot);
 static gboolean gum_memory_get_protection (gconstpointer address, gsize n,
     gsize * size, GumPageProtection * prot);
+static gboolean gum_memory_get_protection_using_procmap_query (
+    gconstpointer address, gboolean * success, gsize * size,
+    GumPageProtection * prot);
+static gboolean gum_memory_query_protections_using_procmap_query (
+    GPtrArray * sorted_pages, GumPageProtection * protections);
+static gint gum_procmap_query_open (void);
+static gboolean gum_query_vma_using_procmap_query (gint fd, gsize address,
+    GumProcmapQuery * query);
+static GumPageProtection gum_page_protection_from_procmap_query_flags (
+    guint64 vma_flags);
+static GumPageProtection gum_page_protection_from_proc_maps (
+    const gchar * perms);
 
 static gssize gum_libc_process_vm_readv (pid_t pid, const struct iovec * local,
     gulong num_local, const struct iovec * remote, gulong num_remote,
@@ -66,17 +114,21 @@ static gssize gum_libc_process_vm_writev (pid_t pid, const struct iovec * local,
     gulong num_local, const struct iovec * remote, gulong num_remote,
     gulong flags);
 
+static gint gum_procmap_query_supported = -1;
+
 gboolean
 gum_memory_is_readable (gconstpointer address,
                         gsize len)
 {
-  gsize size;
-  GumPageProtection prot;
+  gboolean is_readable;
+  guint8 * bytes;
+  gsize n_bytes_read;
 
-  if (!gum_memory_get_protection (address, len, &size, &prot))
-    return FALSE;
+  bytes = gum_memory_read (address, len, &n_bytes_read);
+  is_readable = bytes != NULL && n_bytes_read == len;
+  g_free (bytes);
 
-  return size >= len && (prot & GUM_PAGE_READ) != 0;
+  return is_readable;
 }
 
 static gboolean
@@ -93,15 +145,249 @@ gum_memory_is_writable (gconstpointer address,
 }
 
 gboolean
-gum_memory_query_protection (gconstpointer address,
-                             GumPageProtection * prot)
+gum_memory_query_region (gconstpointer address,
+                         GumMemoryRange * range,
+                         GumPageProtection * prot)
 {
-  gsize size;
+  gboolean success;
+  GumProcMapsIter iter;
+  const gchar * line;
 
-  if (!gum_memory_get_protection (address, 1, &size, prot))
+  if (gum_memory_query_region_using_procmap_query (address, &success, range,
+        prot))
+  {
+    return success;
+  }
+
+  success = FALSE;
+
+  gum_proc_maps_iter_init_for_self (&iter);
+
+  while (gum_proc_maps_iter_next (&iter, &line))
+  {
+    gpointer start, end;
+    gchar perms[4 + 1];
+
+    sscanf (line, "%p-%p %s ", &start, &end, perms);
+
+    if (start > address)
+      break;
+
+    if (address < end)
+    {
+      range->base_address = GUM_ADDRESS (start);
+      range->size = (guint8 *) end - (guint8 *) start;
+      *prot = gum_page_protection_from_proc_maps (perms);
+      success = TRUE;
+      break;
+    }
+  }
+
+  gum_proc_maps_iter_destroy (&iter);
+
+  return success;
+}
+
+static gboolean
+gum_memory_query_region_using_procmap_query (gconstpointer address,
+                                             gboolean * success,
+                                             GumMemoryRange * range,
+                                             GumPageProtection * prot)
+{
+  gint fd;
+  GumProcmapQuery query = { 0, };
+  gboolean queried;
+
+  fd = gum_procmap_query_open ();
+  if (fd == -1)
     return FALSE;
 
-  return size >= 1;
+  queried = gum_query_vma_using_procmap_query (fd, GPOINTER_TO_SIZE (address),
+      &query);
+
+  close (fd);
+
+  if (!queried)
+    return FALSE;
+
+  *success = query.vma_start <= GPOINTER_TO_SIZE (address) &&
+      GPOINTER_TO_SIZE (address) < query.vma_end;
+  if (*success)
+  {
+    range->base_address = query.vma_start;
+    range->size = query.vma_end - query.vma_start;
+    *prot = gum_page_protection_from_procmap_query_flags (query.vma_flags);
+  }
+
+  return TRUE;
+}
+
+void
+_gum_memory_query_protections (GPtrArray * sorted_pages,
+                               GumPageProtection * protections)
+{
+  guint i;
+  GumProcMapsIter iter;
+  const gchar * line;
+
+  for (i = 0; i != sorted_pages->len; i++)
+    protections[i] = GUM_PAGE_RX;
+
+  if (gum_memory_query_protections_using_procmap_query (sorted_pages,
+        protections))
+  {
+    return;
+  }
+
+  gum_proc_maps_iter_init_for_self (&iter);
+
+  i = 0;
+  while (i != sorted_pages->len && gum_proc_maps_iter_next (&iter, &line))
+  {
+    gpointer start, end;
+    gchar protection[4 + 1];
+    GumPageProtection prot;
+
+    sscanf (line, "%p-%p %s ", &start, &end, protection);
+
+    while (i != sorted_pages->len &&
+        g_ptr_array_index (sorted_pages, i) < start)
+    {
+      i++;
+    }
+
+    prot = gum_page_protection_from_proc_maps (protection);
+
+    while (i != sorted_pages->len &&
+        g_ptr_array_index (sorted_pages, i) < end)
+    {
+      protections[i] = prot;
+      i++;
+    }
+  }
+
+  gum_proc_maps_iter_destroy (&iter);
+}
+
+static gboolean
+gum_memory_query_protections_using_procmap_query (
+    GPtrArray * sorted_pages,
+    GumPageProtection * protections)
+{
+  gboolean success = FALSE;
+  gint fd;
+  guint i;
+
+  fd = gum_procmap_query_open ();
+  if (fd == -1)
+    return FALSE;
+
+  i = 0;
+  while (i != sorted_pages->len)
+  {
+    gpointer page = g_ptr_array_index (sorted_pages, i);
+    GumProcmapQuery query = { 0, };
+    GumPageProtection prot;
+
+    if (!gum_query_vma_using_procmap_query (fd, GPOINTER_TO_SIZE (page),
+        &query))
+      goto beach;
+
+    if (query.vma_end == 0)
+      break;
+
+    prot = gum_page_protection_from_procmap_query_flags (query.vma_flags);
+
+    while (i != sorted_pages->len &&
+        GPOINTER_TO_SIZE (g_ptr_array_index (sorted_pages, i)) <
+          query.vma_start)
+    {
+      i++;
+    }
+
+    while (i != sorted_pages->len &&
+        GPOINTER_TO_SIZE (g_ptr_array_index (sorted_pages, i)) <
+          query.vma_end)
+    {
+      protections[i] = prot;
+      i++;
+    }
+  }
+
+  success = TRUE;
+
+beach:
+  close (fd);
+
+  return success;
+}
+
+static gint
+gum_procmap_query_open (void)
+{
+  if (gum_procmap_query_supported == 0)
+    return -1;
+
+  return open ("/proc/self/maps", O_RDONLY | O_CLOEXEC);
+}
+
+static gboolean
+gum_query_vma_using_procmap_query (gint fd,
+                                   gsize address,
+                                   GumProcmapQuery * query)
+{
+  query->size = sizeof (GumProcmapQuery);
+  query->query_flags = GUM_PROCMAP_QUERY_COVERING_OR_NEXT_VMA;
+  query->query_addr = address;
+
+  if (ioctl (fd, GUM_PROCMAP_QUERY, query) == -1)
+  {
+    if (errno == ENOENT)
+    {
+      query->vma_start = 0;
+      query->vma_end = 0;
+    }
+    else
+    {
+      if (gum_procmap_query_supported == -1)
+        gum_procmap_query_supported = 0;
+      return FALSE;
+    }
+  }
+
+  gum_procmap_query_supported = 1;
+
+  return TRUE;
+}
+
+static GumPageProtection
+gum_page_protection_from_procmap_query_flags (guint64 vma_flags)
+{
+  GumPageProtection prot = GUM_PAGE_NO_ACCESS;
+
+  if ((vma_flags & GUM_PROCMAP_QUERY_VMA_READABLE) != 0)
+    prot |= GUM_PAGE_READ;
+  if ((vma_flags & GUM_PROCMAP_QUERY_VMA_WRITABLE) != 0)
+    prot |= GUM_PAGE_WRITE;
+  if ((vma_flags & GUM_PROCMAP_QUERY_VMA_EXECUTABLE) != 0)
+    prot |= GUM_PAGE_EXECUTE;
+
+  return prot;
+}
+
+static GumPageProtection
+gum_page_protection_from_proc_maps (const gchar * perms)
+{
+  GumPageProtection prot = GUM_PAGE_NO_ACCESS;
+
+  if (perms[0] == 'r')
+    prot |= GUM_PAGE_READ;
+  if (perms[1] == 'w')
+    prot |= GUM_PAGE_WRITE;
+  if (perms[2] == 'x')
+    prot |= GUM_PAGE_EXECUTE;
+
+  return prot;
 }
 
 guint8 *
@@ -141,7 +427,7 @@ gum_memory_read (gconstpointer address,
 
     if (n == -1 && errno == ENOSYS)
       kernel_feature_likely_enabled = FALSE;
-    else
+    else if (n != -1 || errno != EPERM)
       still_pending = FALSE;
   }
 
@@ -162,6 +448,45 @@ gum_memory_read (gconstpointer address,
     *n_bytes_read = result_len;
 
   return result;
+}
+
+gboolean
+_gum_memory_read_page_into (gconstpointer address,
+                            gsize len,
+                            guint8 * buffer)
+{
+  gboolean success;
+  gint saved_errno = errno;
+  struct iovec local = {
+    .iov_base = buffer,
+    .iov_len = len
+  };
+  struct iovec remote = {
+    .iov_base = (void *) address,
+    .iov_len = len
+  };
+  gssize n;
+
+  n = gum_libc_process_vm_readv (getpid (), &local, 1, &remote, 1, 0);
+  if (n == -1 && (errno == ENOSYS || errno == EPERM))
+  {
+    gsize readable_size;
+    GumPageProtection prot;
+
+    success = gum_memory_get_protection (address, len, &readable_size, &prot) &&
+        readable_size == len &&
+        (prot & GUM_PAGE_READ) != 0;
+    if (success)
+      memcpy (buffer, address, len);
+  }
+  else
+  {
+    success = n == (gssize) len;
+  }
+
+  errno = saved_errno;
+
+  return success;
 }
 
 gboolean
@@ -191,7 +516,7 @@ gum_memory_write (gpointer address,
 
     if (n == -1 && errno == ENOSYS)
       kernel_feature_likely_enabled = FALSE;
-    else
+    else if (n != -1 || errno != EPERM)
       still_pending = FALSE;
   }
 
@@ -205,6 +530,69 @@ gum_memory_write (gpointer address,
   }
 
   return success;
+}
+
+gboolean
+_gum_try_read_process_memory (pid_t pid,
+                              GumAddress address,
+                              gpointer buffer,
+                              gsize size)
+{
+  struct iovec local = {
+    .iov_base = buffer,
+    .iov_len = size
+  };
+  struct iovec remote = {
+    .iov_base = GSIZE_TO_POINTER (address),
+    .iov_len = size
+  };
+
+  return gum_libc_process_vm_readv (pid, &local, 1, &remote, 1, 0) ==
+      (gssize) size;
+}
+
+gboolean
+_gum_try_write_process_memory (pid_t pid,
+                               GumAddress address,
+                               gconstpointer data,
+                               gsize size)
+{
+  struct iovec local = {
+    .iov_base = (void *) data,
+    .iov_len = size
+  };
+  struct iovec remote = {
+    .iov_base = GSIZE_TO_POINTER (address),
+    .iov_len = size
+  };
+
+  return gum_libc_process_vm_writev (pid, &local, 1, &remote, 1, 0) ==
+      (gssize) size;
+}
+
+gboolean
+gum_memory_can_remap_writable (void)
+{
+  return FALSE;
+}
+
+gboolean
+gum_memory_can_alias_writable (void)
+{
+  return FALSE;
+}
+
+gpointer
+gum_memory_try_remap_writable_pages (gpointer first_page,
+                                     guint n_pages)
+{
+  return NULL;
+}
+
+void
+gum_memory_dispose_writable_pages (gpointer first_page,
+                                   guint n_pages)
+{
 }
 
 gboolean
@@ -225,6 +613,10 @@ gum_try_mprotect (gpointer address,
       GPOINTER_TO_SIZE (address) & ~(page_size - 1));
   aligned_size =
       (1 + ((address + size - 1 - aligned_address) / page_size)) * page_size;
+
+  if (_gum_memory_is_protection_hooked ())
+    return _gum_memory_protect_via_hooks (aligned_address, aligned_size, prot);
+
   posix_prot = _gum_page_protection_to_posix (prot);
 
 #ifdef __OHOS__
@@ -351,6 +743,12 @@ gum_memory_get_protection (gconstpointer address,
   *size = 0;
   *prot = GUM_PAGE_NO_ACCESS;
 
+  if (gum_memory_get_protection_using_procmap_query (address, &success, size,
+        prot))
+  {
+    return success;
+  }
+
   gum_proc_maps_iter_init_for_self (&iter);
 
   while (gum_proc_maps_iter_next (&iter, &line))
@@ -366,12 +764,7 @@ gum_memory_get_protection (gconstpointer address,
     {
       success = TRUE;
       *size = 1;
-      if (protection[0] == 'r')
-        *prot |= GUM_PAGE_READ;
-      if (protection[1] == 'w')
-        *prot |= GUM_PAGE_WRITE;
-      if (protection[2] == 'x')
-        *prot |= GUM_PAGE_EXECUTE;
+      *prot = gum_page_protection_from_proc_maps (protection);
       break;
     }
   }
@@ -379,6 +772,39 @@ gum_memory_get_protection (gconstpointer address,
   gum_proc_maps_iter_destroy (&iter);
 
   return success;
+}
+
+static gboolean
+gum_memory_get_protection_using_procmap_query (gconstpointer address,
+                                               gboolean * success,
+                                               gsize * size,
+                                               GumPageProtection * prot)
+{
+  gint fd;
+  GumProcmapQuery query = { 0, };
+  gboolean queried;
+
+  fd = gum_procmap_query_open ();
+  if (fd == -1)
+    return FALSE;
+
+  queried = gum_query_vma_using_procmap_query (fd, GPOINTER_TO_SIZE (address),
+      &query);
+
+  close (fd);
+
+  if (!queried)
+    return FALSE;
+
+  if (query.vma_start <= GPOINTER_TO_SIZE (address) &&
+      GPOINTER_TO_SIZE (address) < query.vma_end)
+  {
+    *success = TRUE;
+    *size = 1;
+    *prot = gum_page_protection_from_procmap_query_flags (query.vma_flags);
+  }
+
+  return TRUE;
 }
 
 static gssize

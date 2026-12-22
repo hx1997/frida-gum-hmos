@@ -1,5 +1,5 @@
 /*
- * Copyright (C) 2015-2024 Ole André Vadla Ravnås <oleavr@nowsecure.com>
+ * Copyright (C) 2015-2026 Ole André Vadla Ravnås <oleavr@nowsecure.com>
  *
  * Licence: wxWindows Library Licence, Version 3.1
  */
@@ -26,6 +26,29 @@ static gint gum_module_compare_base (GumModule ** lhs_module,
     GumModule ** rhs_module);
 static gint gum_module_compare_to_key (const GumAddress * key_ptr,
     GumModule ** member);
+
+/**
+ * GumModuleMap:
+ *
+ * A snapshot of the process's loaded modules, ordered for fast lookup of the
+ * module containing a given address.
+ *
+ * The map is populated when created and can be refreshed with
+ * [method@Gum.ModuleMap.update] after modules are loaded or unloaded. A
+ * filtered map retains only the modules accepted by a
+ * [callback@Gum.ModuleMapFilterFunc], handy for narrowing lookups to a subset
+ * such as your own modules.
+ */
+
+/**
+ * GumModuleMapFilterFunc:
+ * @module: the module being considered
+ * @user_data: data passed to [ctor@Gum.ModuleMap.new_filtered]
+ *
+ * Decides whether @module should be included in a filtered module map.
+ *
+ * Returns: %TRUE to include @module, %FALSE to skip it
+ */
 
 G_DEFINE_TYPE (GumModuleMap, gum_module_map, G_TYPE_OBJECT)
 
@@ -60,6 +83,13 @@ gum_module_map_dispose (GObject * object)
   G_OBJECT_CLASS (gum_module_map_parent_class)->dispose (object);
 }
 
+/**
+ * gum_module_map_new:
+ *
+ * Creates a module map covering all of the process's currently loaded modules.
+ *
+ * Returns: (transfer full): a new #GumModuleMap
+ */
 GumModuleMap *
 gum_module_map_new (void)
 {
@@ -72,6 +102,17 @@ gum_module_map_new (void)
   return map;
 }
 
+/**
+ * gum_module_map_new_filtered:
+ * @func: (scope notified): filter deciding which modules to include
+ * @data: data to pass to @func
+ * @data_destroy: (nullable): destroy notify for @data
+ *
+ * Creates a module map containing only the modules for which @func returns
+ * %TRUE.
+ *
+ * Returns: (transfer full): a new #GumModuleMap
+ */
 GumModuleMap *
 gum_module_map_new_filtered (GumModuleMapFilterFunc func,
                              gpointer data,
@@ -89,6 +130,15 @@ gum_module_map_new_filtered (GumModuleMapFilterFunc func,
   return map;
 }
 
+/**
+ * gum_module_map_find:
+ * @self: module map
+ * @address: address to look up
+ *
+ * Finds the module containing the given address.
+ *
+ * Returns: (transfer none) (nullable): the module, or %NULL
+ */
 GumModule *
 gum_module_map_find (GumModuleMap * self,
                      GumAddress address)
@@ -106,6 +156,14 @@ gum_module_map_find (GumModuleMap * self,
   return *entry;
 }
 
+/**
+ * gum_module_map_update:
+ * @self: module map
+ *
+ * Refreshes the map from the process's current set of loaded modules. Call this
+ * after modules may have been loaded or unloaded, since lookups through a stale
+ * map can otherwise return wrong results.
+ */
 void
 gum_module_map_update (GumModuleMap * self)
 {
@@ -114,6 +172,14 @@ gum_module_map_update (GumModuleMap * self)
   g_ptr_array_sort (self->modules, (GCompareFunc) gum_module_compare_base);
 }
 
+/**
+ * gum_module_map_get_values:
+ * @self: module map
+ *
+ * Returns the modules in the map.
+ *
+ * Returns: (transfer none) (element-type GumModule): the modules
+ */
 GPtrArray *
 gum_module_map_get_values (GumModuleMap * self)
 {

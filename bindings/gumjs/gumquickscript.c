@@ -1,17 +1,20 @@
 /*
- * Copyright (C) 2020-2025 Ole André Vadla Ravnås <oleavr@nowsecure.com>
+ * Copyright (C) 2020-2026 Ole André Vadla Ravnås <oleavr@nowsecure.com>
+ * Copyright (C) 2026 Thanos Petsas <thanpetsas@gmail.com>
  *
  * Licence: wxWindows Library Licence, Version 3.1
  */
 
 #include "gumquickscript.h"
 
+#include "gumquickapi.h"
 #include "gumquickapiresolver.h"
 #include "gumquickchecksum.h"
 #include "gumquickcloak.h"
 #include "gumquickcmodule.h"
 #include "gumquickcoderelocator.h"
 #include "gumquickcodewriter.h"
+#include "gumquickcontrolflowgraph.h"
 #include "gumquickcore.h"
 #include "gumquickfile.h"
 #include "gumquickinstruction.h"
@@ -36,6 +39,7 @@
 #endif
 
 typedef guint GumScriptState;
+typedef guint GumInterruptState;
 typedef struct _GumUnloadNotifyCallback GumUnloadNotifyCallback;
 typedef void (* GumUnloadNotifyFunc) (GumQuickScript * self,
     gpointer user_data);
@@ -55,6 +59,9 @@ struct _GumQuickScript
   GumQuickScriptBackend * backend;
 
   GumScriptState state;
+  GRecMutex interrupt_mutex;
+  GumInterruptState interrupt;
+  gboolean executing;
   GSList * on_unload;
   JSRuntime * rt;
   JSContext * ctx;
@@ -68,7 +75,9 @@ struct _GumQuickScript
   GumQuickFile file;
   GumQuickChecksum checksum;
   GumQuickStream stream;
+#ifndef G_OS_NONE
   GumQuickSocket socket;
+#endif
 #ifdef HAVE_SQLITE
   GumQuickDatabase database;
 #endif
@@ -77,12 +86,14 @@ struct _GumQuickScript
   GumQuickSymbol symbol;
   GumQuickCModule cmodule;
   GumQuickInstruction instruction;
+  GumQuickControlFlowGraph control_flow_graph;
   GumQuickCodeWriter code_writer;
   GumQuickCodeRelocator code_relocator;
   GumQuickStalker stalker;
   GumQuickCloak cloak;
   GumQuickSampler sampler;
   GumQuickProfiler profiler;
+  GumQuickApi api;
 
   GumScriptMessageHandler message_handler;
   gpointer message_handler_data;
@@ -106,6 +117,13 @@ enum _GumScriptState
   GUM_SCRIPT_STATE_LOADED,
   GUM_SCRIPT_STATE_UNLOADING,
   GUM_SCRIPT_STATE_UNLOADED
+};
+
+enum _GumInterruptState
+{
+  GUM_INTERRUPT_NONE,
+  GUM_INTERRUPT_ONCE,
+  GUM_INTERRUPT_FOREVER
 };
 
 struct _GumUnloadNotifyCallback
@@ -161,7 +179,9 @@ struct _GumQuickWorker
   GumQuickFile file;
   GumQuickChecksum checksum;
   GumQuickStream stream;
+#ifndef G_OS_NONE
   GumQuickSocket socket;
+#endif
 #ifdef HAVE_SQLITE
   GumQuickDatabase database;
 #endif
@@ -169,9 +189,11 @@ struct _GumQuickWorker
   GumQuickSymbol symbol;
   GumQuickCModule cmodule;
   GumQuickInstruction instruction;
+  GumQuickControlFlowGraph control_flow_graph;
   GumQuickCodeWriter code_writer;
   GumQuickCodeRelocator code_relocator;
   GumQuickCloak cloak;
+  GumQuickApi api;
 };
 
 enum _GumWorkerState
@@ -235,6 +257,13 @@ static void gum_quick_script_complete_unload_task (GumQuickScript * self,
 static void gum_quick_script_try_unload (GumQuickScript * self);
 static void gum_quick_script_once_unloaded (GumQuickScript * self,
     GumUnloadNotifyFunc func, gpointer data, GDestroyNotify data_destroy);
+static void gum_quick_script_interrupt (GumScript * script);
+static void gum_quick_script_terminate (GumScript * script);
+
+static int gum_quick_script_interrupt_handler (JSRuntime * runtime,
+    void * opaque);
+static void gum_quick_register_interrupt_handler (GumQuickScript * script);
+static void gum_quick_remove_interrupt_handler (GumQuickScript * script);
 
 static void gum_quick_script_set_message_handler (GumScript * script,
     GumScriptMessageHandler handler, gpointer data,
@@ -320,6 +349,8 @@ gum_quick_script_iface_init (gpointer g_iface,
   iface->unload = gum_quick_script_unload;
   iface->unload_finish = gum_quick_script_unload_finish;
   iface->unload_sync = gum_quick_script_unload_sync;
+  iface->interrupt = gum_quick_script_interrupt;
+  iface->terminate = gum_quick_script_terminate;
 
   iface->set_message_handler = gum_quick_script_set_message_handler;
   iface->post = gum_quick_script_post;
@@ -347,6 +378,7 @@ gum_quick_script_dispose (GObject * object)
 
   gum_quick_script_set_message_handler (script, NULL, NULL, NULL);
 
+  g_rec_mutex_lock (&self->interrupt_mutex);
   if (self->state == GUM_SCRIPT_STATE_LOADED)
   {
     /* dispose() will be triggered again at the end of unload() */
@@ -360,6 +392,7 @@ gum_quick_script_dispose (GObject * object)
     g_clear_pointer (&self->main_context, g_main_context_unref);
     g_clear_pointer (&self->backend, g_object_unref);
   }
+  g_rec_mutex_unlock (&self->interrupt_mutex);
 
   G_OBJECT_CLASS (gum_quick_script_parent_class)->dispose (object);
 }
@@ -368,6 +401,8 @@ static void
 gum_quick_script_finalize (GObject * object)
 {
   GumQuickScript * self = GUM_QUICK_SCRIPT (object);
+
+  g_rec_mutex_clear (&self->interrupt_mutex);
 
   g_free (self->name);
   g_free (self->source);
@@ -492,24 +527,30 @@ gum_quick_script_create_context (GumQuickScript * self,
   _gum_quick_file_init (&self->file, global_obj, core);
   _gum_quick_checksum_init (&self->checksum, global_obj, core);
   _gum_quick_stream_init (&self->stream, global_obj, core);
+#ifndef G_OS_NONE
   _gum_quick_socket_init (&self->socket, global_obj, &self->stream, core);
+#endif
 #ifdef HAVE_SQLITE
   _gum_quick_database_init (&self->database, global_obj, core);
 #endif
-  _gum_quick_interceptor_init (&self->interceptor, global_obj, core);
+  _gum_quick_interceptor_init (&self->interceptor, global_obj,
+      &self->code_writer, core);
   _gum_quick_api_resolver_init (&self->api_resolver, global_obj, core);
   _gum_quick_symbol_init (&self->symbol, global_obj, core);
   _gum_quick_cmodule_init (&self->cmodule, global_obj, core);
   _gum_quick_instruction_init (&self->instruction, global_obj, core);
+  _gum_quick_control_flow_graph_init (&self->control_flow_graph, global_obj,
+      &self->instruction, core);
   _gum_quick_code_writer_init (&self->code_writer, global_obj, core);
   _gum_quick_code_relocator_init (&self->code_relocator, global_obj,
       &self->code_writer, &self->instruction, core);
   _gum_quick_stalker_init (&self->stalker, global_obj, &self->code_writer,
-      &self->instruction, core);
+      &self->instruction, &self->cmodule, core);
   _gum_quick_cloak_init (&self->cloak, global_obj, core);
   _gum_quick_sampler_init (&self->sampler, global_obj, core);
   _gum_quick_profiler_init (&self->profiler, global_obj, &self->sampler,
       &self->interceptor, core);
+  _gum_quick_api_init (&self->api, global_obj, core);
 
   JS_FreeValue (ctx, global_obj);
 
@@ -520,6 +561,11 @@ gum_quick_script_create_context (GumQuickScript * self,
 
   g_bytes_unref (self->bytecode);
   self->bytecode = NULL;
+
+  g_rec_mutex_init (&self->interrupt_mutex);
+  self->interrupt = GUM_INTERRUPT_NONE;
+  self->executing = FALSE;
+  gum_quick_register_interrupt_handler (self);
 
   return TRUE;
 
@@ -550,6 +596,7 @@ gum_quick_script_destroy_context (GumQuickScript * self)
     _gum_quick_stalker_dispose (&self->stalker);
     _gum_quick_code_relocator_dispose (&self->code_relocator);
     _gum_quick_code_writer_dispose (&self->code_writer);
+    _gum_quick_control_flow_graph_dispose (&self->control_flow_graph);
     _gum_quick_instruction_dispose (&self->instruction);
     _gum_quick_cmodule_dispose (&self->cmodule);
     _gum_quick_symbol_dispose (&self->symbol);
@@ -558,7 +605,9 @@ gum_quick_script_destroy_context (GumQuickScript * self)
 #ifdef HAVE_SQLITE
     _gum_quick_database_dispose (&self->database);
 #endif
+#ifndef G_OS_NONE
     _gum_quick_socket_dispose (&self->socket);
+#endif
     _gum_quick_stream_dispose (&self->stream);
     _gum_quick_checksum_dispose (&self->checksum);
     _gum_quick_file_dispose (&self->file);
@@ -583,18 +632,28 @@ gum_quick_script_destroy_context (GumQuickScript * self)
     JS_FreeContext (self->ctx);
     self->ctx = NULL;
 
+    gum_quick_remove_interrupt_handler (self);
+    self->interrupt = GUM_INTERRUPT_NONE;
+    /*
+     * NOTE: interrupt_mutex is NOT cleared here. dispose() locks it after
+     * destroy_context runs (via unload), so it must remain valid until
+     * finalize().
+     */
+
     JS_FreeRuntime (self->rt);
     self->rt = NULL;
 
     core->current_scope = NULL;
   }
 
+  _gum_quick_api_finalize (&self->api);
   _gum_quick_profiler_finalize (&self->profiler);
   _gum_quick_sampler_finalize (&self->sampler);
   _gum_quick_cloak_finalize (&self->cloak);
   _gum_quick_stalker_finalize (&self->stalker);
   _gum_quick_code_relocator_finalize (&self->code_relocator);
   _gum_quick_code_writer_finalize (&self->code_writer);
+  _gum_quick_control_flow_graph_finalize (&self->control_flow_graph);
   _gum_quick_instruction_finalize (&self->instruction);
   _gum_quick_cmodule_finalize (&self->cmodule);
   _gum_quick_symbol_finalize (&self->symbol);
@@ -603,7 +662,9 @@ gum_quick_script_destroy_context (GumQuickScript * self)
 #ifdef HAVE_SQLITE
   _gum_quick_database_finalize (&self->database);
 #endif
+#ifndef G_OS_NONE
   _gum_quick_socket_finalize (&self->socket);
+#endif
   _gum_quick_stream_finalize (&self->stream);
   _gum_quick_checksum_finalize (&self->checksum);
   _gum_quick_file_finalize (&self->file);
@@ -864,6 +925,7 @@ gum_quick_script_complete_load_task (GumScriptTask * task)
   GumQuickScript * self;
   GumQuickCore * core;
   GumQuickScope scope;
+  gboolean terminating;
 
   self = GUM_QUICK_SCRIPT (
       g_async_result_get_source_object (G_ASYNC_RESULT (task)));
@@ -873,9 +935,15 @@ gum_quick_script_complete_load_task (GumScriptTask * task)
   _gum_quick_core_unpin (core);
   _gum_quick_scope_leave (&scope);
 
+  g_rec_mutex_lock (&self->interrupt_mutex);
   self->state = GUM_SCRIPT_STATE_LOADED;
+  terminating = self->interrupt == GUM_INTERRUPT_FOREVER;
+  g_rec_mutex_unlock (&self->interrupt_mutex);
 
   gum_script_task_return_pointer (task, NULL, NULL);
+
+  if (terminating)
+    gum_quick_script_unload (GUM_SCRIPT (self), NULL, NULL, NULL);
 
   g_object_unref (self);
 
@@ -926,10 +994,16 @@ gum_quick_script_do_unload (GumScriptTask * task,
                             gpointer task_data,
                             GCancellable * cancellable)
 {
+  g_rec_mutex_lock (&self->interrupt_mutex);
   if (self->state != GUM_SCRIPT_STATE_LOADED)
+  {
+    g_rec_mutex_unlock (&self->interrupt_mutex);
     goto invalid_operation;
-
+  }
   self->state = GUM_SCRIPT_STATE_UNLOADING;
+  self->interrupt = GUM_INTERRUPT_NONE;
+  g_rec_mutex_unlock (&self->interrupt_mutex);
+
   gum_quick_script_once_unloaded (self,
       (GumUnloadNotifyFunc) gum_quick_script_complete_unload_task,
       g_object_ref (task), g_object_unref);
@@ -967,7 +1041,9 @@ gum_quick_script_try_unload (GumQuickScript * self)
 
   _gum_quick_stalker_flush (&self->stalker);
   _gum_quick_interceptor_flush (&self->interceptor);
+#ifndef G_OS_NONE
   _gum_quick_socket_flush (&self->socket);
+#endif
   _gum_quick_stream_flush (&self->stream);
   _gum_quick_process_flush (&self->process);
   success = _gum_quick_core_flush (&self->core,
@@ -1011,6 +1087,90 @@ gum_quick_script_once_unloaded (GumQuickScript * self,
   callback->data_destroy = data_destroy;
 
   self->on_unload = g_slist_append (self->on_unload, callback);
+}
+
+static void
+gum_quick_script_interrupt (GumScript * script)
+{
+  GumQuickScript * self = GUM_QUICK_SCRIPT (script);
+
+  g_rec_mutex_lock (&self->interrupt_mutex);
+  if (self->executing && self->interrupt == GUM_INTERRUPT_NONE)
+    self->interrupt = GUM_INTERRUPT_ONCE;
+  g_rec_mutex_unlock (&self->interrupt_mutex);
+}
+
+static void
+gum_quick_script_terminate (GumScript * script)
+{
+  GumQuickScript * self = GUM_QUICK_SCRIPT (script);
+
+  g_rec_mutex_lock (&self->interrupt_mutex);
+  self->interrupt = GUM_INTERRUPT_FOREVER;
+  if (self->state == GUM_SCRIPT_STATE_LOADED)
+    gum_quick_script_unload (script, NULL, NULL, NULL);
+  g_rec_mutex_unlock (&self->interrupt_mutex);
+}
+
+void
+_gum_quick_script_on_scope_entered (GumQuickCore * core)
+{
+  GumQuickScript * self = core->script;
+
+  if (core != &self->core)
+    return;
+
+  g_rec_mutex_lock (&self->interrupt_mutex);
+  self->executing = TRUE;
+  g_rec_mutex_unlock (&self->interrupt_mutex);
+}
+
+void
+_gum_quick_script_on_scope_left (GumQuickCore * core)
+{
+  GumQuickScript * self = core->script;
+
+  if (core != &self->core)
+    return;
+
+  g_rec_mutex_lock (&self->interrupt_mutex);
+  self->executing = FALSE;
+  if (self->interrupt == GUM_INTERRUPT_ONCE)
+    self->interrupt = GUM_INTERRUPT_NONE;
+  g_rec_mutex_unlock (&self->interrupt_mutex);
+}
+
+static int
+gum_quick_script_interrupt_handler (JSRuntime * runtime,
+                                    void * opaque)
+{
+  GumQuickScript * script = opaque;
+  int rc;
+
+  g_rec_mutex_lock (&script->interrupt_mutex);
+  rc = script->interrupt != GUM_INTERRUPT_NONE;
+  if (script->interrupt == GUM_INTERRUPT_ONCE)
+    script->interrupt = GUM_INTERRUPT_NONE;
+  g_rec_mutex_unlock (&script->interrupt_mutex);
+
+  return rc;
+}
+
+static void
+gum_quick_register_interrupt_handler (GumQuickScript * script)
+{
+  g_rec_mutex_lock (&script->interrupt_mutex);
+  g_assert (script->interrupt == GUM_INTERRUPT_NONE);
+  g_rec_mutex_unlock (&script->interrupt_mutex);
+
+  JS_SetInterruptHandler (script->rt, gum_quick_script_interrupt_handler,
+      script);
+}
+
+static void
+gum_quick_remove_interrupt_handler (GumQuickScript * script)
+{
+  JS_SetInterruptHandler (script->rt, NULL, NULL);
 }
 
 static void
@@ -1188,7 +1348,9 @@ _gum_quick_script_make_worker (GumQuickScript * self,
     _gum_quick_file_init (&worker->file, global_obj, core);
     _gum_quick_checksum_init (&worker->checksum, global_obj, core);
     _gum_quick_stream_init (&worker->stream, global_obj, core);
+#ifndef G_OS_NONE
     _gum_quick_socket_init (&worker->socket, global_obj, &worker->stream, core);
+#endif
 #ifdef HAVE_SQLITE
     _gum_quick_database_init (&worker->database, global_obj, core);
 #endif
@@ -1196,10 +1358,13 @@ _gum_quick_script_make_worker (GumQuickScript * self,
     _gum_quick_symbol_init (&worker->symbol, global_obj, core);
     _gum_quick_cmodule_init (&worker->cmodule, global_obj, core);
     _gum_quick_instruction_init (&worker->instruction, global_obj, core);
+    _gum_quick_control_flow_graph_init (&worker->control_flow_graph, global_obj,
+        &worker->instruction, core);
     _gum_quick_code_writer_init (&worker->code_writer, global_obj, core);
     _gum_quick_code_relocator_init (&worker->code_relocator, global_obj,
         &worker->code_writer, &worker->instruction, core);
     _gum_quick_cloak_init (&worker->cloak, global_obj, core);
+    _gum_quick_api_init (&worker->api, global_obj, core);
 
     core->current_scope = NULL;
   }
@@ -1301,6 +1466,7 @@ _gum_quick_worker_unref (GumQuickWorker * worker)
 
     _gum_quick_code_relocator_dispose (&worker->code_relocator);
     _gum_quick_code_writer_dispose (&worker->code_writer);
+    _gum_quick_control_flow_graph_dispose (&worker->control_flow_graph);
     _gum_quick_instruction_dispose (&worker->instruction);
     _gum_quick_cmodule_dispose (&worker->cmodule);
     _gum_quick_symbol_dispose (&worker->symbol);
@@ -1308,7 +1474,9 @@ _gum_quick_worker_unref (GumQuickWorker * worker)
 #ifdef HAVE_SQLITE
     _gum_quick_database_dispose (&worker->database);
 #endif
+#ifndef G_OS_NONE
     _gum_quick_socket_dispose (&worker->socket);
+#endif
     _gum_quick_stream_dispose (&worker->stream);
     _gum_quick_checksum_dispose (&worker->checksum);
     _gum_quick_file_dispose (&worker->file);
@@ -1335,8 +1503,10 @@ _gum_quick_worker_unref (GumQuickWorker * worker)
 
   if (worker->state != GUM_WORKER_CREATED)
   {
+    _gum_quick_api_finalize (&worker->api);
     _gum_quick_code_relocator_finalize (&worker->code_relocator);
     _gum_quick_code_writer_finalize (&worker->code_writer);
+    _gum_quick_control_flow_graph_finalize (&worker->control_flow_graph);
     _gum_quick_instruction_finalize (&worker->instruction);
     _gum_quick_cmodule_finalize (&worker->cmodule);
     _gum_quick_symbol_finalize (&worker->symbol);
@@ -1344,7 +1514,9 @@ _gum_quick_worker_unref (GumQuickWorker * worker)
 #ifdef HAVE_SQLITE
     _gum_quick_database_finalize (&worker->database);
 #endif
+#ifndef G_OS_NONE
     _gum_quick_socket_finalize (&worker->socket);
+#endif
     _gum_quick_stream_finalize (&worker->stream);
     _gum_quick_checksum_finalize (&worker->checksum);
     _gum_quick_file_finalize (&worker->file);
@@ -1461,7 +1633,9 @@ gum_quick_worker_flush (GumQuickWorker * self)
 
   _gum_quick_scope_enter (&scope, &self->core);
 
+#ifndef G_OS_NONE
   _gum_quick_socket_flush (&self->socket);
+#endif
   _gum_quick_stream_flush (&self->stream);
   _gum_quick_process_flush (&self->process);
   success = _gum_quick_core_flush (&self->core,

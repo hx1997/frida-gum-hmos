@@ -1,5 +1,5 @@
 /*
- * Copyright (C) 2010-2025 Ole André Vadla Ravnås <oleavr@nowsecure.com>
+ * Copyright (C) 2010-2026 Ole André Vadla Ravnås <oleavr@nowsecure.com>
  * Copyright (C) 2020-2021 Francesco Tamagni <mrmacete@protonmail.ch>
  * Copyright (C) 2021 Abdelrahman Eid <hot3eed@gmail.com>
  *
@@ -17,11 +17,13 @@
 #include <gum/gumexceptor.h>
 #include <gum/gumprocess.h>
 #include <v8.h>
+#include <v8-external-memory-accounter.h>
 
 #define GUMJS_NATIVE_POINTER_VALUE(o) \
     GSIZE_TO_POINTER ((o)->GetInternalField (0).As<BigInt> ()->Uint64Value ())
 #define GUMJS_CPU_CONTEXT_VALUE(o) \
-    ((GumCpuContext *) (o)->GetAlignedPointerFromInternalField (0))
+    ((GumCpuContext *) (o)->GetAlignedPointerFromInternalField (0, \
+        v8::kEmbedderDataTypeTagDefault))
 
 #ifdef HAVE_WINDOWS
 # define GUMJS_SYSTEM_ERROR_FIELD "lastError"
@@ -46,16 +48,18 @@ struct GumV8Core
   GumScriptScheduler * scheduler;
   GumExceptor * exceptor;
   v8::Isolate * isolate;
+  v8::ExternalMemoryAccounter * external_memory;
 
   ScriptScope * current_scope;
   GumThreadId current_owner;
-  volatile guint usage_count;
+  GumThreadId transaction_released_owner;
+  guint usage_count;
   volatile GumV8FlushNotify flush_notify;
 
   GMainLoop * event_loop;
   GMutex event_mutex;
   GCond event_cond;
-  volatile guint event_count;
+  guint event_count;
   volatile gboolean event_source_available;
 
   GumV8ExceptionSink * unhandled_exception_sink;
@@ -92,6 +96,7 @@ struct GumV8Core
   v8::Global<v8::FunctionTemplate> * native_pointer;
   v8::Global<v8::Object> * native_pointer_value;
   v8::Global<v8::String> * handle_key;
+  v8::Global<v8::Private> * native_resource_key;
 
   v8::Global<v8::FunctionTemplate> * native_function;
   v8::Global<v8::String> * abi_key;
@@ -115,9 +120,12 @@ struct GumV8Core
 
 struct GumV8NativeResource
 {
+  gint ref_count;
+
   v8::Global<v8::Object> * instance;
   gpointer data;
   gsize size;
+  gboolean owns_pages;
   GDestroyNotify notify;
   GumV8Core * core;
 };

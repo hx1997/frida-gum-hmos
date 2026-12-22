@@ -1,7 +1,10 @@
+if have_gumjs
+
 gumjs_headers = [
   'gumjs.h',
   'gumscript.h',
   'gumscriptbackend.h',
+  'gumscriptapi.h',
   'gumscriptscheduler.h',
 ]
 
@@ -9,16 +12,13 @@ gumjs_sources = [
   'gumjs.c',
   'gumscript.c',
   'gumscriptbackend.c',
+  'gumscriptapi.c',
   'gumscriptscheduler.c',
   'gumscripttask.c',
   'gumsourcemap.c',
   'gumffi.c',
-  'gumcmodule.c',
+  'gumansi.c',
 ]
-
-if host_os_family == 'windows'
-  gumjs_sources += 'gumansi.c'
-endif
 
 if sqlite_dep.found()
   gumjs_sources += 'gummemoryvfs.c'
@@ -38,21 +38,25 @@ if quickjs_dep.found()
     'gumquickmodule.c',
     'gumquickfile.c',
     'gumquickchecksum.c',
-    'gumquickstream.c',
-    'gumquicksocket.c',
     'gumquickinterceptor.c',
     'gumquickstalker.c',
     'gumquickeventsink.c',
     'gumquickapiresolver.c',
     'gumquicksymbol.c',
     'gumquickcmodule.c',
+    'gumquickcontrolflowgraph.c',
     'gumquickinstruction.c',
     'gumquickcodewriter.c',
     'gumquickcoderelocator.c',
     'gumquickcloak.c',
     'gumquickprofiler.c',
     'gumquicksampler.c',
+    'gumquickapi.c',
+    'gumquickstream.c',
   ]
+  if host_os_family != 'none'
+    gumjs_sources += 'gumquicksocket.c'
+  endif
   if sqlite_dep.found()
     gumjs_sources += 'gumquickdatabase.c'
   endif
@@ -81,21 +85,27 @@ if v8_dep.found()
     'gumv8module.cpp',
     'gumv8file.cpp',
     'gumv8checksum.cpp',
-    'gumv8stream.cpp',
-    'gumv8socket.cpp',
     'gumv8interceptor.cpp',
     'gumv8stalker.cpp',
     'gumv8eventsink.cpp',
     'gumv8apiresolver.cpp',
     'gumv8symbol.cpp',
     'gumv8cmodule.cpp',
+    'gumv8controlflowgraph.cpp',
     'gumv8instruction.cpp',
     'gumv8codewriter.cpp',
     'gumv8coderelocator.cpp',
     'gumv8cloak.cpp',
     'gumv8profiler.cpp',
     'gumv8sampler.cpp',
+    'gumv8api.cpp',
   ]
+  if host_os_family != 'none'
+    gumjs_sources += [
+      'gumv8stream.cpp',
+      'gumv8socket.cpp',
+    ]
+  endif
   if sqlite_dep.found()
     gumjs_sources += 'gumv8database.cpp'
   endif
@@ -167,28 +177,9 @@ gumjs_runtime_sources = [
   'runtime' / 'console.js',
   'runtime' / 'hexdump.js',
   'runtime' / 'worker.js',
-  'runtime' / 'cmodule-tcc' / 'inttypes.h',
-  'runtime' / 'cmodule-tcc' / 'stdint.h',
-  'runtime' / 'cmodule-tcc' / 'stdio.h',
-  'runtime' / 'cmodule-tcc' / 'stdlib.h',
-  'runtime' / 'cmodule-tcc' / 'string.h',
-  'runtime' / 'cmodule' / 'glib.h',
-  'runtime' / 'cmodule' / 'gum' / 'gumdefs.h',
-  'runtime' / 'cmodule' / 'gum' / 'gumprocess.h',
-  'runtime' / 'cmodule' / 'gum' / 'gummodule.h',
-  'runtime' / 'cmodule' / 'gum' / 'gummodulemap.h',
-  'runtime' / 'cmodule' / 'gum' / 'gummemory.h',
-  'runtime' / 'cmodule' / 'gum' / 'guminterceptor.h',
-  'runtime' / 'cmodule' / 'gum' / 'gumstalker.h',
-  'runtime' / 'cmodule' / 'gum' / 'gummetalarray.h',
-  'runtime' / 'cmodule' / 'gum' / 'gummetalhash.h',
-  'runtime' / 'cmodule' / 'gum' / 'gumspinlock.h',
-  'runtime' / 'cmodule' / 'gum' / 'gumtls.h',
-  'runtime' / 'cmodule' / 'json-glib' / 'json-glib.h',
 ]
 gumjs_runtime_outputs = [
   'runtime.bundle',
-  'gumcmodule-runtime.h',
 ]
 if quickjs_dep.found()
   gumjs_runtime_outputs += 'gumquickscript-runtime.h'
@@ -211,16 +202,6 @@ gumjs_generated_bindings = custom_target('gumjs-generated-bindings',
 )
 gumjs_sources += [gumjs_generated_bindings]
 
-if libtcc_dep.found()
-  if libtcc_dep.type_name() == 'internal'
-    libtcc_incdir = meson.project_source_root() / 'subprojects' / 'tinycc' / 'include'
-  else
-    libtcc_incdir = libtcc_dep.get_variable('libdir') / 'tcc' / 'include'
-  endif
-else
-  libtcc_incdir = ''
-endif
-
 backends = []
 if quickjs_dep.found()
   backends += 'qjs'
@@ -238,13 +219,8 @@ gumjs_runtime = custom_target('gumjs-runtime',
     meson.current_build_dir(),
     '@PRIVATE_DIR@',
     meson.current_source_dir(),
-    meson.project_source_root() / 'gum',
-    capstone_dep.get_variable('includedir') / 'capstone',
-    libtcc_incdir,
     quickcompile,
     ','.join(backends),
-    host_arch,
-    host_machine.endian(),
     '@INPUT@',
   ],
 )
@@ -261,14 +237,13 @@ gumjs_deps = [
   gio_os_package_dep,
   json_glib_dep,
   ffi_dep,
-  libtcc_dep,
   sqlite_dep,
 ]
 
 gumjs = library('frida-gumjs-' + api_version, gumjs_sources,
   c_args: frida_component_cflags,
   override_options: [
-    'cpp_std=c++17',
+    'cpp_std=c++20',
     'cpp_eh=none',
     'cpp_rtti=false',
   ],
@@ -302,43 +277,47 @@ pkg.generate(filebase: 'frida-gumjs-' + api_version,
 
 meson.override_dependency('frida-gumjs-' + api_version, gumjs_dep)
 
-gumjs_inspector_headers = [
-  'guminspectorserver.h',
-]
+endif # have_gumjs
 
-gumjs_inspector_sources = [
-  'guminspectorserver.c',
-]
+if have_inspector
+  gumjs_inspector_headers = [
+    'guminspectorserver.h',
+  ]
 
-install_headers(gumjs_inspector_headers, subdir: install_header_basedir / 'gumjs')
+  gumjs_inspector_sources = [
+    'guminspectorserver.c',
+  ]
 
-gumjs_inspector_deps = [
-  gum_dep,
-  json_glib_dep,
-  libsoup_dep,
-]
+  install_headers(gumjs_inspector_headers, subdir: install_header_basedir / 'gumjs')
 
-gumjs_inspector = library('frida-gumjs-inspector-' + api_version, gumjs_inspector_sources,
-  c_args: frida_component_cflags,
-  dependencies: gumjs_inspector_deps,
-  install: true,
-)
+  gumjs_inspector_deps = [
+    gum_dep,
+    json_glib_dep,
+    libsoup_dep,
+  ]
 
-gumjs_inspector_dep = declare_dependency(link_with: gumjs_inspector,
-  include_directories: [bindings_inc],
-  dependencies: gumjs_inspector_deps,
-)
+  gumjs_inspector = library('frida-gumjs-inspector-' + api_version, gumjs_inspector_sources,
+    c_args: frida_component_cflags,
+    dependencies: gumjs_inspector_deps,
+    install: true,
+  )
 
-pkg.generate(filebase: 'frida-gumjs-inspector-' + api_version,
-  name: 'GumJS Inspector',
-  version: frida_version,
-  description: 'GumJS Inspector components',
-  subdirs: install_header_basedir,
-  libraries: [gumjs_inspector],
-)
+  gumjs_inspector_dep = declare_dependency(link_with: gumjs_inspector,
+    include_directories: [bindings_inc],
+    dependencies: gumjs_inspector_deps,
+  )
 
-meson.override_dependency('frida-gumjs-inspector-' + api_version, gumjs_inspector_dep)
+  pkg.generate(filebase: 'frida-gumjs-inspector-' + api_version,
+    name: 'GumJS Inspector',
+    version: frida_version,
+    description: 'GumJS Inspector components',
+    subdirs: install_header_basedir,
+    libraries: [gumjs_inspector],
+  )
 
-if 'gumjs' in get_option('devkits')
+  meson.override_dependency('frida-gumjs-inspector-' + api_version, gumjs_inspector_dep)
+endif
+
+if have_gumjs and 'gumjs' in get_option('devkits')
   subdir('devkit')
 endif

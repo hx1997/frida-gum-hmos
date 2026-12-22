@@ -1,12 +1,21 @@
 /*
- * Copyright (C) 2008-2025 Ole André Vadla Ravnås <oleavr@nowsecure.com>
+ * Copyright (C) 2008-2026 Ole André Vadla Ravnås <oleavr@nowsecure.com>
  * Copyright (C) 2008 Christian Berentsen <jc.berentsen@gmail.com>
+ * Copyright (C) 2026 Håvard Sørbø <havard@hsorbo.no>
  *
  * Licence: wxWindows Library Licence, Version 3.1
  */
 
 #include "testutil.h"
 
+#if defined (HAVE_I386)
+# include "gumx86relocator.h"
+#elif defined (HAVE_ARM)
+# include "gumarmrelocator.h"
+# include "gumthumbrelocator.h"
+#elif defined (HAVE_ARM64)
+# include "gumarm64relocator.h"
+#endif
 #include "valgrind.h"
 #ifdef HAVE_ANDROID
 # include "gum/gumandroid.h"
@@ -16,6 +25,15 @@
 #endif
 #ifdef HAVE_QNX
 # include "gum/gumqnx.h"
+
+# include <devctl.h>
+# include <dlfcn.h>
+# include <errno.h>
+# include <fcntl.h>
+# include <limits.h>
+# include <unistd.h>
+# include <sys/procfs.h>
+# include <sys/stat.h>
 #endif
 
 #if defined (HAVE_WINDOWS) && defined (_DEBUG)
@@ -39,9 +57,28 @@
 # if defined (HAVE_LINUX) || defined (HAVE_FREEBSD)
 #  include <dlfcn.h>
 # endif
+# if defined (HAVE_DARWIN) || defined (HAVE_LINUX)
+#  include <sys/syscall.h>
+# endif
 #endif
+#include <glib/gstdio.h>
+#include <lzma.h>
 #include <stdlib.h>
 #include <string.h>
+
+#define TEST_UTIL_PARK_DEADLINE_SECONDS 30
+#define TEST_UTIL_DARWIN_UNIX_SYSCALL(n) ((2 << 24) | (n))
+#define TEST_UTIL_LINUX_ERESTARTSYS 512
+#define TEST_UTIL_WORKLOAD_ARENA_SIZE (32 * 1024 * 1024)
+#define TEST_UTIL_WORKLOAD_ARENA_ALIGNMENT 64
+#define TEST_UTIL_TEMP_DIR_ANCHOR ".anchor"
+
+struct _TestUtilWorkloadArena
+{
+  lzma_allocator allocator;
+  guint8 * base;
+  gsize used;
+};
 
 #define TESTCASE(NAME) \
     void test_testutil_ ## NAME (void)
@@ -56,9 +93,26 @@ TESTLIST_BEGIN (testutil)
   TESTENTRY (xml_multiline_diff_same_size)
 TESTLIST_END ()
 
-#ifndef HAVE_WINDOWS
 static gchar * find_data_dir_from_executable_path (const gchar * path);
+#ifdef HAVE_QNX
+static gchar * make_implicit_temp_dir (const gchar * tmpl);
 #endif
+static gboolean exclude_runner_code_section (const GumSectionDetails * details,
+    gpointer user_data);
+static void * workload_alloc (void * opaque, size_t nmemb, size_t size);
+static void workload_free (void * opaque, void * ptr);
+static void * workload_arena_alloc (void * opaque, size_t nmemb, size_t size);
+static void workload_arena_free (void * opaque, void * ptr);
+#if defined (HAVE_I386) || defined (HAVE_ARM) || defined (HAVE_ARM64)
+static void put_outside_detour (gpointer mem, gpointer user_data);
+static void put_original_code (gpointer mem, gpointer user_data);
+#endif
+static gboolean query_thread_park (GumThreadId thread_id, GumAddress * pc,
+    GumAddress * sp);
+static gboolean capture_thread_details (const GumThreadDetails * details,
+    gpointer user_data);
+static gboolean cpu_context_is_in_blocking_syscall (
+    const GumCpuContext * cpu_context);
 
 static gchar * byte_array_to_hex_string (const guint8 * bytes, guint length);
 static gchar * byte_array_to_bin_string (const guint8 * bytes, guint length);
@@ -302,8 +356,16 @@ gchar *
 test_util_get_data_dir (void)
 {
 #if defined (HAVE_WINDOWS)
-  g_assert_not_reached (); /* FIXME: once this is needed on Windows */
-  return NULL;
+  WCHAR path_utf16[MAX_PATH];
+  gchar * path, * result;
+
+  GetModuleFileNameW (NULL, path_utf16, G_N_ELEMENTS (path_utf16));
+  path = g_utf16_to_utf8 ((const gunichar2 *) path_utf16, -1, NULL, NULL,
+      NULL);
+  result = find_data_dir_from_executable_path (path);
+  g_free (path);
+
+  return result;
 #elif defined (HAVE_DARWIN)
   guint image_count, image_idx;
 
@@ -346,8 +408,6 @@ test_util_get_data_dir (void)
 #endif
 }
 
-#ifndef HAVE_WINDOWS
-
 static gchar *
 find_data_dir_from_executable_path (const gchar * path)
 {
@@ -360,19 +420,171 @@ find_data_dir_from_executable_path (const gchar * path)
   return result;
 }
 
+gchar *
+test_util_make_temp_dir (const gchar * tmpl)
+{
+  gchar * path;
+  GError * error = NULL;
+
+  path = g_dir_make_tmp (tmpl, &error);
+#ifdef HAVE_QNX
+  if (g_error_matches (error, G_FILE_ERROR, G_FILE_ERROR_NOSYS))
+  {
+    g_clear_error (&error);
+    path = make_implicit_temp_dir (tmpl);
+  }
+#endif
+  g_assert_no_error (error);
+
+  return path;
+}
+
+#ifdef HAVE_QNX
+
+static gchar *
+make_implicit_temp_dir (const gchar * tmpl)
+{
+  gchar * name, * path, * anchor;
+
+  name = g_strdup_printf ("%.*s%u-%08x",
+      (gint) (strlen (tmpl) - strlen ("XXXXXX")), tmpl, getpid (),
+      g_random_int ());
+  path = g_build_filename (g_get_tmp_dir (), name, NULL);
+  g_free (name);
+
+  g_assert_false (g_file_test (path, G_FILE_TEST_EXISTS));
+
+  anchor = g_build_filename (path, TEST_UTIL_TEMP_DIR_ANCHOR, NULL);
+  test_util_set_file_contents (anchor, "", 0);
+  g_free (anchor);
+
+  return path;
+}
+
+#endif
+
+void
+test_util_remove_temp_dir (const gchar * path)
+{
+#ifdef HAVE_QNX
+  gchar * anchor;
+
+  anchor = g_build_filename (path, TEST_UTIL_TEMP_DIR_ANCHOR, NULL);
+  if (g_unlink (anchor) != 0)
+    g_assert_cmpint (errno, ==, ENOENT);
+  g_free (anchor);
+
+  if (g_rmdir (path) != 0)
+    g_assert_cmpint (errno, ==, ENOENT);
+#else
+  g_assert_cmpint (g_rmdir (path), ==, 0);
+#endif
+}
+
+gchar **
+test_util_list_dir (const gchar * path)
+{
+  GPtrArray * names;
+  GDir * dir;
+  const gchar * name;
+
+  names = g_ptr_array_new ();
+
+  dir = g_dir_open (path, 0, NULL);
+  while ((name = g_dir_read_name (dir)) != NULL)
+    g_ptr_array_add (names, g_strdup (name));
+  g_dir_close (dir);
+
+  g_ptr_array_add (names, NULL);
+
+  return (gchar **) g_ptr_array_free (names, FALSE);
+}
+
+void
+test_util_set_file_contents (const gchar * path,
+                             const gchar * contents,
+                             gssize length)
+{
+  GError * error = NULL;
+
+#ifdef HAVE_QNX
+  if (g_unlink (path) != 0)
+    g_assert_cmpint (errno, ==, ENOENT);
+  g_file_set_contents_full (path, contents, length, G_FILE_SET_CONTENTS_NONE,
+      0666, &error);
+#else
+  g_file_set_contents (path, contents, length, &error);
+#endif
+  g_assert_no_error (error);
+}
+
+#ifdef HAVE_QNX
+
+gboolean
+test_util_loader_keeps_file_identity (const gchar * path)
+{
+  gboolean keeps_identity = FALSE;
+  gpointer module;
+  gchar real_path[PATH_MAX];
+  struct stat st;
+  gint fd, capacity, count, i;
+  procfs_mapinfo * mappings;
+  struct
+  {
+    procfs_debuginfo info;
+    gchar path[PATH_MAX];
+  } debug;
+
+  module = dlopen (path, RTLD_NOW | RTLD_LOCAL);
+  g_assert_nonnull (module);
+
+  g_assert_nonnull (realpath (path, real_path));
+  g_assert_cmpint (stat (real_path, &st), ==, 0);
+
+  fd = open ("/proc/self/as", O_RDONLY);
+  g_assert_cmpint (fd, !=, -1);
+
+  g_assert_cmpint (devctl (fd, DCMD_PROC_MAPINFO, NULL, 0, &capacity), ==,
+      EOK);
+  mappings = g_new (procfs_mapinfo, capacity);
+  g_assert_cmpint (devctl (fd, DCMD_PROC_MAPINFO, mappings,
+      capacity * sizeof (procfs_mapinfo), &count), ==, EOK);
+
+  for (i = 0; i != MIN (count, capacity); i++)
+  {
+    debug.info.vaddr = mappings[i].vaddr;
+    if (devctl (fd, DCMD_PROC_MAPDEBUG, &debug, sizeof (debug), NULL) != EOK)
+      continue;
+
+    if (strcmp (debug.info.path, real_path + 1) != 0)
+      continue;
+
+    keeps_identity = mappings[i].ino == st.st_ino;
+    break;
+  }
+
+  g_free (mappings);
+  close (fd);
+  dlclose (module);
+
+  return keeps_identity;
+}
+
 #endif
 
 const gchar *
 test_util_get_system_module_name (void)
 {
 #if defined (HAVE_WINDOWS)
-  return "kernel32.dll";
+  return "ntdll.dll";
 #elif defined (HAVE_DARWIN)
   return "libSystem.B.dylib";
 #elif defined (HAVE_ANDROID)
   return "libc.so";
 #elif defined (HAVE_QNX)
   return "libbacktrace.so.1";
+#elif defined (HAVE_PROSPERO)
+  return "libSceLibcInternal.sprx";
 #else
   if (_test_util_system_module_name == NULL)
   {
@@ -412,6 +624,22 @@ test_util_get_system_module_name (void)
 #endif
 }
 
+gboolean
+test_util_is_running_under_rosetta (void)
+{
+#ifdef HAVE_DARWIN
+  int translated = 0;
+  size_t size = sizeof (translated);
+
+  if (sysctlbyname ("sysctl.proc_translated", &translated, &size, NULL, 0) != 0)
+    return FALSE;
+
+  return translated != 0;
+#else
+  return FALSE;
+#endif
+}
+
 #ifdef HAVE_ANDROID
 
 const gchar *
@@ -428,6 +656,417 @@ test_util_heap_apis (void)
   if (_test_util_heap_apis == NULL)
     _test_util_heap_apis = gum_process_find_heap_apis ();
   return _test_util_heap_apis;
+}
+
+void
+test_util_exclude_runner_code (GumStalker * stalker)
+{
+  gum_module_enumerate_sections (gum_process_get_main_module (),
+      exclude_runner_code_section, stalker);
+}
+
+static gboolean
+exclude_runner_code_section (const GumSectionDetails * details,
+                             gpointer user_data)
+{
+  GumStalker * stalker = user_data;
+  GumMemoryRange range;
+
+  if (strcmp (details->name, GUM_TESTS_CODE_SECTION_NAME) != 0)
+    return TRUE;
+
+  range.base_address = details->address;
+  range.size = details->size;
+  gum_stalker_exclude (stalker, &range);
+
+  return FALSE;
+}
+
+gconstpointer
+test_util_get_workload_allocator (void)
+{
+  static const lzma_allocator allocator = {
+    workload_alloc,
+    workload_free,
+    NULL
+  };
+
+  return &allocator;
+}
+
+static void *
+workload_alloc (void * opaque,
+                size_t nmemb,
+                size_t size)
+{
+  return g_malloc_n (nmemb, size);
+}
+
+static void
+workload_free (void * opaque,
+               void * ptr)
+{
+  g_free (ptr);
+}
+
+TestUtilWorkloadArena *
+test_util_workload_arena_new (void)
+{
+  TestUtilWorkloadArena * arena;
+
+  arena = g_new0 (TestUtilWorkloadArena, 1);
+  arena->allocator.alloc = workload_arena_alloc;
+  arena->allocator.free = workload_arena_free;
+  arena->allocator.opaque = arena;
+  arena->base = g_malloc (TEST_UTIL_WORKLOAD_ARENA_SIZE);
+
+  return arena;
+}
+
+void
+test_util_workload_arena_free (TestUtilWorkloadArena * self)
+{
+  g_free (self->base);
+  g_free (self);
+}
+
+gconstpointer
+test_util_workload_arena_get_allocator (TestUtilWorkloadArena * self)
+{
+  return &self->allocator;
+}
+
+void
+test_util_workload_arena_reset (TestUtilWorkloadArena * self)
+{
+  self->used = 0;
+}
+
+static void *
+workload_arena_alloc (void * opaque,
+                      size_t nmemb,
+                      size_t size)
+{
+  TestUtilWorkloadArena * self = opaque;
+  gsize offset, aligned_size;
+
+  offset = self->used;
+  aligned_size = GUM_ALIGN_SIZE (nmemb * size,
+      TEST_UTIL_WORKLOAD_ARENA_ALIGNMENT);
+  g_assert_cmpuint (aligned_size, <=,
+      TEST_UTIL_WORKLOAD_ARENA_SIZE - offset);
+  self->used += aligned_size;
+
+  return self->base + offset;
+}
+
+static void
+workload_arena_free (void * opaque,
+                     void * ptr)
+{
+}
+
+void
+test_util_await_thread_parked (GumThreadId thread_id)
+{
+  gint64 deadline;
+  GumAddress previous_pc, previous_sp;
+
+  deadline = g_get_monotonic_time () +
+      (TEST_UTIL_PARK_DEADLINE_SECONDS * G_USEC_PER_SEC);
+  previous_pc = 0;
+  previous_sp = 0;
+
+  while (TRUE)
+  {
+    GumAddress pc, sp;
+
+    if (!query_thread_park (thread_id, &pc, &sp))
+    {
+      pc = 0;
+      sp = 0;
+    }
+    else if (pc == previous_pc && sp == previous_sp)
+    {
+      return;
+    }
+
+    g_assert_cmpint (g_get_monotonic_time (), <, deadline);
+    g_usleep (1000);
+
+    previous_pc = pc;
+    previous_sp = sp;
+  }
+}
+
+#if defined (HAVE_I386) || defined (HAVE_ARM) || defined (HAVE_ARM64)
+
+void
+test_util_add_outside_detour (TestOutsideDetour * detour,
+                              gpointer function)
+{
+  GumAddressSpec spec;
+  gpointer code;
+
+  spec.near_address = gum_strip_code_pointer (function);
+#ifdef HAVE_ARM
+  spec.max_distance = ((GPOINTER_TO_SIZE (function) & 1) != 0)
+      ? GUM_THUMB_B_MAX_DISTANCE
+      : GUM_ARM_B_MAX_DISTANCE;
+#else
+  spec.max_distance = G_MAXINT32 / 2;
+#endif
+
+  code = gum_memory_allocate_near (&spec, gum_query_page_size (),
+      gum_query_page_size (), GUM_PAGE_RW);
+  g_assert_nonnull (code);
+
+  test_util_add_outside_detour_at (detour, function, code);
+}
+
+void
+test_util_add_outside_detour_at (TestOutsideDetour * detour,
+                                 gpointer function,
+                                 gpointer code)
+{
+  guint8 * resume_at;
+#if defined (HAVE_I386)
+  GumX86Writer cw;
+  GumX86Relocator rl;
+#elif defined (HAVE_ARM)
+  GumThumbWriter tw;
+  GumThumbRelocator trl;
+  GumArmWriter aw;
+  GumArmRelocator arl;
+#else
+  GumArm64Writer cw;
+  GumArm64Relocator rl;
+#endif
+
+  detour->function = gum_strip_code_pointer (function);
+  detour->code = code;
+
+#if defined (HAVE_I386)
+  gum_x86_writer_init (&cw, detour->code);
+  gum_x86_relocator_init (&rl, detour->function, &cw);
+  do
+  {
+    detour->size = gum_x86_relocator_read_one (&rl, NULL);
+  }
+  while (detour->size < 5);
+  gum_x86_relocator_write_all (&rl);
+  resume_at = (guint8 *) detour->function + detour->size;
+  gum_x86_writer_put_jmp_address (&cw, GUM_ADDRESS (resume_at));
+  gum_x86_writer_flush (&cw);
+  gum_x86_relocator_clear (&rl);
+  gum_x86_writer_clear (&cw);
+#elif defined (HAVE_ARM)
+  detour->is_thumb = (GPOINTER_TO_SIZE (function) & 1) != 0;
+  detour->function = GSIZE_TO_POINTER (GPOINTER_TO_SIZE (function) & ~1);
+  if (detour->is_thumb)
+  {
+    gum_thumb_writer_init (&tw, detour->code);
+    gum_thumb_relocator_init (&trl, detour->function, &tw);
+    do
+    {
+      detour->size = gum_thumb_relocator_read_one (&trl, NULL);
+    }
+    while (detour->size < 4);
+    gum_thumb_relocator_write_all (&trl);
+    resume_at = (guint8 *) detour->function + detour->size;
+    gum_thumb_writer_put_branch_address (&tw, GUM_ADDRESS (resume_at) | 1);
+    gum_thumb_writer_flush (&tw);
+    gum_thumb_relocator_clear (&trl);
+    gum_thumb_writer_clear (&tw);
+  }
+  else
+  {
+    gum_arm_writer_init (&aw, detour->code);
+    gum_arm_relocator_init (&arl, detour->function, &aw);
+    do
+    {
+      detour->size = gum_arm_relocator_read_one (&arl, NULL);
+    }
+    while (detour->size < 4);
+    gum_arm_relocator_write_all (&arl);
+    resume_at = (guint8 *) detour->function + detour->size;
+    gum_arm_writer_put_branch_address (&aw, GUM_ADDRESS (resume_at));
+    gum_arm_writer_flush (&aw);
+    gum_arm_relocator_clear (&arl);
+    gum_arm_writer_clear (&aw);
+  }
+#else
+  gum_arm64_writer_init (&cw, detour->code);
+  gum_arm64_relocator_init (&rl, detour->function, &cw);
+  do
+  {
+    detour->size = gum_arm64_relocator_read_one (&rl, NULL);
+  }
+  while (detour->size < 8);
+  gum_arm64_relocator_write_all (&rl);
+  resume_at = (guint8 *) detour->function + detour->size;
+  gum_arm64_writer_put_branch_address (&cw,
+      gum_sign_code_address (GUM_ADDRESS (resume_at)));
+  gum_arm64_writer_flush (&cw);
+  gum_arm64_relocator_clear (&rl);
+  gum_arm64_writer_clear (&cw);
+#endif
+
+  gum_memory_mark_code (detour->code, gum_query_page_size ());
+
+  g_assert_cmpuint (detour->size, <=, sizeof (detour->original));
+  memcpy (detour->original, detour->function, detour->size);
+  g_assert_true (gum_memory_patch_code (detour->function, detour->size,
+      put_outside_detour, detour));
+}
+
+void
+test_util_remove_outside_detour (TestOutsideDetour * detour)
+{
+  g_assert_true (gum_memory_patch_code (detour->function, detour->size,
+      put_original_code, detour));
+  gum_memory_free (detour->code, gum_query_page_size ());
+}
+
+static void
+put_outside_detour (gpointer mem,
+                    gpointer user_data)
+{
+  TestOutsideDetour * detour = user_data;
+#if defined (HAVE_I386)
+  GumX86Writer cw;
+
+  gum_x86_writer_init (&cw, mem);
+  cw.pc = GUM_ADDRESS (detour->function);
+  gum_x86_writer_put_jmp_address (&cw, GUM_ADDRESS (detour->code));
+  g_assert_cmpuint (gum_x86_writer_offset (&cw), ==, 5);
+  gum_x86_writer_put_nop_padding (&cw, detour->size - 5);
+  gum_x86_writer_clear (&cw);
+#elif defined (HAVE_ARM)
+  if (detour->is_thumb)
+  {
+    GumThumbWriter cw;
+
+    gum_thumb_writer_init (&cw, mem);
+    cw.pc = GUM_ADDRESS (detour->function);
+    gum_thumb_writer_put_b_imm (&cw, GUM_ADDRESS (detour->code));
+    while (gum_thumb_writer_offset (&cw) != detour->size)
+      gum_thumb_writer_put_nop (&cw);
+    gum_thumb_writer_clear (&cw);
+  }
+  else
+  {
+    GumArmWriter cw;
+
+    gum_arm_writer_init (&cw, mem);
+    cw.pc = GUM_ADDRESS (detour->function);
+    g_assert_true (gum_arm_writer_put_b_imm (&cw, GUM_ADDRESS (detour->code)));
+    gum_arm_writer_clear (&cw);
+  }
+#else
+  GumArm64Writer cw;
+
+  gum_arm64_writer_init (&cw, mem);
+  cw.pc = GUM_ADDRESS (detour->function);
+  g_assert_true (gum_arm64_writer_put_adrp_reg_address (&cw, ARM64_REG_X16,
+      GUM_ADDRESS (detour->code)));
+  g_assert_true (gum_arm64_writer_put_br_reg_no_auth (&cw, ARM64_REG_X16));
+  gum_arm64_writer_clear (&cw);
+#endif
+}
+
+static void
+put_original_code (gpointer mem,
+                   gpointer user_data)
+{
+  TestOutsideDetour * detour = user_data;
+
+  memcpy (mem, detour->original, detour->size);
+}
+
+#endif
+
+static gboolean
+query_thread_park (GumThreadId thread_id,
+                   GumAddress * pc,
+                   GumAddress * sp)
+{
+  GumThreadDetails details;
+  const GumCpuContext * cpu_context = &details.cpu_context;
+
+  details.id = thread_id;
+  details.state = GUM_THREAD_RUNNING;
+  gum_process_enumerate_threads (capture_thread_details, &details,
+      GUM_THREAD_FLAGS_STATE | GUM_THREAD_FLAGS_CPU_CONTEXT);
+  if (details.state != GUM_THREAD_WAITING)
+    return FALSE;
+
+#if defined (HAVE_I386)
+  *pc = GUM_CPU_CONTEXT_XIP (cpu_context);
+  *sp = GUM_CPU_CONTEXT_XSP (cpu_context);
+#elif defined (HAVE_ARM)
+  *pc = cpu_context->pc;
+  *sp = cpu_context->sp;
+#elif defined (HAVE_ARM64)
+  *pc = GUM_ADDRESS (gum_strip_code_pointer (GSIZE_TO_POINTER (
+      cpu_context->pc)));
+  *sp = cpu_context->sp;
+#elif defined (HAVE_MIPS)
+  *pc = cpu_context->pc;
+  *sp = cpu_context->sp;
+#endif
+
+  return cpu_context_is_in_blocking_syscall (cpu_context);
+}
+
+static gboolean
+capture_thread_details (const GumThreadDetails * details,
+                        gpointer user_data)
+{
+  GumThreadDetails * wanted = user_data;
+
+  if (details->id != wanted->id)
+    return TRUE;
+
+  wanted->state = details->state;
+  wanted->cpu_context = details->cpu_context;
+
+  return FALSE;
+}
+
+static gboolean
+cpu_context_is_in_blocking_syscall (const GumCpuContext * cpu_context)
+{
+#if defined (HAVE_DARWIN) && defined (HAVE_I386)
+  const guint8 * pc = GSIZE_TO_POINTER (GUM_CPU_CONTEXT_XIP (cpu_context));
+  gsize number = GUM_CPU_CONTEXT_XAX (cpu_context);
+
+  return pc[-2] == 0x0f && pc[-1] == 0x05 &&
+      (number == TEST_UTIL_DARWIN_UNIX_SYSCALL (SYS_read) ||
+       number == TEST_UTIL_DARWIN_UNIX_SYSCALL (SYS_psynch_cvwait));
+#elif defined (HAVE_DARWIN) && defined (HAVE_ARM64)
+  const guint32 * pc = gum_strip_code_pointer (GSIZE_TO_POINTER (
+      cpu_context->pc));
+  guint64 number = cpu_context->x[16];
+
+  return pc[-1] == 0xd4001001 &&
+      (number == SYS_read || number == SYS_psynch_cvwait);
+#elif defined (HAVE_LINUX) && defined (HAVE_I386)
+  const guint8 * pc = GSIZE_TO_POINTER (GUM_CPU_CONTEXT_XIP (cpu_context));
+  gssize result = GUM_CPU_CONTEXT_XAX (cpu_context);
+
+  return ((pc[-2] == 0x0f && pc[-1] == 0x05) ||
+      (pc[-2] == 0xcd && pc[-1] == 0x80)) &&
+      result == -TEST_UTIL_LINUX_ERESTARTSYS;
+#elif defined (HAVE_LINUX) && defined (HAVE_ARM64)
+  const guint32 * pc = GSIZE_TO_POINTER (cpu_context->pc);
+  guint64 number = cpu_context->x[8];
+
+  return GUINT32_FROM_LE (pc[0]) == 0xd4000001 &&
+      (number == SYS_read || number == SYS_futex);
+#else
+  return TRUE;
+#endif
 }
 
 gboolean

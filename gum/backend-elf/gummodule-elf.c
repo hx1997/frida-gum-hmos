@@ -1,13 +1,18 @@
 /*
- * Copyright (C) 2010-2024 Ole André Vadla Ravnås <oleavr@nowsecure.com>
+ * Copyright (C) 2010-2026 Ole André Vadla Ravnås <oleavr@nowsecure.com>
+ * Copyright (C) 2026 Daniel Baier <admin@remoteshell-security.com>
  *
  * Licence: wxWindows Library Licence, Version 3.1
  */
 
 #include "gummodule-elf.h"
 
+#include "gummoduleregistry-priv.h"
 #ifdef HAVE_ANDROID
 # include "gum/gumandroid.h"
+#endif
+#ifdef HAVE_PROSPERO
+# include "gummodule-prospero.h"
 #endif
 
 #include <dlfcn.h>
@@ -19,6 +24,7 @@ typedef struct _GumEnumerateImportsContext GumEnumerateImportsContext;
 typedef struct _GumEnumerateSymbolsContext GumEnumerateSymbolsContext;
 typedef struct _GumEnumerateRangesContext GumEnumerateRangesContext;
 typedef struct _GumEnumerateSectionsContext GumEnumerateSectionsContext;
+typedef struct _GumFindExportByNameContext GumFindExportByNameContext;
 
 struct _GumEnumerateImportsContext
 {
@@ -43,6 +49,12 @@ struct _GumEnumerateSectionsContext
 {
   GumFoundSectionFunc func;
   gpointer user_data;
+};
+
+struct _GumFindExportByNameContext
+{
+  const gchar * name;
+  GumAddress address;
 };
 
 static void gum_native_module_iface_init (gpointer g_iface,
@@ -75,8 +87,27 @@ static void gum_native_module_enumerate_dependencies (GumModule * module,
     GumFoundDependencyFunc func, gpointer user_data);
 static GumAddress gum_native_module_find_export_by_name (GumModule * module,
     const gchar * symbol_name);
+#ifdef HAVE_ANDROID
+static GumAddress gum_native_module_find_export_in_dynamic_symbols (
+    GumNativeModule * self, const gchar * symbol_name);
+#endif
+static gboolean gum_native_module_try_dlsym (GumNativeModule * self,
+    const gchar * symbol_name, GumAddress * address);
+static gpointer gum_native_module_open_handle (GumNativeModule * self);
+static void gum_native_module_close_handle (GumNativeModule * self,
+    gpointer handle);
+static GumAddress gum_find_export_by_name_in_table (GumModule * module,
+    const gchar * symbol_name);
+static gboolean gum_try_resolve_export_by_name (
+    const GumExportDetails * details, gpointer user_data);
+static gboolean gum_native_module_defines_symbol (GumNativeModule * self,
+    const gchar * symbol_name);
 
 static GumAddress gum_dlsym (gpointer module_handle, const gchar * symbol_name);
+
+#ifdef HAVE_ANDROID
+static gboolean gum_path_indicates_apk_library (const gchar * path);
+#endif
 
 G_DEFINE_TYPE_EXTENDED (GumNativeModule,
                         gum_native_module,
@@ -126,12 +157,7 @@ gum_native_module_dispose (GObject * object)
 
   GUM_NATIVE_MODULE_LOCK (self);
 
-  g_clear_object (&self->cached_elf_module);
-
-  if (self->destroy_handle != NULL)
-    g_clear_pointer (&self->cached_handle, self->destroy_handle);
-  else
-    self->cached_handle = NULL;
+  g_clear_object (&self->cached_elf);
 
   GUM_NATIVE_MODULE_UNLOCK (self);
 
@@ -187,45 +213,22 @@ _gum_native_module_make_handleless (const gchar * path,
   return _gum_native_module_make (path, range, NULL, NULL, NULL, NULL);
 }
 
-gpointer
-_gum_native_module_get_handle (GumNativeModule * self)
-{
-  GUM_NATIVE_MODULE_LOCK (self);
-
-  if (!self->attempted_handle_creation)
-  {
-    printf("attempted_handle_creation\n");
-    self->attempted_handle_creation = TRUE;
-
-    if (self->create_handle != NULL)
-    {
-      printf("create_handle data %p\n", self->create_handle_data);
-      self->cached_handle = self->create_handle (self,
-          self->create_handle_data);
-    }
-  }
-
-  GUM_NATIVE_MODULE_UNLOCK (self);
-  printf("cached_handle %p\n", self->cached_handle);
-  return self->cached_handle;
-}
-
 GumElfModule *
 _gum_native_module_get_elf_module (GumNativeModule * self)
 {
   GUM_NATIVE_MODULE_LOCK (self);
 
-  if (!self->attempted_elf_module_creation)
+  if (!self->attempted_elf_creation)
   {
-    self->attempted_elf_module_creation = TRUE;
+    self->attempted_elf_creation = TRUE;
 
-    self->cached_elf_module = gum_elf_module_new_from_memory (self->path,
+    self->cached_elf = gum_elf_module_new_from_memory (self->path,
         self->range.base_address, NULL);
   }
 
   GUM_NATIVE_MODULE_UNLOCK (self);
 
-  return self->cached_elf_module;
+  return self->cached_elf;
 }
 
 static const gchar *
@@ -249,7 +252,20 @@ gum_native_module_get_range (GumModule * module)
 static void
 gum_native_module_ensure_initialized (GumModule * module)
 {
-  _gum_native_module_get_handle (GUM_NATIVE_MODULE (module));
+  GumNativeModule * self;
+  gpointer handle;
+
+  self = GUM_NATIVE_MODULE (module);
+
+  if (g_atomic_int_get (&self->initialized))
+    return;
+
+  handle = gum_native_module_open_handle (self);
+  if (handle != NULL)
+  {
+    gum_native_module_close_handle (self, handle);
+    g_atomic_int_set (&self->initialized, TRUE);
+  }
 }
 
 static void
@@ -323,11 +339,17 @@ gum_native_module_enumerate_exports (GumModule * module,
       d.name = name;
       d.address = gum_module_find_export_by_name (module, name);
       g_assert (d.address != 0);
+      d.size = -1;
 
       if (!func (&d, user_data))
         return;
     }
   }
+#endif
+
+#ifdef HAVE_PROSPERO
+  _gum_prospero_module_enumerate_exports (self->path, func, user_data);
+  return;
 #endif
 
   elf_module = _gum_native_module_get_elf_module (self);
@@ -344,6 +366,12 @@ gum_native_module_enumerate_symbols (GumModule * module,
 {
   GumElfModule * elf_module;
   GumEnumerateSymbolsContext ctx;
+
+#ifdef HAVE_PROSPERO
+  _gum_prospero_module_enumerate_symbols (GUM_NATIVE_MODULE (module)->path,
+      func, user_data);
+  return;
+#endif
 
   elf_module = _gum_native_module_get_elf_module (GUM_NATIVE_MODULE (module));
   if (elf_module == NULL)
@@ -418,13 +446,39 @@ gum_emit_range_if_module_name_matches (const GumRangeDetails * details,
                                        gpointer user_data)
 {
   GumEnumerateRangesContext * ctx = user_data;
+  const gchar * range_path, * module_path;
 
   if (details->file == NULL)
     return TRUE;
-  if (strcmp (details->file->path, ctx->module->path) != 0)
-    return TRUE;
 
-  return ctx->func (details, ctx->user_data);
+  range_path = details->file->path;
+  module_path = ctx->module->path;
+
+  if (strcmp (range_path, module_path) == 0)
+    return ctx->func (details, ctx->user_data);
+
+#ifdef HAVE_ANDROID
+  /*
+   * Android APK-embedded library handling:
+   * When android:extractNativeLibs="false", libraries are loaded directly
+   * from the APK. /proc/maps shows paths like:
+   *   /data/app/.../base.apk!/lib/arm64-v8a/libfoo.so
+   *
+   * The module's stored path (from soinfo::get_realpath()) may differ.
+   * Use address-based matching as a fallback.
+   */
+  if (gum_path_indicates_apk_library (range_path) ||
+      gum_path_indicates_apk_library (module_path))
+  {
+    if (GUM_MEMORY_RANGE_INCLUDES (&ctx->module->range,
+          details->range->base_address))
+    {
+      return ctx->func (details, ctx->user_data);
+    }
+  }
+#endif
+
+  return TRUE;
 }
 
 static void
@@ -434,6 +488,12 @@ gum_native_module_enumerate_sections (GumModule * module,
 {
   GumElfModule * elf_module;
   GumEnumerateSectionsContext ctx;
+
+#ifdef HAVE_PROSPERO
+  _gum_prospero_module_enumerate_sections (GUM_NATIVE_MODULE (module)->path,
+      func, user_data);
+  return;
+#endif
 
   elf_module = _gum_native_module_get_elf_module (GUM_NATIVE_MODULE (module));
   if (elf_module == NULL)
@@ -479,26 +539,155 @@ gum_native_module_find_export_by_name (GumModule * module,
                                        const gchar * symbol_name)
 {
   GumNativeModule * self;
-  gpointer handle;
+  GumAddress address;
 
   self = GUM_NATIVE_MODULE (module);
 
 #ifdef HAVE_ANDROID
+  if (gum_android_get_linker_flavor () == GUM_ANDROID_LINKER_NATIVE)
   {
-    GumAddress addr;
+    if (gum_android_try_resolve_magic_export (self->path, symbol_name,
+        &address))
+    {
+      return address;
+    }
 
-    if (gum_android_get_linker_flavor () == GUM_ANDROID_LINKER_NATIVE &&
-        gum_android_try_resolve_magic_export (self->path, symbol_name, &addr))
-      return addr;
+    return gum_native_module_find_export_in_dynamic_symbols (self,
+        symbol_name);
   }
 #endif
 
-  handle = _gum_native_module_get_handle (self);
-  printf("mod handle %p\n", handle);
-  if (handle == NULL)
+  if (!gum_native_module_try_dlsym (self, symbol_name, &address))
+  {
+    if (_gum_module_registry_query_liveness (module) ==
+        GUM_MODULE_LIVENESS_UNLOADED)
+    {
+      return 0;
+    }
+
+    return gum_find_export_by_name_in_table (module, symbol_name);
+  }
+
+  if (address != 0 && !GUM_MEMORY_RANGE_INCLUDES (&self->range, address) &&
+      !gum_native_module_defines_symbol (self, symbol_name))
+  {
+    return 0;
+  }
+
+  return address;
+}
+
+#ifdef HAVE_ANDROID
+
+static GumAddress
+gum_native_module_find_export_in_dynamic_symbols (GumNativeModule * self,
+                                                  const gchar * symbol_name)
+{
+  GumElfModule * elf_module;
+  GumElfSymbolDetails details;
+  GumAddress address;
+
+  elf_module = _gum_native_module_get_elf_module (self);
+  if (elf_module == NULL)
     return 0;
 
-  return gum_dlsym (handle, symbol_name);
+  if (!gum_elf_module_find_dynamic_symbol_by_name (elf_module, symbol_name,
+      &details))
+  {
+    return 0;
+  }
+
+  if (details.type != GUM_ELF_SYMBOL_GNU_IFUNC &&
+      details.type != GUM_ELF_SYMBOL_TLS)
+  {
+    return details.address;
+  }
+
+  if (!gum_native_module_try_dlsym (self, symbol_name, &address))
+    return 0;
+
+  return address;
+}
+
+#endif
+
+static gboolean
+gum_native_module_try_dlsym (GumNativeModule * self,
+                             const gchar * symbol_name,
+                             GumAddress * address)
+{
+  gpointer handle;
+
+  handle = gum_native_module_open_handle (self);
+  if (handle == NULL)
+    return FALSE;
+
+  *address = gum_dlsym (handle, symbol_name);
+
+  gum_native_module_close_handle (self, handle);
+
+  return TRUE;
+}
+
+static gpointer
+gum_native_module_open_handle (GumNativeModule * self)
+{
+  if (self->create_handle == NULL)
+    return NULL;
+
+  return self->create_handle (self, self->create_handle_data);
+}
+
+static void
+gum_native_module_close_handle (GumNativeModule * self,
+                                gpointer handle)
+{
+  if (self->destroy_handle != NULL)
+    self->destroy_handle (handle);
+}
+
+static GumAddress
+gum_find_export_by_name_in_table (GumModule * module,
+                                  const gchar * symbol_name)
+{
+  GumFindExportByNameContext ctx;
+
+  ctx.name = symbol_name;
+  ctx.address = 0;
+
+  gum_module_enumerate_exports (module, gum_try_resolve_export_by_name, &ctx);
+
+  return ctx.address;
+}
+
+static gboolean
+gum_try_resolve_export_by_name (const GumExportDetails * details,
+                                gpointer user_data)
+{
+  GumFindExportByNameContext * ctx = user_data;
+
+  if (strcmp (details->name, ctx->name) == 0)
+  {
+    ctx->address = details->address;
+    return FALSE;
+  }
+
+  return TRUE;
+}
+
+static gboolean
+gum_native_module_defines_symbol (GumNativeModule * self,
+                                  const gchar * symbol_name)
+{
+  GumElfModule * elf_module;
+  GumElfSymbolDetails details;
+
+  elf_module = _gum_native_module_get_elf_module (self);
+  if (elf_module == NULL)
+    return FALSE;
+
+  return gum_elf_module_find_dynamic_symbol_by_name (elf_module, symbol_name,
+      &details);
 }
 
 GumAddress
@@ -522,3 +711,13 @@ gum_dlsym (gpointer module_handle,
   return GUM_ADDRESS (dlsym (module_handle, symbol_name));
 #endif
 }
+
+#ifdef HAVE_ANDROID
+
+static gboolean
+gum_path_indicates_apk_library (const gchar * path)
+{
+  return strstr (path, ".apk!") != NULL;
+}
+
+#endif

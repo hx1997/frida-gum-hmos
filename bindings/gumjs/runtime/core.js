@@ -161,11 +161,11 @@ Object.defineProperties(Kernel, {
 Object.defineProperties(Memory, {
   alloc: {
     enumerable: true,
-    value: function (size, { near, maxDistance } = {}) {
+    value: function (size, { near, maxDistance, protection } = {}) {
       if (near !== undefined && maxDistance === undefined)
         throw new Error('missing maxDistance option');
 
-      return Memory._alloc(size, near ?? NULL, maxDistance ?? 0);
+      return Memory._alloc(size, protection ?? "rw", near ?? NULL, maxDistance ?? 0);
     }
   },
   dup: {
@@ -245,8 +245,8 @@ Object.defineProperties(moduleProto, {
   toJSON: {
     enumerable: true,
     value() {
-      const {name, base, size, path} = this;
-      return {name, base, size, path};
+      const {name, version, base, size, path} = this;
+      return {name, version, base, size, path};
     }
   },
 });
@@ -257,7 +257,7 @@ Object.defineProperties(ModuleMap.prototype, {
     value: function (address) {
       const details = this.find(address);
       if (details === null)
-        throw new Error('unable to find module containing ' + address);
+        throw new Error(`unable to find module containing ${address}`);
       return details;
     }
   },
@@ -266,7 +266,7 @@ Object.defineProperties(ModuleMap.prototype, {
     value: function (address) {
       const name = this.findName(address);
       if (name === null)
-        throw new Error('unable to find module containing ' + address);
+        throw new Error(`unable to find module containing ${address}`);
       return name;
     }
   },
@@ -275,7 +275,7 @@ Object.defineProperties(ModuleMap.prototype, {
     value: function (address) {
       const path = this.findPath(address);
       if (path === null)
-        throw new Error('unable to find module containing ' + address);
+        throw new Error(`unable to find module containing ${address}`);
       return path;
     }
   },
@@ -284,6 +284,15 @@ Object.defineProperties(ModuleMap.prototype, {
 makeEnumerateRanges(Process);
 
 Object.defineProperties(Process, {
+  getThreadById: {
+    enumerable: true,
+    value: function (id) {
+      const thread = Process.findThreadById(id);
+      if (thread === null)
+        throw new Error(`unable to find thread with id ${id}`);
+      return thread;
+    }
+  },
   runOnThread: {
     enumerable: true,
     value: function (threadId, callback) {
@@ -303,7 +312,7 @@ Object.defineProperties(Process, {
     value: function (address) {
       const module = Process.findModuleByAddress(address);
       if (module === null)
-        throw new Error('unable to find module containing ' + address);
+        throw new Error(`unable to find module containing ${address}`);
       return module;
     }
   },
@@ -312,7 +321,7 @@ Object.defineProperties(Process, {
     value: function (name) {
       const module = Process.findModuleByName(name);
       if (module === null)
-        throw new Error("unable to find module '" + name + "'");
+        throw new Error(`unable to find module '${name}'`);
       return module;
     }
   },
@@ -321,7 +330,16 @@ Object.defineProperties(Process, {
     value: function (address) {
       const range = Process.findRangeByAddress(address);
       if (range === null)
-        throw new Error('unable to find range containing ' + address);
+        throw new Error(`unable to find range containing ${address}`);
+      return range;
+    }
+  },
+  getFunctionRange: {
+    enumerable: true,
+    value: function (address) {
+      const range = Process.findFunctionRange(address);
+      if (range === null)
+        throw new Error(`unable to find function containing ${address}`);
       return range;
     }
   },
@@ -345,33 +363,35 @@ Object.defineProperties(Thread, {
   },
 });
 
-if (globalThis.Interceptor !== undefined) {
+if ('Interceptor' in globalThis) {
+  const getCodeTarget = spec => spec.target ?? spec;
+
   Object.defineProperties(Interceptor, {
     attach: {
       enumerable: true,
       value: function (target, callbacks, data) {
-        Memory._checkCodePointer(target);
+        Memory._checkCodePointer(getCodeTarget(target));
         return Interceptor._attach(target, callbacks, data);
       }
     },
     replace: {
       enumerable: true,
       value: function (target, replacement, data) {
-        Memory._checkCodePointer(target);
+        Memory._checkCodePointer(getCodeTarget(target));
         Interceptor._replace(target, replacement, data);
       }
     },
     replaceFast: {
       enumerable: true,
       value: function (target, replacement) {
-        Memory._checkCodePointer(target);
+        Memory._checkCodePointer(getCodeTarget(target));
         return Interceptor._replaceFast(target, replacement);
       }
     },
   });
 }
 
-if (globalThis.Stalker !== undefined) {
+if ('Stalker' in globalThis) {
   const stalkerEventType = {
     call: 1,
     ret: 2,
@@ -379,6 +399,78 @@ if (globalThis.Stalker !== undefined) {
     block: 8,
     compile: 16,
   };
+  const stalkerUserDataUse = {
+    embedded: 0,
+    indirect: 1,
+  };
+
+  function encodeCalloutData(value) {
+    const pointers = [];
+    const text = JSON.stringify(pack(value));
+    return [text, pointers];
+
+    function pack(value) {
+      switch (typeof value) {
+        case 'boolean':
+        case 'string':
+          return value;
+        case 'number':
+          if (Number.isFinite(value))
+            return value;
+          break;
+        case 'object':
+          if (value === null)
+            return value;
+          if (value instanceof NativePointer) {
+            pointers.push(value);
+            return ['p', pointers.length - 1];
+          }
+          if (Array.isArray(value))
+            return ['a', value.map(pack)];
+          if (isPlainObject(value))
+            return ['o', Object.entries(value).map(([k, v]) => [k, pack(v)])];
+          break;
+      }
+
+      throw new Error(`callout data cannot be cached: ${describe(value)} is not a JSON value or NativePointer; ` +
+          'call iterator.markUncacheable() first to pass it as is');
+    }
+  }
+
+  function decodeCalloutData(text, pointers) {
+    return unpack(JSON.parse(text));
+
+    function unpack(value) {
+      if (!Array.isArray(value))
+        return value;
+
+      const [kind, details] = value;
+      switch (kind) {
+        case 'p':
+          return pointers[details];
+        case 'a':
+          return details.map(unpack);
+        default:
+          return Object.fromEntries(details.map(([k, v]) => [k, unpack(v)]));
+      }
+    }
+  }
+
+  function isPlainObject(value) {
+    const proto = Object.getPrototypeOf(value);
+    return proto === Object.prototype || proto === null;
+  }
+
+  function describe(value) {
+    switch (typeof value) {
+      case 'function':
+        return 'a function';
+      case 'object':
+        return value.constructor?.name ?? 'an object';
+      default:
+        return String(value);
+    }
+  }
 
   Object.defineProperties(Stalker, {
     exclude: {
@@ -413,10 +505,57 @@ if (globalThis.Stalker !== undefined) {
           onCallSummary = null,
           onEvent = NULL,
           data = NULL,
+          exclude = [],
+          cache = null,
         } = options;
 
         if (events === null || typeof events !== 'object')
           throw new Error('events must be an object');
+
+        let cacheKey = null;
+        let cacheRegions = [];
+        let cacheUserDataUse = stalkerUserDataUse.embedded;
+        let cacheRestore = NULL;
+        let cacheCallouts = [];
+        if (cache !== null) {
+          const {
+            key,
+            regions = [],
+            userData = 'embedded',
+            restore = NULL,
+            callouts = {},
+          } = cache;
+
+          if (typeof key !== 'string')
+            throw new Error('cache key must be a string');
+
+          cacheUserDataUse = stalkerUserDataUse[userData];
+          if (cacheUserDataUse === undefined)
+            throw new Error(`unknown user data use: ${userData}`);
+
+          if (callouts === null || typeof callouts !== 'object')
+            throw new Error('cache callouts must be an object');
+          const calloutNames = Object.keys(callouts).sort();
+
+          if (typeof transform === 'function') {
+            cacheKey = JSON.stringify(
+                ['js', Script.runtime, key, calloutNames]);
+            cacheCallouts = calloutNames.map(name => {
+              const callout = callouts[name];
+              if (typeof callout !== 'function')
+                throw new Error(`cache callout ${name} must be a function`);
+              return callout;
+            });
+          } else {
+            if (calloutNames.length !== 0)
+              throw new Error('cache callouts require a JavaScript transform');
+
+            cacheKey = key;
+          }
+
+          cacheRegions = regions;
+          cacheRestore = restore;
+        }
 
         if (!data.isNull() && (onReceive !== null || onCallSummary !== null))
           throw new Error('onEvent precludes passing onReceive/onCallSummary');
@@ -433,7 +572,8 @@ if (globalThis.Stalker !== undefined) {
           return enabled ? (result | value) : result;
         }, 0);
 
-        Stalker._follow(threadId, transform, eventMask, onReceive, onCallSummary, onEvent, data);
+        Stalker._follow(threadId, transform, eventMask, onReceive, onCallSummary, onEvent, data, exclude, cacheKey,
+            cacheRegions, cacheUserDataUse, cacheRestore, cacheCallouts, encodeCalloutData, decodeCalloutData);
       }
     },
     parse: {
@@ -458,202 +598,206 @@ Object.defineProperty(Instruction, 'parse', {
   }
 });
 
-const _closeIOStream = IOStream.prototype._close;
-IOStream.prototype.close = function () {
-  const stream = this;
-  return new Promise(function (resolve, reject) {
-    _closeIOStream.call(stream, function (error, success) {
-      if (error === null)
-        resolve(success);
-      else
-        reject(error);
-    });
-  });
-};
-
-const _closeInput = InputStream.prototype._close;
-InputStream.prototype.close = function () {
-  const stream = this;
-  return new Promise(function (resolve, reject) {
-    _closeInput.call(stream, function (error, success) {
-      if (error === null)
-        resolve(success);
-      else
-        reject(error);
-    });
-  });
-};
-
-const _read = InputStream.prototype._read;
-InputStream.prototype.read = function (size) {
-  const stream = this;
-  return new Promise(function (resolve, reject) {
-    _read.call(stream, size, function (error, data) {
-      if (error === null)
-        resolve(data);
-      else
-        reject(error);
-    });
-  });
-};
-
-const _readAll = InputStream.prototype._readAll;
-InputStream.prototype.readAll = function (size) {
-  const stream = this;
-  return new Promise(function (resolve, reject) {
-    _readAll.call(stream, size, function (error, data) {
-      if (error === null) {
-        resolve(data);
-      } else {
-        error.partialData = data;
-        reject(error);
-      }
-    });
-  });
-};
-
-const _closeOutput = OutputStream.prototype._close;
-OutputStream.prototype.close = function () {
-  const stream = this;
-  return new Promise(function (resolve, reject) {
-    _closeOutput.call(stream, function (error, success) {
-      if (error === null)
-        resolve(success);
-      else
-        reject(error);
-    });
-  });
-};
-
-const _write = OutputStream.prototype._write;
-OutputStream.prototype.write = function (data) {
-  const stream = this;
-  return new Promise(function (resolve, reject) {
-    _write.call(stream, data, function (error, size) {
-      if (error === null)
-        resolve(size);
-      else
-        reject(error);
-    });
-  });
-};
-
-const _writeAll = OutputStream.prototype._writeAll;
-OutputStream.prototype.writeAll = function (data) {
-  const stream = this;
-  return new Promise(function (resolve, reject) {
-    _writeAll.call(stream, data, function (error, size) {
-      if (error === null) {
-        resolve(size);
-      } else {
-        error.partialSize = size;
-        reject(error);
-      }
-    });
-  });
-};
-
-const _writeMemoryRegion = OutputStream.prototype._writeMemoryRegion;
-OutputStream.prototype.writeMemoryRegion = function (address, length) {
-  const stream = this;
-  return new Promise(function (resolve, reject) {
-    _writeMemoryRegion.call(stream, address, length, function (error, size) {
-      if (error === null) {
-        resolve(size);
-      } else {
-        error.partialSize = size;
-        reject(error);
-      }
-    });
-  });
-};
-
-const _closeListener = SocketListener.prototype._close;
-SocketListener.prototype.close = function () {
-  const listener = this;
-  return new Promise(function (resolve) {
-    _closeListener.call(listener, resolve);
-  });
-};
-
-const _accept = SocketListener.prototype._accept;
-SocketListener.prototype.accept = function () {
-  const listener = this;
-  return new Promise(function (resolve, reject) {
-    _accept.call(listener, function (error, connection) {
-      if (error === null)
-        resolve(connection);
-      else
-        reject(error);
-    });
-  });
-};
-
-const _setNoDelay = SocketConnection.prototype._setNoDelay;
-SocketConnection.prototype.setNoDelay = function (noDelay = true) {
-  const connection = this;
-  return new Promise(function (resolve, reject) {
-    _setNoDelay.call(connection, noDelay, function (error, success) {
-      if (error === null)
-        resolve(success);
-      else
-        reject(error);
-    });
-  });
-};
-
-Object.defineProperties(Socket, {
-  listen: {
-    enumerable: true,
-    value: function (options = {}) {
-      return new Promise(function (resolve, reject) {
-        const {
-          family = null,
-
-          host = null,
-          port = 0,
-
-          type = null,
-          path = null,
-
-          backlog = 10,
-        } = options;
-
-        Socket._listen(family, host, port, type, path, backlog, function (error, listener) {
-          if (error === null)
-            resolve(listener);
-          else
-            reject(error);
-        });
+if ('IOStream' in globalThis) {
+  const _closeIOStream = IOStream.prototype._close;
+  IOStream.prototype.close = function () {
+    const stream = this;
+    return new Promise(function (resolve, reject) {
+      _closeIOStream.call(stream, function (error, success) {
+        if (error === null)
+          resolve(success);
+        else
+          reject(error);
       });
-    },
-  },
-  connect: {
-    enumerable: true,
-    value: function (options) {
-      return new Promise(function (resolve, reject) {
-        const {
-          family = null,
+    });
+  };
 
-          host = 'localhost',
-          port = 0,
-
-          type = null,
-          path = null,
-
-          tls = false,
-        } = options;
-
-        Socket._connect(family, host, port, type, path, tls, function (error, connection) {
-          if (error === null)
-            resolve(connection);
-          else
-            reject(error);
-        });
+  const _closeInput = InputStream.prototype._close;
+  InputStream.prototype.close = function () {
+    const stream = this;
+    return new Promise(function (resolve, reject) {
+      _closeInput.call(stream, function (error, success) {
+        if (error === null)
+          resolve(success);
+        else
+          reject(error);
       });
+    });
+  };
+
+  const _read = InputStream.prototype._read;
+  InputStream.prototype.read = function (size) {
+    const stream = this;
+    return new Promise(function (resolve, reject) {
+      _read.call(stream, size, function (error, data) {
+        if (error === null)
+          resolve(data);
+        else
+          reject(error);
+      });
+    });
+  };
+
+  const _readAll = InputStream.prototype._readAll;
+  InputStream.prototype.readAll = function (size) {
+    const stream = this;
+    return new Promise(function (resolve, reject) {
+      _readAll.call(stream, size, function (error, data) {
+        if (error === null) {
+          resolve(data);
+        } else {
+          error.partialData = data;
+          reject(error);
+        }
+      });
+    });
+  };
+
+  const _closeOutput = OutputStream.prototype._close;
+  OutputStream.prototype.close = function () {
+    const stream = this;
+    return new Promise(function (resolve, reject) {
+      _closeOutput.call(stream, function (error, success) {
+        if (error === null)
+          resolve(success);
+        else
+          reject(error);
+      });
+    });
+  };
+
+  const _write = OutputStream.prototype._write;
+  OutputStream.prototype.write = function (data) {
+    const stream = this;
+    return new Promise(function (resolve, reject) {
+      _write.call(stream, data, function (error, size) {
+        if (error === null)
+          resolve(size);
+        else
+          reject(error);
+      });
+    });
+  };
+
+  const _writeAll = OutputStream.prototype._writeAll;
+  OutputStream.prototype.writeAll = function (data) {
+    const stream = this;
+    return new Promise(function (resolve, reject) {
+      _writeAll.call(stream, data, function (error, size) {
+        if (error === null) {
+          resolve(size);
+        } else {
+          error.partialSize = size;
+          reject(error);
+        }
+      });
+    });
+  };
+
+  const _writeMemoryRegion = OutputStream.prototype._writeMemoryRegion;
+  OutputStream.prototype.writeMemoryRegion = function (address, length) {
+    const stream = this;
+    return new Promise(function (resolve, reject) {
+      _writeMemoryRegion.call(stream, address, length, function (error, size) {
+        if (error === null) {
+          resolve(size);
+        } else {
+          error.partialSize = size;
+          reject(error);
+        }
+      });
+    });
+  };
+}
+
+if ('SocketListener' in globalThis) {
+  const _closeListener = SocketListener.prototype._close;
+  SocketListener.prototype.close = function () {
+    const listener = this;
+    return new Promise(function (resolve) {
+      _closeListener.call(listener, resolve);
+    });
+  };
+
+  const _accept = SocketListener.prototype._accept;
+  SocketListener.prototype.accept = function () {
+    const listener = this;
+    return new Promise(function (resolve, reject) {
+      _accept.call(listener, function (error, connection) {
+        if (error === null)
+          resolve(connection);
+        else
+          reject(error);
+      });
+    });
+  };
+
+  const _setNoDelay = SocketConnection.prototype._setNoDelay;
+  SocketConnection.prototype.setNoDelay = function (noDelay = true) {
+    const connection = this;
+    return new Promise(function (resolve, reject) {
+      _setNoDelay.call(connection, noDelay, function (error, success) {
+        if (error === null)
+          resolve(success);
+        else
+          reject(error);
+      });
+    });
+  };
+
+  Object.defineProperties(Socket, {
+    listen: {
+      enumerable: true,
+      value: function (options = {}) {
+        return new Promise(function (resolve, reject) {
+          const {
+            family = null,
+
+            host = null,
+            port = 0,
+
+            type = null,
+            path = null,
+
+            backlog = 10,
+          } = options;
+
+          Socket._listen(family, host, port, type, path, backlog, function (error, listener) {
+            if (error === null)
+              resolve(listener);
+            else
+              reject(error);
+          });
+        });
+      },
     },
-  },
-});
+    connect: {
+      enumerable: true,
+      value: function (options) {
+        return new Promise(function (resolve, reject) {
+          const {
+            family = null,
+
+            host = 'localhost',
+            port = 0,
+
+            type = null,
+            path = null,
+
+            tls = false,
+          } = options;
+
+          Socket._connect(family, host, port, type, path, tls, function (error, connection) {
+            if (error === null)
+              resolve(connection);
+            else
+              reject(error);
+          });
+        });
+      },
+    },
+  });
+}
 
 SourceMap.prototype.resolve = function (generatedPosition) {
   const generatedColumn = generatedPosition.column;
@@ -668,7 +812,7 @@ SourceMap.prototype.resolve = function (generatedPosition) {
   return {source, line, column, name};
 };
 
-if (globalThis.SqliteDatabase !== undefined) {
+if ('SqliteDatabase' in globalThis) {
   const sqliteOpenFlags = {
     readonly: 1,
     readwrite: 2,

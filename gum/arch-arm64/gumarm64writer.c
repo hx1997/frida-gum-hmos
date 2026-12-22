@@ -1,15 +1,17 @@
 /*
- * Copyright (C) 2014-2023 Ole André Vadla Ravnås <oleavr@nowsecure.com>
+ * Copyright (C) 2014-2026 Ole André Vadla Ravnås <oleavr@nowsecure.com>
  * Copyright (C) 2017 Antonio Ken Iannillo <ak.iannillo@gmail.com>
  * Copyright (C) 2019 Jon Wilson <jonwilson@zepler.net>
- * Copyright (C) 2023 Håvard Sørbø <havard@hsorbo.no>
+ * Copyright (C) 2023-2026 Håvard Sørbø <havard@hsorbo.no>
  * Copyright (C) 2023 Fabian Freyer <fabian.freyer@physik.tu-berlin.de>
+ * Copyright (C) 2026 inforcqb <fanjiawei080615@qq.com>
  *
  * Licence: wxWindows Library Licence, Version 3.1
  */
 
 #include "gumarm64writer.h"
 
+#include "gumarm64writer-priv.h"
 #include "gumlibc.h"
 #include "gummemory.h"
 #include "gumprocess.h"
@@ -50,6 +52,7 @@ struct _GumArm64LiteralRef
   guint32 * insn;
   gint64 val;
   GumArm64LiteralWidth width;
+  GumArm64ReferenceKind kind;
 };
 
 enum _GumArm64LiteralWidth
@@ -140,6 +143,8 @@ static gboolean gum_arm64_writer_put_cbx_op_reg_imm (GumArm64Writer * self,
     guint8 op, arm64_reg reg, GumAddress target);
 static gboolean gum_arm64_writer_put_tbx_op_reg_imm_imm (GumArm64Writer * self,
     guint8 op, arm64_reg reg, guint bit, GumAddress target);
+static gboolean gum_arm64_writer_put_ldr_reg_literal (GumArm64Writer * self,
+    arm64_reg reg, guint64 val, GumArm64ReferenceKind kind);
 static gboolean gum_arm64_writer_put_ldr_reg_pcrel (GumArm64Writer * self,
     const GumArm64RegInfo * ri, GumAddress src_address);
 static void gum_arm64_writer_put_load_store_pair (GumArm64Writer * self,
@@ -153,6 +158,13 @@ static GumAddress gum_arm64_writer_strip (GumArm64Writer * self,
 static gboolean gum_arm64_writer_try_commit_label_refs (GumArm64Writer * self);
 static void gum_arm64_writer_maybe_commit_literals (GumArm64Writer * self);
 static void gum_arm64_writer_commit_literals (GumArm64Writer * self);
+static void gum_arm64_writer_link_literal (GumArm64Writer * self,
+    const GumArm64LiteralRef * r, GumAddress slot_pc,
+    gboolean pool_is_external);
+static void gum_arm64_writer_log_reference_here (GumArm64Writer * self,
+    GumArm64ReferenceKind kind, GumAddress target);
+static void gum_arm64_writer_log_reference (GumArm64Writer * self,
+    GumArm64ReferenceKind kind, GumAddress pc, GumAddress target);
 
 static void gum_arm64_writer_describe_reg (GumArm64Writer * self,
     arm64_reg reg, GumArm64RegInfo * ri);
@@ -221,6 +233,11 @@ gum_arm64_writer_init (GumArm64Writer * writer,
   writer->label_defs = NULL;
   writer->label_refs.data = NULL;
   writer->literal_refs.data = NULL;
+
+  writer->reference_log = NULL;
+  writer->call_addressing = GUM_ARM64_ADDRESSING_RELATIVE;
+  writer->literal_pool = NULL;
+  writer->literal_pool_pc = 0;
 
   gum_arm64_writer_reset (writer, code_address);
 }
@@ -323,6 +340,41 @@ error:
   }
 }
 
+guint
+_gum_arm64_writer_count_pending_literals (GumArm64Writer * self)
+{
+  if (!gum_arm64_writer_has_literal_refs (self))
+    return 0;
+
+  return self->literal_refs.length;
+}
+
+void
+_gum_arm64_writer_log_pending_literals (GumArm64Writer * self,
+                                        guint start,
+                                        GumMetalArray * log)
+{
+  guint i;
+
+  if (!gum_arm64_writer_has_literal_refs (self))
+    return;
+
+  for (i = start; i < self->literal_refs.length; i++)
+  {
+    const GumArm64LiteralRef * r =
+        gum_metal_array_element_at (&self->literal_refs, i);
+    GumArm64Reference * reference;
+
+    if (r->width != GUM_LITERAL_64BIT)
+      continue;
+
+    reference = gum_metal_array_append (log);
+    reference->kind = r->kind;
+    reference->pc = self->pc - ((guint8 *) self->code - (guint8 *) r->insn);
+    reference->target = r->val;
+  }
+}
+
 gboolean
 gum_arm64_writer_put_label (GumArm64Writer * self,
                             gconstpointer id)
@@ -357,7 +409,8 @@ gum_arm64_writer_add_label_reference_here (GumArm64Writer * self,
 static void
 gum_arm64_writer_add_literal_reference_here (GumArm64Writer * self,
                                              guint64 val,
-                                             GumArm64LiteralWidth width)
+                                             GumArm64LiteralWidth width,
+                                             GumArm64ReferenceKind kind)
 {
   GumArm64LiteralRef * r;
 
@@ -368,6 +421,7 @@ gum_arm64_writer_add_literal_reference_here (GumArm64Writer * self,
   r->insn = self->code;
   r->val = val;
   r->width = width;
+  r->kind = kind;
 
   if (self->earliest_literal_insn == NULL)
     self->earliest_literal_insn = r->insn;
@@ -385,7 +439,8 @@ gum_arm64_writer_put_call_address_with_arguments (GumArm64Writer * self,
   gum_arm64_writer_put_argument_list_setup_va (self, n_args, args);
   va_end (args);
 
-  if (gum_arm64_writer_can_branch_directly_between (self, self->pc, func))
+  if (self->call_addressing == GUM_ARM64_ADDRESSING_RELATIVE &&
+      gum_arm64_writer_can_branch_directly_between (self, self->pc, func))
   {
     gum_arm64_writer_put_bl_imm (self, func);
   }
@@ -408,7 +463,8 @@ gum_arm64_writer_put_call_address_with_arguments_array (
 {
   gum_arm64_writer_put_argument_list_setup (self, n_args, args);
 
-  if (gum_arm64_writer_can_branch_directly_between (self, self->pc, func))
+  if (self->call_addressing == GUM_ARM64_ADDRESSING_RELATIVE &&
+      gum_arm64_writer_can_branch_directly_between (self, self->pc, func))
   {
     gum_arm64_writer_put_bl_imm (self, func);
   }
@@ -558,6 +614,8 @@ gum_arm64_writer_put_b_imm (GumArm64Writer * self,
   if (!GUM_IS_WITHIN_INT28_RANGE (distance) || distance % 4 != 0)
     return FALSE;
 
+  gum_arm64_writer_log_reference_here (self, GUM_ARM64_REFERENCE_PC_RELATIVE,
+      gum_arm64_writer_strip (self, address));
   gum_arm64_writer_put_instruction (self,
       0x14000000 | ((distance / 4) & GUM_INT26_MASK));
 
@@ -591,6 +649,8 @@ gum_arm64_writer_put_bl_imm (GumArm64Writer * self,
   if (!GUM_IS_WITHIN_INT28_RANGE (distance) || distance % 4 != 0)
     return FALSE;
 
+  gum_arm64_writer_log_reference_here (self, GUM_ARM64_REFERENCE_PC_RELATIVE,
+      gum_arm64_writer_strip (self, address));
   gum_arm64_writer_put_instruction (self,
       0x94000000 | ((distance / 4) & GUM_INT26_MASK));
 
@@ -618,6 +678,35 @@ gum_arm64_writer_put_br_reg_no_auth (GumArm64Writer * self,
                                      arm64_reg reg)
 {
   return gum_arm64_writer_put_br_reg_with_extra (self, reg, 0);
+}
+
+/*
+ * Jump to the address held by the given register, by whichever means gets us
+ * there. BR traps on a BTI-guarded target that has no landing pad waiting for
+ * us -- the middle of a function we've hooked, say -- whereas RET performs the
+ * same jump and is exempt from the check.
+ *
+ * Where pointer authentication is available we are on arm64e, which doesn't
+ * guard pages this way, so we stick with BR.
+ */
+gboolean
+gum_arm64_writer_put_jmp_reg (GumArm64Writer * self,
+                              arm64_reg reg)
+{
+  if (self->ptrauth_support == GUM_PTRAUTH_SUPPORTED)
+    return gum_arm64_writer_put_br_reg (self, reg);
+
+  return gum_arm64_writer_put_ret_reg (self, reg);
+}
+
+gboolean
+gum_arm64_writer_put_jmp_reg_no_auth (GumArm64Writer * self,
+                                      arm64_reg reg)
+{
+  if (self->ptrauth_support == GUM_PTRAUTH_SUPPORTED)
+    return gum_arm64_writer_put_br_reg_no_auth (self, reg);
+
+  return gum_arm64_writer_put_ret_reg (self, reg);
 }
 
 static gboolean
@@ -742,6 +831,9 @@ gum_arm64_writer_put_cbx_op_reg_imm (GumArm64Writer * self,
     imm19 = distance / 4;
     if (distance % 4 != 0 || !GUM_IS_WITHIN_INT19_RANGE (imm19))
       return FALSE;
+
+    gum_arm64_writer_log_reference_here (self,
+        GUM_ARM64_REFERENCE_PC_RELATIVE, target);
   }
   else
   {
@@ -817,6 +909,9 @@ gum_arm64_writer_put_tbx_op_reg_imm_imm (GumArm64Writer * self,
     imm14 = distance / 4;
     if (distance % 4 != 0 || !GUM_IS_WITHIN_INT14_RANGE (imm14))
       return FALSE;
+
+    gum_arm64_writer_log_reference_here (self,
+        GUM_ARM64_REFERENCE_PC_RELATIVE, target);
   }
   else
   {
@@ -967,7 +1062,8 @@ gum_arm64_writer_put_ldr_reg_address (GumArm64Writer * self,
                                       arm64_reg reg,
                                       GumAddress address)
 {
-  return gum_arm64_writer_put_ldr_reg_u64 (self, reg, (guint64) address);
+  return gum_arm64_writer_put_ldr_reg_literal (self, reg, (guint64) address,
+      GUM_ARM64_REFERENCE_ADDRESS_LITERAL);
 }
 
 gboolean
@@ -985,7 +1081,8 @@ gum_arm64_writer_put_ldr_reg_u32 (GumArm64Writer * self,
   if (ri.width != 32)
     return FALSE;
 
-  gum_arm64_writer_add_literal_reference_here (self, val, GUM_LITERAL_32BIT);
+  gum_arm64_writer_add_literal_reference_here (self, val, GUM_LITERAL_32BIT,
+      GUM_ARM64_REFERENCE_INTEGER_LITERAL);
   gum_arm64_writer_put_ldr_reg_pcrel (self, &ri, 0);
 
   return TRUE;
@@ -995,6 +1092,16 @@ gboolean
 gum_arm64_writer_put_ldr_reg_u64 (GumArm64Writer * self,
                                   arm64_reg reg,
                                   guint64 val)
+{
+  return gum_arm64_writer_put_ldr_reg_literal (self, reg, val,
+      GUM_ARM64_REFERENCE_INTEGER_LITERAL);
+}
+
+static gboolean
+gum_arm64_writer_put_ldr_reg_literal (GumArm64Writer * self,
+                                      arm64_reg reg,
+                                      guint64 val,
+                                      GumArm64ReferenceKind kind)
 {
   GumArm64RegInfo ri;
 
@@ -1006,7 +1113,8 @@ gum_arm64_writer_put_ldr_reg_u64 (GumArm64Writer * self,
   if (ri.width != 64)
     return FALSE;
 
-  gum_arm64_writer_add_literal_reference_here (self, val, GUM_LITERAL_64BIT);
+  gum_arm64_writer_add_literal_reference_here (self, val, GUM_LITERAL_64BIT,
+      kind);
   gum_arm64_writer_put_ldr_reg_pcrel (self, &ri, 0);
 
   return TRUE;
@@ -1072,6 +1180,8 @@ gum_arm64_writer_put_ldr_reg_value (GumArm64Writer * self,
   *insn = GUINT32_TO_LE (GUINT32_FROM_LE (*insn) |
       (((distance / 4) & GUM_INT19_MASK) << 5));
 
+  gum_arm64_writer_log_reference_here (self,
+      GUM_ARM64_REFERENCE_ADDRESS_LITERAL, value);
   *((guint64 *) self->code) = GUINT64_TO_LE (value);
   self->code += 2;
   self->pc += 8;
@@ -1090,6 +1200,9 @@ gum_arm64_writer_put_ldr_reg_pcrel (GumArm64Writer * self,
     imm19 = distance / 4;
     if (distance % 4 != 0 || !GUM_IS_WITHIN_INT19_RANGE (imm19))
       return FALSE;
+
+    gum_arm64_writer_log_reference_here (self,
+        GUM_ARM64_REFERENCE_PC_RELATIVE, src_address);
   }
   else
   {
@@ -1205,6 +1318,52 @@ gum_arm64_writer_put_ldr_reg_reg_offset_mode (GumArm64Writer * self,
 }
 
 gboolean
+gum_arm64_writer_put_ldur_reg_reg_offset (GumArm64Writer * self,
+                                          arm64_reg dst_reg,
+                                          arm64_reg src_reg,
+                                          gssize src_offset)
+{
+  GumArm64RegInfo rd, rs;
+  guint32 size, v, opc;
+
+  gum_arm64_writer_describe_reg (self, dst_reg, &rd);
+  gum_arm64_writer_describe_reg (self, src_reg, &rs);
+
+  opc = 1;
+  if (rd.is_integer)
+  {
+    size = (rd.width == 64) ? 3 : 2;
+    v = 0;
+  }
+  else
+  {
+    if (rd.width == 128)
+    {
+      size = 0;
+      opc |= 2;
+    }
+    else
+    {
+      size = (rd.width == 64) ? 3 : 2;
+    }
+    v = 1;
+  }
+
+  if (rs.width != 64)
+    return FALSE;
+
+  if (src_offset < -256 || src_offset > 255)
+    return FALSE;
+
+  gum_arm64_writer_put_instruction (self, 0x38000000 |
+      (size << 30) | (v << 26) | (opc << 22) |
+      (((guint32) src_offset) & 0x1ff) << 12 |
+      (rs.index << 5) | rd.index);
+
+  return TRUE;
+}
+
+gboolean
 gum_arm64_writer_put_ldrsw_reg_reg_offset (GumArm64Writer * self,
                                            arm64_reg dst_reg,
                                            arm64_reg src_reg,
@@ -1264,6 +1423,8 @@ gum_arm64_writer_put_adrp_reg_address (GumArm64Writer * self,
   imm_hi = (distance.u & G_GUINT64_CONSTANT (0x1ffffc)) >> 2;
   imm_lo = (distance.u & G_GUINT64_CONSTANT (0x3));
 
+  gum_arm64_writer_log_reference_here (self, GUM_ARM64_REFERENCE_PC_RELATIVE,
+      gum_arm64_writer_strip (self, address));
   gum_arm64_writer_put_instruction (self, 0x90000000 |
       (imm_lo << 29) | (imm_hi << 5) | ri.index);
 
@@ -1447,6 +1608,30 @@ gum_arm64_writer_put_mov_reg_reg (GumArm64Writer * self,
   return TRUE;
 }
 
+gboolean
+gum_arm64_writer_put_movk_reg_imm (GumArm64Writer * self,
+                                   arm64_reg reg,
+                                   guint16 imm,
+                                   guint shift)
+{
+  GumArm64RegInfo ri;
+  guint hw;
+
+  gum_arm64_writer_describe_reg (self, reg, &ri);
+
+  if (shift % 16 != 0 || shift > 48)
+    return FALSE;
+
+  hw = shift / 16;
+  if (ri.width == 32 && hw > 1)
+    return FALSE;
+
+  gum_arm64_writer_put_instruction (self,
+      ri.sf | 0x72800000 | (hw << 21) | (imm << 5) | ri.index);
+
+  return TRUE;
+}
+
 void
 gum_arm64_writer_put_mov_reg_nzcv (GumArm64Writer * self,
                                    arm64_reg reg)
@@ -1625,6 +1810,31 @@ gum_arm64_writer_put_eor_reg_reg_reg (GumArm64Writer * self,
 }
 
 gboolean
+gum_arm64_writer_put_eor_reg_reg_imm (GumArm64Writer * self,
+                                      arm64_reg dst_reg,
+                                      arm64_reg left_reg,
+                                      guint64 right_value)
+{
+  GumArm64RegInfo rd, rl;
+  guint right_value_encoded;
+
+  gum_arm64_writer_describe_reg (self, dst_reg, &rd);
+  gum_arm64_writer_describe_reg (self, left_reg, &rl);
+
+  if (rd.width != rl.width)
+    return FALSE;
+
+  if (!gum_arm64_try_encode_logical_immediate (right_value, rd.width,
+      &right_value_encoded))
+    return FALSE;
+
+  gum_arm64_writer_put_instruction (self, rd.sf | 0x52000000 | rd.index |
+      (rl.index << 5) | (right_value_encoded << 10));
+
+  return TRUE;
+}
+
+gboolean
 gum_arm64_writer_put_ubfm (GumArm64Writer * self,
                            arm64_reg dst_reg,
                            arm64_reg src_reg,
@@ -1745,10 +1955,63 @@ gum_arm64_writer_put_xpaci_reg (GumArm64Writer * self,
   return TRUE;
 }
 
+gboolean
+gum_arm64_writer_put_paciza_reg (GumArm64Writer * self,
+                                 arm64_reg reg)
+{
+  GumArm64RegInfo ri;
+
+  gum_arm64_writer_describe_reg (self, reg, &ri);
+
+  if (ri.width != 64)
+    return FALSE;
+
+  gum_arm64_writer_put_instruction (self, 0xdac123e0 | ri.index);
+
+  return TRUE;
+}
+
+gboolean
+gum_arm64_writer_put_pacia_reg_reg (GumArm64Writer * self,
+                                    arm64_reg dst_reg,
+                                    arm64_reg mod_reg)
+{
+  GumArm64RegInfo rd, rm;
+
+  gum_arm64_writer_describe_reg (self, dst_reg, &rd);
+  gum_arm64_writer_describe_reg (self, mod_reg, &rm);
+
+  if (rd.width != 64 || rm.width != 64)
+    return FALSE;
+
+  gum_arm64_writer_put_instruction (self,
+      0xdac10000 | rd.index | (rm.index << 5));
+
+  return TRUE;
+}
+
+void
+gum_arm64_writer_put_svc_imm (GumArm64Writer * self,
+                              guint16 imm)
+{
+  gum_arm64_writer_put_instruction (self, 0xd4000001 | (imm << 5));
+}
+
 void
 gum_arm64_writer_put_nop (GumArm64Writer * self)
 {
   gum_arm64_writer_put_instruction (self, 0xd503201f);
+}
+
+/*
+ * Emit a landing pad for the code we're about to generate, so that indirect
+ * branches may reach it on a BTI-guarded page. We accept both jumps and calls,
+ * as our entries are reached in both ways.
+ */
+void
+gum_arm64_writer_put_bti (GumArm64Writer * self)
+{
+  gum_arm64_writer_put_instruction (self, 0xd50324df);
 }
 
 void
@@ -1876,8 +2139,15 @@ gum_arm64_writer_strip (GumArm64Writer * self,
   if (self->ptrauth_support != GUM_PTRAUTH_SUPPORTED)
     return value;
 
-  if (self->target_os == GUM_OS_MACOS || self->target_os == GUM_OS_IOS)
-    return value & G_GUINT64_CONSTANT (0x7fffffffff);
+  switch (self->target_os)
+  {
+    case GUM_OS_MACOS:
+    case GUM_OS_IOS:
+    case GUM_OS_XROS:
+      return value & G_GUINT64_CONSTANT (0x7fffffffff);
+    default:
+      break;
+  }
 
   return value;
 }
@@ -1950,7 +2220,7 @@ gum_arm64_writer_maybe_commit_literals (GumArm64Writer * self)
   gsize space_used;
   gconstpointer after_literals = self->code;
 
-  if (self->earliest_literal_insn == NULL)
+  if (self->earliest_literal_insn == NULL || self->literal_pool != NULL)
     return;
 
   space_used = (self->code - self->earliest_literal_insn) * sizeof (guint32);
@@ -1969,7 +2239,9 @@ static void
 gum_arm64_writer_commit_literals (GumArm64Writer * self)
 {
   guint num_refs, ref_index;
+  gboolean pool_is_external;
   gpointer first_slot, last_slot;
+  GumAddress first_slot_pc;
   GumArm64DataEndian data_endian;
 
   if (!gum_arm64_writer_has_literal_refs (self))
@@ -1979,7 +2251,18 @@ gum_arm64_writer_commit_literals (GumArm64Writer * self)
   if (num_refs == 0)
     return;
 
-  first_slot = self->code;
+  pool_is_external = self->literal_pool != NULL;
+  if (pool_is_external)
+  {
+    first_slot = GUM_ALIGN_POINTER (gpointer, self->literal_pool, 8);
+    first_slot_pc = self->literal_pool_pc +
+        ((guint8 *) first_slot - (guint8 *) self->literal_pool);
+  }
+  else
+  {
+    first_slot = self->code;
+    first_slot_pc = self->pc;
+  }
   last_slot = first_slot;
 
   data_endian = self->data_endian;
@@ -1987,8 +2270,7 @@ gum_arm64_writer_commit_literals (GumArm64Writer * self)
   for (ref_index = 0; ref_index != num_refs; ref_index++)
   {
     GumArm64LiteralRef * r;
-    gint64 literal, * slot, distance;
-    guint32 insn;
+    gint64 literal, * slot;
 
     r = gum_metal_array_element_at (&self->literal_refs, ref_index);
 
@@ -2014,20 +2296,14 @@ gum_arm64_writer_commit_literals (GumArm64Writer * self)
       last_slot = slot + 1;
     }
 
-    distance = (gint64) GPOINTER_TO_SIZE (slot) -
-        (gint64) GPOINTER_TO_SIZE (r->insn);
-
-    insn = GUINT32_FROM_LE (*r->insn);
-    insn |= ((distance / 4) & GUM_INT19_MASK) << 5;
-    *r->insn = GUINT32_TO_LE (insn);
+    gum_arm64_writer_link_literal (self, r, first_slot_pc +
+        ((guint8 *) slot - (guint8 *) first_slot), pool_is_external);
   }
 
   for (ref_index = 0; ref_index != num_refs; ref_index++)
   {
     GumArm64LiteralRef * r;
     gint32 literal, * slot;
-    gint64 distance;
-    guint32 insn;
 
     r = gum_metal_array_element_at (&self->literal_refs, ref_index);
 
@@ -2053,18 +2329,75 @@ gum_arm64_writer_commit_literals (GumArm64Writer * self)
       last_slot = slot + 1;
     }
 
-    distance = (gint64) GPOINTER_TO_SIZE (slot) -
-        (gint64) GPOINTER_TO_SIZE (r->insn);
-
-    insn = GUINT32_FROM_LE (*r->insn);
-    insn |= ((distance / 4) & GUM_INT19_MASK) << 5;
-    *r->insn = GUINT32_TO_LE (insn);
+    gum_arm64_writer_link_literal (self, r, first_slot_pc +
+        ((guint8 *) slot - (guint8 *) first_slot), pool_is_external);
   }
 
-  self->code = (guint32 *) last_slot;
-  self->pc += (guint8 *) last_slot - (guint8 *) first_slot;
+  if (pool_is_external)
+  {
+    self->literal_pool = last_slot;
+    self->literal_pool_pc = first_slot_pc +
+        ((guint8 *) last_slot - (guint8 *) first_slot);
+  }
+  else
+  {
+    self->code = (guint32 *) last_slot;
+    self->pc += (guint8 *) last_slot - (guint8 *) first_slot;
+  }
 
   gum_metal_array_remove_all (&self->literal_refs);
+}
+
+static void
+gum_arm64_writer_link_literal (GumArm64Writer * self,
+                               const GumArm64LiteralRef * r,
+                               GumAddress slot_pc,
+                               gboolean pool_is_external)
+{
+  GumAddress insn_pc;
+  gint64 distance;
+  guint32 insn;
+
+  insn_pc = self->pc - ((guint8 *) self->code - (guint8 *) r->insn);
+  distance = (gint64) slot_pc - (gint64) insn_pc;
+
+  insn = GUINT32_FROM_LE (*r->insn);
+  insn |= ((distance / 4) & GUM_INT19_MASK) << 5;
+  *r->insn = GUINT32_TO_LE (insn);
+
+  if (pool_is_external)
+  {
+    gum_arm64_writer_log_reference (self, GUM_ARM64_REFERENCE_PC_RELATIVE,
+        insn_pc, slot_pc);
+  }
+
+  if (r->width == GUM_LITERAL_64BIT)
+    gum_arm64_writer_log_reference (self, r->kind, slot_pc, r->val);
+}
+
+static void
+gum_arm64_writer_log_reference_here (GumArm64Writer * self,
+                                     GumArm64ReferenceKind kind,
+                                     GumAddress target)
+{
+  gum_arm64_writer_log_reference (self, kind, self->pc, target);
+}
+
+static void
+gum_arm64_writer_log_reference (GumArm64Writer * self,
+                                GumArm64ReferenceKind kind,
+                                GumAddress pc,
+                                GumAddress target)
+{
+  GumArm64Reference * reference;
+
+  if (self->reference_log == NULL)
+    return;
+
+  reference = gum_metal_array_append (self->reference_log);
+  reference->kind = kind;
+  reference->pc = pc;
+  reference->target = target;
 }
 
 static void

@@ -1,0 +1,8 @@
+[wrap-git]
+url = https://github.com/frida-forks/cfabric.git
+revision = a97cd7f40a1c5e2818ffef1e11af9e2e402c6dfc
+depth = 1
+
+[provide]
+dependency_names = libcfabric
+

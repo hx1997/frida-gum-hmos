@@ -1,5 +1,5 @@
 /*
- * Copyright (C) 2008-2024 Ole André Vadla Ravnås <oleavr@nowsecure.com>
+ * Copyright (C) 2008-2026 Ole André Vadla Ravnås <oleavr@nowsecure.com>
  *
  * Licence: wxWindows Library Licence, Version 3.1
  */
@@ -12,6 +12,9 @@
 #include <errno.h>
 #include <unistd.h>
 #include <sys/mman.h>
+#ifdef HAVE_PROSPERO
+# include <ps5/kernel.h>
+#endif
 
 #ifdef __OHOS__
 # include <errno.h>
@@ -71,66 +74,14 @@ _gum_memory_backend_query_page_size (void)
 }
 
 gpointer
-gum_try_alloc_n_pages (guint n_pages,
-                       GumPageProtection prot)
-{
-  return gum_try_alloc_n_pages_near (n_pages, prot, NULL);
-}
-
-gpointer
-gum_try_alloc_n_pages_near (guint n_pages,
-                            GumPageProtection prot,
-                            const GumAddressSpec * spec)
-{
-  guint8 * base;
-  gsize page_size, size;
-
-  page_size = gum_query_page_size ();
-  size = (1 + n_pages) * page_size;
-
-  base = gum_memory_allocate_near (spec, size, page_size, prot);
-  if (base == NULL)
-    return NULL;
-
-  if ((prot & GUM_PAGE_WRITE) == 0)
-    gum_mprotect (base, page_size, GUM_PAGE_RW);
-
-  *((gsize *) base) = size;
-
-  gum_mprotect (base, page_size, GUM_PAGE_READ);
-
-  return base + page_size;
-}
-
-void
-gum_query_page_allocation_range (gconstpointer mem,
-                                 guint size,
-                                 GumMemoryRange * range)
-{
-  gsize page_size = gum_query_page_size ();
-
-  range->base_address = GUM_ADDRESS (mem - page_size);
-  range->size = size + page_size;
-}
-
-void
-gum_free_pages (gpointer mem)
-{
-  guint8 * start;
-  gsize size;
-
-  start = mem - gum_query_page_size ();
-  size = *((gsize *) start);
-
-  gum_memory_release (start, size);
-}
-
-gpointer
 gum_memory_allocate (gpointer address,
                      gsize size,
                      gsize alignment,
                      GumPageProtection prot)
 {
+  if (_gum_memory_is_allocation_hooked (prot))
+    return _gum_memory_allocate_via_hooks (NULL, size, alignment, prot);
+
   return gum_memory_allocate_internal (address, size, alignment, prot, 0);
 }
 
@@ -184,6 +135,10 @@ gum_memory_allocate_near (const GumAddressSpec * spec,
 {
   gpointer suggested_base, received_base;
   GumAllocNearContext ctx;
+
+  if (_gum_memory_is_allocation_hooked (prot))
+    return _gum_memory_allocate_via_hooks (spec, size, alignment,
+        prot);
 
   suggested_base = (spec != NULL) ? spec->near_address : NULL;
 
@@ -318,6 +273,16 @@ gum_allocate_page_aligned (gpointer address,
   }
 #endif
 
+#ifdef HAVE_PROSPERO
+  if (result == MAP_FAILED && (prot & PROT_EXEC) != 0)
+  {
+    result = mmap (address, size, prot & ~PROT_EXEC, base_flags | region_flags,
+        -1, 0);
+    if (result != MAP_FAILED)
+      kernel_mprotect (getpid (), GPOINTER_TO_SIZE (result), size, prot);
+  }
+#endif
+
 #if defined (HAVE_FREEBSD) && GLIB_SIZEOF_VOID_P == 8
   if (result == MAP_FAILED && (region_flags & MAP_32BIT) != 0)
   {
@@ -328,6 +293,13 @@ gum_allocate_page_aligned (gpointer address,
 #endif
 
   return (result != MAP_FAILED) ? result : NULL;
+}
+
+gpointer
+gum_memory_allocate_bookkeeping (gsize size,
+                                 gsize alignment)
+{
+  return gum_memory_allocate (NULL, size, alignment, GUM_PAGE_RW);
 }
 
 gboolean

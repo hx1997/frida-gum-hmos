@@ -1,7 +1,8 @@
 /*
- * Copyright (C) 2008-2025 Ole André Vadla Ravnås <oleavr@nowsecure.com>
+ * Copyright (C) 2008-2026 Ole André Vadla Ravnås <oleavr@nowsecure.com>
  * Copyright (C) 2008 Christian Berentsen <jc.berentsen@gmail.com>
  * Copyright (C) 2024 Yannis Juglaret <yjuglaret@mozilla.com>
+ * Copyright (C) 2026 Sam Sun <samsun@nvidia.com>
  *
  * Licence: wxWindows Library Licence, Version 3.1
  */
@@ -12,11 +13,13 @@
 #include "guminterceptor.h"
 
 #include "gumcodeallocator.h"
+#include "gummemory.h"
 #include "gumspinlock.h"
 #include "gumtls.h"
 
 typedef struct _GumInterceptorBackend GumInterceptorBackend;
 typedef guint8 GumInterceptorType;
+typedef guint GumInstrumentationError;
 typedef struct _GumFunctionContext GumFunctionContext;
 typedef union _GumFunctionContextBackendData GumFunctionContextBackendData;
 
@@ -26,11 +29,22 @@ enum _GumInterceptorType
   GUM_INTERCEPTOR_TYPE_FAST    = 1
 };
 
+enum _GumInstrumentationError
+{
+  GUM_INSTRUMENTATION_ERROR_NONE,
+  GUM_INSTRUMENTATION_ERROR_INVALID_INSTRUCTION,
+  GUM_INSTRUMENTATION_ERROR_WRONG_SIGNATURE,
+  GUM_INSTRUMENTATION_ERROR_POLICY_VIOLATION,
+  GUM_INSTRUMENTATION_ERROR_WRONG_TYPE,
+};
+
 union _GumFunctionContextBackendData
 {
-  gchar storage[2 * GLIB_SIZEOF_VOID_P];
-  gpointer p[2];
+  gchar storage[4 * GLIB_SIZEOF_VOID_P];
+  gpointer p[4];
 };
+
+#define GUM_INTERCEPTOR_MAX_REDIRECT_SIZE 128
 
 struct _GumFunctionContext
 {
@@ -50,8 +64,9 @@ struct _GumFunctionContext
   volatile gint trampoline_usage_counter;
 
   gpointer on_enter_trampoline;
-  guint8 overwritten_prologue[32];
+  guint8 * overwritten_prologue;
   guint overwritten_prologue_len;
+  guint8 * redirect_code;
 
   gpointer on_invoke_trampoline;
 
@@ -62,6 +77,13 @@ struct _GumFunctionContext
   gpointer replacement_function;
   gpointer replacement_data;
 
+  gint scratch_register;
+  GumInterceptorScenario scenario;
+  GumRelocationPolicy relocation_policy;
+  GumWriteRedirectFunc write_redirect;
+  gpointer write_redirect_data;
+  guint redirect_space_hint;
+
   GumFunctionContextBackendData backend_data;
 
   GumInterceptor * interceptor;
@@ -69,6 +91,14 @@ struct _GumFunctionContext
 
 G_GNUC_INTERNAL void _gum_interceptor_init (void);
 G_GNUC_INTERNAL void _gum_interceptor_deinit (void);
+
+G_GNUC_INTERNAL void _gum_interceptor_retain_unwind_broker (
+    GumInterceptor * self);
+G_GNUC_INTERNAL void _gum_interceptor_release_unwind_broker (
+    GumInterceptor * self);
+
+G_GNUC_INTERNAL void _gum_interceptor_forget_all_hooks_in_range (
+    const GumMemoryRange * range);
 
 G_GNUC_INTERNAL gboolean _gum_function_context_begin_invocation (
     GumFunctionContext * function_ctx, GumCpuContext * cpu_context,
@@ -84,7 +114,8 @@ G_GNUC_INTERNAL void _gum_interceptor_backend_destroy (
 G_GNUC_INTERNAL gboolean _gum_interceptor_backend_claim_grafted_trampoline (
     GumInterceptorBackend * self, GumFunctionContext * ctx);
 G_GNUC_INTERNAL gboolean _gum_interceptor_backend_create_trampoline (
-    GumInterceptorBackend * self, GumFunctionContext * ctx);
+    GumInterceptorBackend * self, GumFunctionContext * ctx, gboolean overwrite,
+    GumInstrumentationError * error);
 G_GNUC_INTERNAL void _gum_interceptor_backend_destroy_trampoline (
     GumInterceptorBackend * self, GumFunctionContext * ctx);
 G_GNUC_INTERNAL void _gum_interceptor_backend_activate_trampoline (

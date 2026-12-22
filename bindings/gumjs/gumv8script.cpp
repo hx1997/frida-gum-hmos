@@ -1,7 +1,8 @@
 /*
- * Copyright (C) 2010-2025 Ole André Vadla Ravnås <oleavr@nowsecure.com>
+ * Copyright (C) 2010-2026 Ole André Vadla Ravnås <oleavr@nowsecure.com>
  * Copyright (C) 2013 Karl Trygve Kalleberg <karltk@boblycat.org>
  * Copyright (C) 2024 Håvard Sørbø <havard@hsorbo.no>
+ * Copyright (C) 2026 Thanos Petsas <thanpetsas@gmail.com>
  *
  * Licence: wxWindows Library Licence, Version 3.1
  */
@@ -9,6 +10,7 @@
 #include "gumv8script.h"
 
 #include "gumscripttask.h"
+#include "gumsourcemap.h"
 #include "gumv8script-priv.h"
 #include "gumv8script-runtime.h"
 #include "gumv8value.h"
@@ -181,6 +183,8 @@ static void gum_v8_script_complete_unload_task (GumV8Script * self,
 static void gum_v8_script_try_unload (GumV8Script * self);
 static void gum_v8_script_once_unloaded (GumV8Script * self,
     GumUnloadNotifyFunc func, gpointer data, GDestroyNotify data_destroy);
+static void gum_v8_script_interrupt (GumScript * script);
+static void gum_v8_script_terminate (GumScript * script);
 
 static void gum_v8_script_set_message_handler (GumScript * script,
     GumScriptMessageHandler handler, gpointer data,
@@ -253,6 +257,7 @@ G_DEFINE_TYPE_EXTENDED (GumV8Script,
                             gum_v8_script_iface_init))
 
 static guint gum_v8_script_signals[LAST_SIGNAL] = { 0, };
+static gsize gum_v8_last_isolate_serial = 0;
 
 static void
 gum_v8_script_class_init (GumV8ScriptClass * klass)
@@ -308,6 +313,8 @@ gum_v8_script_iface_init (gpointer g_iface,
   iface->unload = gum_v8_script_unload;
   iface->unload_finish = gum_v8_script_unload_finish;
   iface->unload_sync = gum_v8_script_unload_sync;
+  iface->interrupt = gum_v8_script_interrupt;
+  iface->terminate = gum_v8_script_terminate;
 
   iface->set_message_handler = gum_v8_script_set_message_handler;
   iface->post = gum_v8_script_post;
@@ -354,6 +361,8 @@ gum_v8_script_constructed (GObject * object)
   isolate->SetMicrotasksPolicy (MicrotasksPolicy::kExplicit);
   isolate->SetHostImportModuleDynamicallyCallback (gum_import_module);
   self->isolate = isolate;
+  self->isolate_serial =
+      (gsize) g_atomic_pointer_add (&gum_v8_last_isolate_serial, 1) + 1;
 
   {
     Locker locker (isolate);
@@ -376,6 +385,7 @@ gum_v8_script_dispose (GObject * object)
 
   gum_v8_script_set_message_handler (script, NULL, NULL, NULL);
 
+  g_rec_mutex_lock (&self->interrupt_mutex);
   if (self->state == GUM_SCRIPT_STATE_LOADED)
   {
     /* dispose() will be triggered again at the end of unload() */
@@ -427,6 +437,7 @@ gum_v8_script_dispose (GObject * object)
     g_clear_pointer (&self->main_context, g_main_context_unref);
     g_clear_pointer (&self->backend, g_object_unref);
   }
+  g_rec_mutex_unlock (&self->interrupt_mutex);
 
   G_OBJECT_CLASS (gum_v8_script_parent_class)->dispose (object);
 }
@@ -435,6 +446,8 @@ static void
 gum_v8_script_finalize (GObject * object)
 {
   auto self = GUM_V8_SCRIPT (object);
+
+  g_rec_mutex_clear (&self->interrupt_mutex);
 
   g_cond_clear (&self->inspector_cond);
   g_mutex_clear (&self->inspector_mutex);
@@ -547,26 +560,31 @@ gum_v8_script_create_context (GumV8Script * self,
         &self->core, global_templ);
     _gum_v8_file_init (&self->file, &self->core, global_templ);
     _gum_v8_checksum_init (&self->checksum, &self->core, global_templ);
+#ifndef G_OS_NONE
     _gum_v8_stream_init (&self->stream, &self->core, global_templ);
     _gum_v8_socket_init (&self->socket, &self->core, global_templ);
+#endif
 #ifdef HAVE_SQLITE
     _gum_v8_database_init (&self->database, &self->core, global_templ);
 #endif
     _gum_v8_interceptor_init (&self->interceptor, &self->core,
-        global_templ);
+        &self->code_writer, global_templ);
     _gum_v8_api_resolver_init (&self->api_resolver, &self->core, global_templ);
     _gum_v8_symbol_init (&self->symbol, &self->core, global_templ);
     _gum_v8_cmodule_init (&self->cmodule, &self->core, global_templ);
     _gum_v8_instruction_init (&self->instruction, &self->core, global_templ);
+    _gum_v8_control_flow_graph_init (&self->control_flow_graph,
+        &self->instruction, &self->core, global_templ);
     _gum_v8_code_writer_init (&self->code_writer, &self->core, global_templ);
     _gum_v8_code_relocator_init (&self->code_relocator, &self->code_writer,
         &self->instruction, &self->core, global_templ);
     _gum_v8_stalker_init (&self->stalker, &self->code_writer,
-        &self->instruction, &self->core, global_templ);
+        &self->instruction, &self->cmodule, &self->core, global_templ);
     _gum_v8_cloak_init (&self->cloak, &self->core, global_templ);
     _gum_v8_sampler_init (&self->sampler, &self->core, global_templ);
     _gum_v8_profiler_init (&self->profiler, &self->sampler, &self->interceptor,
         &self->core, global_templ);
+    _gum_v8_api_init (&self->api, &self->core, global_templ);
 
     Local<Context> context (Context::New (isolate, NULL, global_templ));
     {
@@ -586,8 +604,10 @@ gum_v8_script_create_context (GumV8Script * self,
     _gum_v8_process_realize (&self->process);
     _gum_v8_file_realize (&self->file);
     _gum_v8_checksum_realize (&self->checksum);
+#ifndef G_OS_NONE
     _gum_v8_stream_realize (&self->stream);
     _gum_v8_socket_realize (&self->socket);
+#endif
 #ifdef HAVE_SQLITE
     _gum_v8_database_realize (&self->database);
 #endif
@@ -596,12 +616,14 @@ gum_v8_script_create_context (GumV8Script * self,
     _gum_v8_symbol_realize (&self->symbol);
     _gum_v8_cmodule_realize (&self->cmodule);
     _gum_v8_instruction_realize (&self->instruction);
+    _gum_v8_control_flow_graph_realize (&self->control_flow_graph);
     _gum_v8_code_writer_realize (&self->code_writer);
     _gum_v8_code_relocator_realize (&self->code_relocator);
     _gum_v8_stalker_realize (&self->stalker);
     _gum_v8_cloak_realize (&self->cloak);
     _gum_v8_sampler_realize (&self->sampler);
     _gum_v8_profiler_realize (&self->profiler);
+    _gum_v8_api_realize (&self->api);
 
     self->program = gum_v8_script_compile (self, isolate, context, error);
   }
@@ -615,6 +637,10 @@ gum_v8_script_create_context (GumV8Script * self,
   g_free (self->source);
   self->source = NULL;
 
+  g_rec_mutex_init (&self->interrupt_mutex);
+  self->interrupt = GUM_INTERRUPT_NONE;
+  self->executing = FALSE;
+
   return TRUE;
 }
 
@@ -625,7 +651,8 @@ gum_v8_script_compile (GumV8Script * self,
                        GError ** error)
 {
   GumESProgram * program = gum_es_program_new ();
-  context->SetAlignedPointerInEmbedderData (0, program);
+  context->SetAlignedPointerInEmbedderData (0, program,
+      kEmbedderDataTypeTagDefault);
 
   const gchar * source = self->source;
   const gchar * package_marker = "📦\n";
@@ -740,11 +767,12 @@ gum_v8_script_compile (GumV8Script * self,
   }
   else
   {
-    program->global_filename = g_strconcat ("/", self->name, ".js", NULL);
+    program->global_filename = g_strconcat ("/", self->name, ".js",
+        (const gchar *) NULL);
 
     auto resource_name = String::NewFromUtf8 (isolate, program->global_filename)
         .ToLocalChecked ();
-    ScriptOrigin origin (isolate, resource_name);
+    ScriptOrigin origin (resource_name);
 
     auto source_str = String::NewFromUtf8 (isolate, source).ToLocalChecked ();
 
@@ -779,7 +807,8 @@ malformed_package:
   }
 propagate_error:
   {
-    context->SetAlignedPointerInEmbedderData (0, nullptr);
+    context->SetAlignedPointerInEmbedderData (0, nullptr,
+        kEmbedderDataTypeTagDefault);
     gum_es_program_free (program);
     program = NULL;
 
@@ -825,10 +854,10 @@ _gum_v8_script_load_module (GumV8Script * self,
   {
     g_hash_table_insert (program->es_assets, name_copy, asset);
 
-    gchar * source_map = gum_script_backend_extract_inline_source_map (source);
+    gchar * source_map = gum_source_map_try_extract_inline (source);
     if (source_map != NULL)
     {
-      gchar * map_name = g_strconcat (name, ".map", NULL);
+      gchar * map_name = g_strconcat (name, ".map", (const gchar *) NULL);
       auto asset = gum_es_asset_new (map_name, source_map, strlen (source_map),
           g_free);
       g_hash_table_insert (program->es_assets, map_name, asset);
@@ -848,7 +877,7 @@ _gum_v8_script_register_source_map (GumV8Script * self,
                                     const gchar * name,
                                     gchar * source_map)
 {
-  gchar * map_name = g_strconcat (name, ".map", NULL);
+  gchar * map_name = g_strconcat (name, ".map", (const gchar *) NULL);
   g_hash_table_insert (self->program->es_assets, map_name,
       gum_es_asset_new (map_name, source_map, strlen (source_map), g_free));
 }
@@ -863,10 +892,11 @@ gum_import_module (Local<Context> context,
   Local<Promise::Resolver> resolver =
       Promise::Resolver::New (context).ToLocalChecked ();
 
-  auto isolate = context->GetIsolate ();
+  auto isolate = Isolate::GetCurrent ();
   auto self = (GumV8Script *) isolate->GetData (0);
   auto program =
-      (GumESProgram *) context->GetAlignedPointerFromEmbedderData (0);
+      (GumESProgram *) context->GetAlignedPointerFromEmbedderData (0,
+          kEmbedderDataTypeTagDefault);
 
   String::Utf8Value specifier_str (isolate, specifier);
   String::Utf8Value resource_name_str (isolate, resource_name);
@@ -906,7 +936,8 @@ gum_import_module (Local<Context> context,
 
   auto evaluate_request = module->Evaluate (context)
       .ToLocalChecked ().As<Promise> ();
-  auto data = External::New (isolate, operation);
+  auto data = External::New (isolate, operation,
+      kExternalPointerTypeTagDefault);
   evaluate_request->Then (context,
       Function::New (context, gum_on_import_success,
         data, 1, ConstructorBehavior::kThrow).ToLocalChecked (),
@@ -920,7 +951,8 @@ gum_import_module (Local<Context> context,
 static void
 gum_on_import_success (const FunctionCallbackInfo<Value> & info)
 {
-  auto op = (GumImportOperation *) info.Data ().As<External> ()->Value ();
+  auto op = (GumImportOperation *) info.DataV2 ().As<External> ()->Value (
+      kExternalPointerTypeTagDefault);
   auto isolate = info.GetIsolate ();
   auto context = isolate->GetCurrentContext ();
 
@@ -934,7 +966,8 @@ gum_on_import_success (const FunctionCallbackInfo<Value> & info)
 static void
 gum_on_import_failure (const FunctionCallbackInfo<Value> & info)
 {
-  auto op = (GumImportOperation *) info.Data ().As<External> ()->Value ();
+  auto op = (GumImportOperation *) info.DataV2 ().As<External> ()->Value (
+      kExternalPointerTypeTagDefault);
   auto isolate = info.GetIsolate ();
   auto context = isolate->GetCurrentContext ();
 
@@ -959,9 +992,10 @@ gum_resolve_module (Local<Context> context,
                     Local<FixedArray> import_assertions,
                     Local<Module> referrer)
 {
-  auto isolate = context->GetIsolate ();
+  auto isolate = Isolate::GetCurrent ();
   auto program =
-      (GumESProgram *) context->GetAlignedPointerFromEmbedderData (0);
+      (GumESProgram *) context->GetAlignedPointerFromEmbedderData (0,
+          kEmbedderDataTypeTagDefault);
 
   auto referrer_module = (GumESAsset *) g_hash_table_lookup (
       program->es_modules, GINT_TO_POINTER (referrer->ScriptId ()));
@@ -1078,7 +1112,6 @@ gum_ensure_module_defined (Isolate * isolate,
   bool is_wasm = false;
   bool is_module = true;
   ScriptOrigin origin (
-      isolate,
       resource_name,
       resource_line_offset,
       resource_column_offset,
@@ -1139,6 +1172,7 @@ gum_v8_script_destroy_context (GumV8Script * self)
     _gum_v8_stalker_dispose (&self->stalker);
     _gum_v8_code_relocator_dispose (&self->code_relocator);
     _gum_v8_code_writer_dispose (&self->code_writer);
+    _gum_v8_control_flow_graph_dispose (&self->control_flow_graph);
     _gum_v8_instruction_dispose (&self->instruction);
     _gum_v8_cmodule_dispose (&self->cmodule);
     _gum_v8_symbol_dispose (&self->symbol);
@@ -1147,8 +1181,10 @@ gum_v8_script_destroy_context (GumV8Script * self)
 #ifdef HAVE_SQLITE
     _gum_v8_database_dispose (&self->database);
 #endif
+#ifndef G_OS_NONE
     _gum_v8_socket_dispose (&self->socket);
     _gum_v8_stream_dispose (&self->stream);
+#endif
     _gum_v8_checksum_dispose (&self->checksum);
     _gum_v8_file_dispose (&self->file);
     _gum_v8_process_dispose (&self->process);
@@ -1168,12 +1204,21 @@ gum_v8_script_destroy_context (GumV8Script * self)
   delete self->context;
   self->context = nullptr;
 
+  self->interrupt = GUM_INTERRUPT_NONE;
+  /*
+   * NOTE: interrupt_mutex is NOT cleared here. dispose() locks it after
+   * destroy_context runs (via unload), so it must remain valid until
+   * finalize().
+   */
+
+  _gum_v8_api_finalize (&self->api);
   _gum_v8_profiler_finalize (&self->profiler);
   _gum_v8_sampler_finalize (&self->sampler);
   _gum_v8_cloak_finalize (&self->cloak);
   _gum_v8_stalker_finalize (&self->stalker);
   _gum_v8_code_relocator_finalize (&self->code_relocator);
   _gum_v8_code_writer_finalize (&self->code_writer);
+  _gum_v8_control_flow_graph_finalize (&self->control_flow_graph);
   _gum_v8_instruction_finalize (&self->instruction);
   _gum_v8_cmodule_finalize (&self->cmodule);
   _gum_v8_symbol_finalize (&self->symbol);
@@ -1182,8 +1227,10 @@ gum_v8_script_destroy_context (GumV8Script * self)
 #ifdef HAVE_SQLITE
   _gum_v8_database_finalize (&self->database);
 #endif
+#ifndef G_OS_NONE
   _gum_v8_socket_finalize (&self->socket);
   _gum_v8_stream_finalize (&self->stream);
+#endif
   _gum_v8_checksum_finalize (&self->checksum);
   _gum_v8_file_finalize (&self->file);
   _gum_v8_process_finalize (&self->process);
@@ -1324,7 +1371,8 @@ gum_v8_script_execute_entrypoints (GumV8Script * self,
 
       load_request->Then (context,
           Function::New (context, gum_v8_script_on_entrypoints_executed,
-            External::New (isolate, g_object_ref (task)), 1,
+            External::New (isolate, g_object_ref (task),
+                kExternalPointerTypeTagDefault), 1,
             ConstructorBehavior::kThrow)
           .ToLocalChecked ())
           .ToLocalChecked ();
@@ -1339,7 +1387,12 @@ gum_v8_script_execute_entrypoints (GumV8Script * self,
         auto result = code->Run (context);
         _gum_v8_ignore_result (result);
 
-        if (trycatch.HasCaught ())
+        if (trycatch.HasTerminated ())
+        {
+          trycatch.Reset ();
+          _gum_v8_script_handle_termination (self);
+        }
+        else if (trycatch.HasCaught ())
         {
           auto exception = trycatch.Exception ();
           trycatch.Reset ();
@@ -1356,7 +1409,8 @@ gum_v8_script_execute_entrypoints (GumV8Script * self,
 static void
 gum_v8_script_on_entrypoints_executed (const FunctionCallbackInfo<Value> & info)
 {
-  auto task = (GumScriptTask *) info.Data ().As<External> ()->Value ();
+  auto task = (GumScriptTask *) info.DataV2 ().As<External> ()->Value (
+      kExternalPointerTypeTagDefault);
   auto self = (GumV8Script *)
       g_async_result_get_source_object (G_ASYNC_RESULT (task));
   auto core = &self->core;
@@ -1408,9 +1462,15 @@ gum_v8_script_complete_load_task (GumScriptTask * task)
     _gum_v8_core_unpin (&self->core);
   }
 
+  g_rec_mutex_lock (&self->interrupt_mutex);
   self->state = GUM_SCRIPT_STATE_LOADED;
+  gboolean terminating = self->interrupt == GUM_INTERRUPT_FOREVER;
+  g_rec_mutex_unlock (&self->interrupt_mutex);
 
   gum_script_task_return_pointer (task, NULL, NULL);
+
+  if (terminating)
+    gum_v8_script_unload (GUM_SCRIPT (self), NULL, NULL, NULL);
 
   g_object_unref (self);
 
@@ -1459,10 +1519,15 @@ gum_v8_script_do_unload (GumScriptTask * task,
                          gpointer task_data,
                          GCancellable * cancellable)
 {
+  g_rec_mutex_lock (&self->interrupt_mutex);
   if (self->state != GUM_SCRIPT_STATE_LOADED)
+  {
+    g_rec_mutex_unlock (&self->interrupt_mutex);
     goto invalid_operation;
-
+  }
   self->state = GUM_SCRIPT_STATE_UNLOADING;
+  g_rec_mutex_unlock (&self->interrupt_mutex);
+
   gum_v8_script_once_unloaded (self,
       (GumUnloadNotifyFunc) gum_v8_script_complete_unload_task,
       g_object_ref (task), g_object_unref);
@@ -1502,8 +1567,10 @@ gum_v8_script_try_unload (GumV8Script * self)
     _gum_v8_sampler_flush (&self->sampler);
     _gum_v8_stalker_flush (&self->stalker);
     _gum_v8_interceptor_flush (&self->interceptor);
+#ifndef G_OS_NONE
     _gum_v8_socket_flush (&self->socket);
     _gum_v8_stream_flush (&self->stream);
+#endif
     _gum_v8_process_flush (&self->process);
     success = _gum_v8_core_flush (&self->core, gum_v8_script_try_unload);
   }
@@ -1541,6 +1608,43 @@ gum_v8_script_once_unloaded (GumV8Script * self,
   callback->data_destroy = data_destroy;
 
   self->on_unload = g_slist_append (self->on_unload, callback);
+}
+
+static void
+gum_v8_script_interrupt (GumScript * script)
+{
+  auto self = GUM_V8_SCRIPT (script);
+  gboolean executing;
+
+  g_rec_mutex_lock (&self->interrupt_mutex);
+  executing = self->executing;
+  if (executing && self->interrupt == GUM_INTERRUPT_NONE)
+    self->interrupt = GUM_INTERRUPT_ONCE;
+  g_rec_mutex_unlock (&self->interrupt_mutex);
+
+  if (executing)
+    self->isolate->TerminateExecution ();
+}
+
+static void
+gum_v8_script_terminate (GumScript * script)
+{
+  auto self = GUM_V8_SCRIPT (script);
+
+  g_rec_mutex_lock (&self->interrupt_mutex);
+  self->interrupt = GUM_INTERRUPT_FOREVER;
+  if (self->state == GUM_SCRIPT_STATE_LOADED)
+    gum_v8_script_unload (script, NULL, NULL, NULL);
+  g_rec_mutex_unlock (&self->interrupt_mutex);
+
+  if (self->isolate != NULL)
+    self->isolate->TerminateExecution ();
+}
+
+void
+_gum_v8_script_handle_termination (GumV8Script * self)
+{
+  self->isolate->CancelTerminateExecution ();
 }
 
 static void
@@ -2050,7 +2154,8 @@ gum_es_program_new (void)
 
   for (auto cur = gumjs_runtime_modules; cur->name != NULL; cur++)
   {
-    auto name = g_strconcat ("/frida/runtime/", cur->name, NULL);
+    auto name = g_strconcat ("/frida/runtime/", cur->name,
+        (const gchar *) NULL);
     auto asset = gum_es_asset_new (name, cur->source_code,
         strlen (cur->source_code), NULL);
 
@@ -2118,7 +2223,7 @@ gum_es_program_load_runtime (GumESProgram * self,
   d->data = data;
   d->data_destroy = data_destroy;
 
-  auto data_val = External::New (isolate, d);
+  auto data_val = External::New (isolate, d, kExternalPointerTypeTagDefault);
 
   auto on_success = Function::New (context,
       gum_es_program_on_runtime_load_success, data_val, 1,
@@ -2131,13 +2236,15 @@ gum_es_program_load_runtime (GumESProgram * self,
 }
 
 static void
-gum_es_program_on_runtime_load_success (const FunctionCallbackInfo<Value> & info)
+gum_es_program_on_runtime_load_success (
+    const FunctionCallbackInfo<Value> & info)
 {
   gum_es_program_on_runtime_loaded (info, Null (info.GetIsolate ()));
 }
 
 static void
-gum_es_program_on_runtime_load_failure (const FunctionCallbackInfo<Value> & info)
+gum_es_program_on_runtime_load_failure (
+    const FunctionCallbackInfo<Value> & info)
 {
   gum_es_program_on_runtime_loaded (info, info[0]);
 }
@@ -2146,7 +2253,8 @@ static void
 gum_es_program_on_runtime_loaded (const FunctionCallbackInfo<Value> & info,
                                   Local<Value> error)
 {
-  auto d = (GumLoadRuntimeData *) info.Data ().As<External> ()->Value ();
+  auto d = (GumLoadRuntimeData *) info.DataV2 ().As<External> ()->Value (
+      kExternalPointerTypeTagDefault);
 
   d->func (error, d->data);
 

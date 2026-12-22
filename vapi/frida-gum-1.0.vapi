@@ -38,12 +38,10 @@ namespace Gum {
 	public void * memdup (void * mem, size_t byte_size);
 	public void free (void * mem);
 
-	public void * alloc_n_pages (uint n_pages, Gum.PageProtection prot);
-	public void * try_alloc_n_pages (uint n_pages, Gum.PageProtection prot);
-	public void * alloc_n_pages_near (uint n_pages, Gum.PageProtection prot, Gum.AddressSpec spec);
-	public void * try_alloc_n_pages_near (uint n_pages, Gum.PageProtection prot, Gum.AddressSpec spec);
-	public void query_page_allocation_range (void * mem, uint size, out Gum.MemoryRange range);
-	public void free_pages (void * mem);
+	public void * memory_allocate (void * address, size_t size, size_t alignment, Gum.PageProtection prot);
+	public void * memory_allocate_near (Gum.AddressSpec spec, size_t size, size_t alignment, Gum.PageProtection prot);
+	public bool memory_free (void * address, size_t size);
+	public bool memory_release (void * address, size_t size);
 
 	public errordomain Error {
 		FAILED,
@@ -84,6 +82,7 @@ namespace Gum {
 	}
 
 	public enum OS {
+		NONE,
 		WINDOWS,
 		MACOS,
 		LINUX,
@@ -149,13 +148,14 @@ namespace Gum {
 	public class Interceptor : GLib.Object {
 		public static Interceptor obtain ();
 
-		public Gum.AttachReturn attach (void * function_address, Gum.InvocationListener listener,
-			void * listener_function_data = null, Gum.AttachFlags flags = NONE);
+		public Gum.AttachReturn attach (void * target, Gum.InvocationListener listener,
+			Gum.AttachOptions? options = null);
 		public void detach (Gum.InvocationListener listener);
 
-		public Gum.ReplaceReturn replace (void * function_address, void * replacement_function, void * replacement_data = null,
-			out void * original_function = null);
-		public void revert (void * function_address);
+		public Gum.ReplaceReturn replace (void * function_address, void * replacement_function,
+			out void * original_function = null, Gum.ReplaceOptions? options = null);
+		public void revert (void * target);
+		public void set_default_options (Gum.InterceptorOptions options);
 
 		public void begin_transaction ();
 		public void end_transaction ();
@@ -173,6 +173,84 @@ namespace Gum {
 		public bool is_locked ();
 
 		public delegate void LockedFunc ();
+	}
+
+	[CCode (cprefix = "GUM_ATTACH_")]
+	public enum AttachReturn {
+		OK,
+		INVALID_INSTRUCTION,
+		WRONG_SIGNATURE,
+		ALREADY_ATTACHED,
+		POLICY_VIOLATION,
+		WRONG_TYPE,
+	}
+
+	[CCode (has_type_id = false)]
+	public struct AttachOptions {
+		public Gum.InterceptorOptions instrumentation;
+		public void * listener_function_data;
+		public Gum.InvocationIgnorability ignorability;
+	}
+
+	[CCode (cprefix = "GUM_INVOCATION_")]
+	public enum InvocationIgnorability {
+		IGNORABLE,
+		UNIGNORABLE,
+	}
+
+	[CCode (cprefix = "GUM_REPLACE_")]
+	public enum ReplaceReturn {
+		OK,
+		INVALID_INSTRUCTION,
+		WRONG_SIGNATURE,
+		ALREADY_REPLACED,
+		POLICY_VIOLATION,
+		WRONG_TYPE,
+	}
+
+	[CCode (has_type_id = false)]
+	public struct ReplaceOptions {
+		public Gum.InterceptorOptions instrumentation;
+		public void * replacement_data;
+	}
+
+	[CCode (has_type_id = false)]
+	public struct InterceptorOptions {
+		public int scratch_register;
+		public Gum.InterceptorScenario scenario;
+		public Gum.RelocationPolicy relocation_policy;
+		[CCode (delegate_target_cname = "write_redirect_data")]
+		public unowned Gum.WriteRedirectFunc? write_redirect;
+		public uint redirect_space_hint;
+	}
+
+	[CCode (has_type_id = false)]
+	public struct RedirectWriteDetails {
+		public void * writer;
+		public void * target;
+		public int scratch_register;
+		public uint capacity;
+	}
+
+	[CCode (cprefix = "GUM_REDIRECT_")]
+	public enum RedirectWriteResult {
+		WRITTEN,
+		DECLINED,
+	}
+
+	public delegate Gum.RedirectWriteResult WriteRedirectFunc (Gum.RedirectWriteDetails details);
+
+	[CCode (cprefix = "GUM_INTERCEPTOR_SCENARIO_")]
+	public enum InterceptorScenario {
+		ONLINE,
+		OFFLINE,
+	}
+
+	[CCode (cprefix = "GUM_RELOCATION_")]
+	public enum RelocationPolicy {
+		CHECKED,
+		UNCHECKED,
+		FORCED,
 	}
 
 	[CCode (type_cname = "GumInvocationListenerInterface")]
@@ -263,6 +341,10 @@ namespace Gum {
 		public int get_trust_threshold ();
 		public void set_trust_threshold (int trust_threshold);
 
+		public unowned string? get_cache_dir ();
+		public bool set_cache_dir (string? path) throws Gum.Error;
+		public bool check_cache_support () throws Gum.Error;
+
 		public void flush ();
 		public void stop ();
 		public bool garbage_collect ();
@@ -307,6 +389,7 @@ namespace Gum {
 		public Gum.ProcessId get_id ();
 		public Gum.ThreadId get_current_thread_id ();
 		public bool has_thread (Gum.ThreadId thread_id);
+		public Gum.ThreadDetails? find_thread_by_id (Gum.ThreadId thread_id, Gum.ThreadFlags flags = ALL);
 		public bool modify_thread (Gum.ThreadId thread_id, Gum.ModifyThreadFunc func, Gum.ModifyThreadFlags flags = NONE);
 		public void enumerate_threads (Gum.FoundThreadFunc func, Gum.ThreadFlags flags = ALL);
 		public unowned Module get_main_module ();
@@ -349,21 +432,22 @@ namespace Gum {
 
 	public interface Module : GLib.Object {
 		public string name { get; }
+		public string? version { get; }
 		public string path { get; }
 		public Gum.MemoryRange? range { get; }
 
 		public static Module load (string module_name) throws Gum.Error;
 
-		public abstract void ensure_initialized ();
-		public abstract void enumerate_imports (Gum.FoundImportFunc func);
-		public abstract void enumerate_exports (Gum.FoundExportFunc func);
-		public abstract void enumerate_symbols (Gum.FoundSymbolFunc func);
-		public abstract void enumerate_ranges (Gum.PageProtection prot, Gum.FoundRangeFunc func);
-		public abstract void enumerate_sections (Gum.FoundSectionFunc func);
-		public abstract void enumerate_dependencies (Gum.FoundDependencyFunc func);
-		public abstract Gum.Address find_export_by_name (string symbol_name);
+		public void ensure_initialized ();
+		public void enumerate_imports (Gum.FoundImportFunc func);
+		public void enumerate_exports (Gum.FoundExportFunc func);
+		public void enumerate_symbols (Gum.FoundSymbolFunc func);
+		public void enumerate_ranges (Gum.PageProtection prot, Gum.FoundRangeFunc func);
+		public void enumerate_sections (Gum.FoundSectionFunc func);
+		public void enumerate_dependencies (Gum.FoundDependencyFunc func);
+		public Gum.Address find_export_by_name (string symbol_name);
 		public static Gum.Address find_global_export_by_name (string symbol_name);
-		public abstract Gum.Address find_symbol_by_name (string symbol_name);
+		public Gum.Address find_symbol_by_name (string symbol_name);
 	}
 
 	public class ModuleMap : GLib.Object {
@@ -374,7 +458,80 @@ namespace Gum {
 		public void update ();
 	}
 
+	[CCode (type_cname = "GumModuleResolverInterface")]
+	public interface ModuleResolver : GLib.Object {
+		public abstract Gum.Module? find_module_by_name (string name);
+		public abstract Gum.Address find_dynamic_address (string symbol);
+		public virtual bool find_dynamic_symbol (string symbol, out Gum.DynamicSymbolDetails details);
+	}
+
+	public struct DynamicSymbolDetails {
+		public Gum.Address address;
+		public bool indirect;
+	}
+
+	public class NativeModuleResolver : GLib.Object, Gum.ModuleResolver {
+		public NativeModuleResolver ();
+
+		public void set_dynamic_lookup_handler (owned Gum.NativeModuleResolverLookupFunc? func);
+	}
+
+	public delegate Gum.Address NativeModuleResolverLookupFunc (string symbol);
+
+	[CCode (cheader_filename = "gum/gumelfmoduleresolver.h")]
+	public class ElfModuleResolver : GLib.Object, Gum.ModuleResolver {
+		public ElfModuleResolver ();
+
+		public void add_module (Gum.ElfModule module, Gum.Address base_address);
+	}
+
+	[CCode (type_cname = "GumProcessMemoryInterface")]
+	public interface ProcessMemory : GLib.Object {
+		public abstract Gum.ProcessId get_pid ();
+		public abstract Gum.Address alloc (size_t size, size_t alignment);
+		public abstract Gum.Address alloc_near (Gum.Address near_address, size_t max_distance, size_t size, size_t alignment);
+		public abstract void free (Gum.Address address, size_t size);
+		public abstract bool read (Gum.Address address, [CCode (array_length_type = "gsize")] uint8[] buffer);
+		public abstract bool write (Gum.Address address, [CCode (array_length_type = "gsize")] uint8[] data);
+		public abstract bool map (Gum.Address address, size_t size, [CCode (array_length_type = "gsize")] uint8[] data, Gum.PageProtection prot);
+		public abstract bool protect (Gum.Address address, size_t size, Gum.PageProtection prot);
+		public abstract bool mark_code (Gum.Address address, size_t size);
+	}
+
+	public class NativeProcessMemory : GLib.Object, Gum.ProcessMemory {
+		public NativeProcessMemory.local ();
+		public NativeProcessMemory.remote (Gum.ProcessId pid, void * handle);
+
+		public void * get_handle ();
+	}
+
+	[CCode (type_cname = "GumMapperInterface")]
+	public interface Mapper : GLib.Object {
+		public Gum.MemoryRange? range { get; }
+
+		public static Gum.Mapper new_from_file (string path, Gum.ModuleResolver resolver) throws Gum.Error;
+		public static Gum.Mapper new_take_blob (string name, owned GLib.Bytes blob, Gum.ModuleResolver resolver) throws Gum.Error;
+
+		public abstract void set_target (Gum.ProcessMemory target);
+		public abstract void add_apple_parameter (string key, string value);
+
+		public abstract bool map (size_t extra_size, out Gum.Address extra_address) throws Gum.Error;
+		public abstract void unmap ();
+
+		public abstract Gum.Address constructor ();
+		public abstract Gum.Address destructor ();
+		public abstract Gum.Address resolve (string symbol);
+		public abstract void enumerate_exports (Gum.FoundExportFunc func);
+	}
+
+	[CCode (has_target = false)]
+	public delegate void MapperConstructor ();
+	[CCode (has_target = false)]
+	public delegate void MapperDestructor ();
+
 	namespace Memory {
+		public void set_hooks (Gum.MemoryHooks? hooks);
+
 		public bool is_readable (void * address, size_t len);
 		public bool query_protection (void * address, out Gum.PageProtection prot);
 		public uint8[] read (Address address, size_t len);
@@ -383,6 +540,7 @@ namespace Gum {
 		public bool mark_code (void * address, size_t size);
 
 		public void scan (Gum.MemoryRange range, Gum.MatchPattern pattern, Gum.Memory.ScanMatchFunc func);
+		public GLib.Array<Gum.PointerMatch> find_pointers (Gum.MemoryRange[] ranges, size_t[] values, size_t mask);
 
 		public void * allocate (void * address, size_t size, size_t alignment, Gum.PageProtection prot);
 		public bool free (void * address, size_t size);
@@ -392,6 +550,14 @@ namespace Gum {
 
 		public delegate void PatchApplyFunc (void * mem);
 		public delegate bool ScanMatchFunc (Address address, size_t size);
+
+		[CCode (has_target = false)]
+		public delegate void * AllocateHook (Gum.AddressSpec? spec, size_t size, size_t alignment, Gum.PageProtection prot,
+			void * user_data);
+		[CCode (has_target = false)]
+		public delegate bool ProtectHook (void * address, size_t size, Gum.PageProtection prot, void * user_data);
+		[CCode (has_target = false)]
+		public delegate bool PatchCodeHook (void * address, void * data, size_t size, void * user_data);
 	}
 
 	namespace InternalHeap {
@@ -418,10 +584,19 @@ namespace Gum {
 		public void with_lock_held (Gum.Cloak.LockedFunc func);
 		public bool is_locked ();
 
+		public void add_observer (Gum.Cloak.Observer observer);
+		public void remove_observer (Gum.Cloak.Observer observer);
+
 		public delegate bool FoundThreadFunc (Gum.ThreadId id);
 		public delegate bool FoundRangeFunc (Gum.MemoryRange range);
 		public delegate bool FoundFDFunc (int fd);
 		public delegate void LockedFunc ();
+
+		[CCode (type_cname = "GumCloakObserverInterface", type_id = "GUM_TYPE_CLOAK_OBSERVER")]
+		public interface Observer : GLib.Object {
+			public abstract void thread_added (Gum.ThreadId id);
+			public abstract void thread_removed (Gum.ThreadId id);
+		}
 	}
 
 	public struct CpuContext {
@@ -438,6 +613,14 @@ namespace Gum {
 		public uint32 edx;
 		public uint32 ecx;
 		public uint32 eax;
+
+		public Gum.X86VectorReg * xmm;
+	}
+
+	public struct X86VectorReg {
+		public uint8 q[16];
+		public double d[2];
+		public float s[4];
 	}
 
 	public struct X64CpuContext {
@@ -460,6 +643,8 @@ namespace Gum {
 		public uint64 rdx;
 		public uint64 rcx;
 		public uint64 rax;
+
+		public Gum.X86VectorReg * xmm;
 	}
 
 	public struct ArmCpuContext {
@@ -581,6 +766,7 @@ namespace Gum {
 	public struct ThreadDetails {
 		public Gum.ThreadFlags flags;
 		public Gum.ThreadId id;
+		public unowned string? name;
 		public Gum.ThreadState state;
 		public Gum.CpuContext cpu_context;
 		public Gum.ThreadEntrypoint entrypoint;
@@ -610,6 +796,7 @@ namespace Gum {
 		public Gum.ExportType type;
 		public string name;
 		public Gum.Address address;
+		public ssize_t size;
 	}
 
 	[CCode (cprefix = "GUM_SYMBOL_")]
@@ -628,6 +815,7 @@ namespace Gum {
 		public Gum.SymbolSection? section;
 		public string name;
 		public Gum.Address address;
+		public ssize_t size;
 	}
 
 	public struct SymbolSection {
@@ -672,24 +860,26 @@ namespace Gum {
 		}
 	}
 
-	public struct AddressSpec {
-		public AddressSpec (void * near_address, size_t max_distance) {
-			this.near_address = near_address;
-			this.max_distance = max_distance;
-		}
+	public struct MemoryHooks {
+		public Gum.Memory.AllocateHook? allocate;
+		public Gum.Memory.ProtectHook? protect;
+		public Gum.Memory.PatchCodeHook? patch_code;
+		public void * user_data;
+	}
 
+	public struct AddressSpec {
 		public void * near_address;
 		public size_t max_distance;
 	}
 
 	public struct MemoryRange {
-		public MemoryRange (Address base_address, size_t size) {
-			this.base_address = base_address;
-			this.size = size;
-		}
-
 		public Address base_address;
 		public size_t size;
+	}
+
+	public struct PointerMatch {
+		public Address address;
+		public size_t value;
 	}
 
 	[Compact]
@@ -708,8 +898,59 @@ namespace Gum {
 	}
 
 	public class Exceptor : GLib.Object {
-		public static void disable ();
+		public static void set_mode (Gum.ExceptorMode mode);
 		public static Exceptor obtain ();
+	}
+
+	public enum ExceptorMode {
+		FULL,
+		HANDLER_ONLY,
+		OFF,
+	}
+
+	public class ModuleRegistry : GLib.Object {
+		public static void set_rtld_notifier_offsets ([CCode (array_length_type = "guint")] uint[] offsets);
+	}
+
+	public class ThreadRegistry : GLib.Object {
+		public static void set_provider (Gum.ThreadProvider? provider);
+		public static unowned ThreadRegistry obtain ();
+		public void enumerate_threads (Gum.FoundThreadFunc func);
+		public void lock ();
+		public void unlock ();
+		public void register (Gum.ThreadDetails thread);
+		public void unregister (Gum.ThreadId id);
+		public void rename (Gum.ThreadId id, string? name);
+
+		public signal void thread_added (Gum.ThreadDetails thread);
+		public signal void thread_removed (Gum.ThreadDetails thread);
+		public signal void thread_renamed (Gum.ThreadDetails thread, string? previous_name);
+	}
+
+	[CCode (type_cname = "GumThreadProviderInterface")]
+	public interface ThreadProvider : GLib.Object {
+		public abstract void activate (Gum.ThreadRegistry registry);
+		public abstract void deactivate ();
+	}
+
+	public class UnwindBroker : GLib.Object {
+		public static UnwindBroker obtain ();
+		public void add_sections_provider (Gum.UnwindSectionsProvider provider);
+		public void remove_sections_provider (Gum.UnwindSectionsProvider provider);
+		public void add_pc_translator (Gum.UnwindPcTranslator translator);
+		public void remove_pc_translator (Gum.UnwindPcTranslator translator);
+	}
+
+	[CCode (type_cname = "GumUnwindSectionsProviderInterface")]
+	public interface UnwindSectionsProvider : GLib.Object {
+		public abstract unowned Gum.MemoryRange? range { get; }
+		public abstract bool fill (Gum.Address address, void * info);
+	}
+
+	[CCode (type_cname = "GumUnwindPcTranslatorInterface")]
+	public interface UnwindPcTranslator : GLib.Object {
+		public abstract Gum.Address translate (Gum.Address code_address);
+		public virtual bool install_resume_context (void * unwind_context, Gum.Address real_resume_ip);
 	}
 
 	public bool symbol_details_from_address (void * address, out Gum.DebugSymbolDetails details);
@@ -726,26 +967,6 @@ namespace Gum {
 		public unowned string symbol_name;
 		public unowned string file_name;
 		public uint line_number;
-	}
-
-	[Flags]
-	public enum AttachFlags {
-		NONE,
-		UNIGNORABLE,
-	}
-
-	[CCode (cprefix = "GUM_ATTACH_")]
-	public enum AttachReturn {
-		OK		  =  0,
-		WRONG_SIGNATURE	  = -1,
-		ALREADY_ATTACHED  = -2
-	}
-
-	[CCode (cprefix = "GUM_REPLACE_")]
-	public enum ReplaceReturn {
-		OK		  =  0,
-		WRONG_SIGNATURE	  = -1,
-		ALREADY_REPLACED  = -2
 	}
 
 	[CCode (cprefix = "GUM_")]
@@ -786,6 +1007,409 @@ namespace Gum {
 		public void * location;
 	}
 
+	public class PeModule : GLib.Object {
+		public PeModule.from_file (string path) throws Gum.Error;
+		public PeModule.from_blob (GLib.Bytes blob) throws Gum.Error;
+		public PeModule.from_memory (Gum.Address base_address) throws Gum.Error;
+
+		public uint pointer_size { get; }
+		public Gum.PeMachine machine { get; }
+		public uint64 image_base { get; }
+		public size_t size_of_image { get; }
+		public size_t size_of_headers { get; }
+		public uint32 entrypoint { get; }
+		public unowned GLib.Bytes? source_blob { get; }
+		public Gum.PeSourceMode source_mode { get; }
+
+		public unowned Gum.PeDataDirectory? get_directory (Gum.PeDirectoryIndex index);
+		[CCode (array_length_pos = 1.1, array_length_type = "gsize")]
+		public unowned uint8[]? get_data_at_rva (uint32 rva);
+
+		public void enumerate_sections (Gum.FoundPeSectionFunc func);
+		public void enumerate_relocations (Gum.FoundPeRelocationFunc func);
+		public void enumerate_imports (Gum.FoundPeImportFunc func);
+		public bool find_export_by_name (string name, out Gum.PeExportDetails details);
+		public void enumerate_exports (Gum.FoundPeExportFunc func);
+		public bool get_tls_details (out Gum.PeTlsDetails details);
+		public void enumerate_tls_callbacks (Gum.FoundPeTlsCallbackFunc func);
+		public void enumerate_dependencies (Gum.FoundDependencyFunc func);
+		public uint get_function_count ();
+		public void enumerate_function_starts (Gum.FoundPeFunctionStartFunc func);
+	}
+
+	public enum PeMachine {
+		UNKNOWN,
+		I386,
+		ARMNT,
+		AMD64,
+		ARM64,
+	}
+
+	public enum PeSourceMode {
+		OFFLINE,
+		ONLINE,
+	}
+
+	[CCode (cprefix = "GUM_PE_DIRECTORY_")]
+	public enum PeDirectoryIndex {
+		EXPORT,
+		IMPORT,
+		EXCEPTION,
+		BASERELOC,
+		TLS,
+		DELAY_IMPORT,
+	}
+
+	public delegate bool FoundPeSectionFunc (Gum.PeSectionDetails details);
+	public delegate bool FoundPeRelocationFunc (Gum.PeRelocationDetails details);
+	public delegate bool FoundPeImportFunc (Gum.PeImportDetails details);
+	public delegate bool FoundPeExportFunc (Gum.PeExportDetails details);
+	public delegate bool FoundPeTlsCallbackFunc (Gum.Address rva);
+	public delegate bool FoundPeFunctionStartFunc (Gum.Address rva);
+
+	public struct PeDataDirectory {
+		public uint32 rva;
+		public uint32 size;
+	}
+
+	public struct PeSectionDetails {
+		public unowned string name;
+		public uint32 virtual_address;
+		public uint32 virtual_size;
+		public uint32 raw_data_offset;
+		public uint32 raw_data_size;
+		public uint32 characteristics;
+		public Gum.PageProtection protection;
+	}
+
+	public struct PeRelocationDetails {
+		public uint32 rva;
+		public Gum.PeRelocationType type;
+	}
+
+	public struct PeImportDetails {
+		public Gum.PeImportType type;
+		public Gum.PeImportLoadMode load_mode;
+		public unowned string module_name;
+		public uint32 slot_rva;
+
+		public unowned string name;
+
+		public uint16 ordinal;
+	}
+
+	public struct PeExportDetails {
+		public Gum.PeExportType type;
+		public uint16 ordinal;
+		public unowned string? name;
+
+		public uint32 rva;
+
+		public unowned string forwarder;
+	}
+
+	public struct PeTlsDetails {
+		public uint32 template_rva;
+		public size_t template_size;
+		public uint32 index_rva;
+	}
+
+	[CCode (cprefix = "GUM_PE_RELOCATION_")]
+	public enum PeRelocationType {
+		ABSOLUTE,
+		HIGH,
+		LOW,
+		HIGHLOW,
+		HIGHADJ,
+		DIR64,
+	}
+
+	[CCode (cprefix = "GUM_PE_IMPORT_")]
+	public enum PeImportType {
+		BY_NAME,
+		BY_ORDINAL,
+	}
+
+	public enum PeImportLoadMode {
+		REGULAR,
+		DELAYED,
+	}
+
+	[CCode (cprefix = "GUM_PE_EXPORT_")]
+	public enum PeExportType {
+		REGULAR,
+		FORWARDED,
+	}
+
+	public class MachoModule : GLib.Object {
+		public Filetype filetype;
+		public string? name;
+		public string? uuid;
+		public string? source_version;
+
+		public DarwinPort task;
+		public bool is_local;
+		public bool is_kernel;
+		public Gum.CpuType cpu_type;
+		public size_t pointer_size;
+		public size_t page_size;
+		public Gum.Address base_address;
+		public string? source_path;
+		public GLib.Bytes? source_blob;
+
+		public MachoModuleImage image;
+
+		public void * info;
+		public void * symtab;
+		public void * dysymtab;
+
+		public Gum.Address preferred_address;
+
+		public GLib.Array<MachoSegment> segments;
+
+		public bool lacks_exports_for_reexports {
+			get;
+		}
+
+		public Gum.Address slide {
+			get;
+		}
+
+		public enum Filetype {
+			OBJECT = 1,
+			EXECUTE,
+			FVMLIB,
+			CORE,
+			PRELOAD,
+			DYLIB,
+			DYLINKER,
+			BUNDLE,
+			DYLIB_STUB,
+			DSYM,
+			KEXT_BUNDLE,
+			FILESET,
+		}
+
+		[Flags]
+		public enum Flags {
+			NONE        = 0,
+			HEADER_ONLY = (1 << 0),
+		}
+
+		public MachoModule.from_file (string path, Gum.CpuType cpu_type, Gum.PtrauthSupport ptrauth_support, Gum.MachoModule.Flags flags = NONE) throws Gum.Error;
+		public MachoModule.from_blob (GLib.Bytes blob, Gum.CpuType cpu_type, Gum.PtrauthSupport ptrauth_support, Gum.MachoModule.Flags flags = NONE) throws Gum.Error;
+		public MachoModule.from_memory (string? name, Gum.DarwinPort task, Gum.Address base_address, Gum.MachoModule.Flags flags = NONE) throws Gum.Error;
+
+		public bool load () throws Gum.Error;
+
+		public bool resolve_export (string symbol, out Gum.MachoExportDetails details);
+		public Gum.Address resolve_symbol_address (string symbol);
+		public void enumerate_imports (Gum.FoundImportFunc func);
+		public void enumerate_exports (Gum.FoundMachoExportFunc func);
+		public void enumerate_symbols (Gum.FoundMachoSymbolFunc func);
+		public void enumerate_sections (Gum.FoundMachoSectionFunc func);
+		public bool is_address_in_text_section (Gum.Address address);
+		public void enumerate_chained_fixups (Gum.FoundMachoChainedFixupsFunc func);
+		public void enumerate_rebases (Gum.FoundMachoRebaseFunc func);
+		public void enumerate_binds (Gum.FoundMachoBindFunc func);
+		public void enumerate_lazy_binds (Gum.FoundMachoBindFunc func);
+		public void enumerate_init_pointers (Gum.FoundMachoInitPointersFunc func);
+		public void enumerate_init_offsets (Gum.FoundMachoInitOffsetsFunc func);
+		public void enumerate_term_pointers (Gum.FoundMachoTermPointersFunc func);
+		public void enumerate_dependencies (Gum.FoundDependencyFunc func);
+		public unowned string? get_dependency_by_ordinal (int ordinal);
+	}
+
+	public delegate bool FoundMachoExportFunc (Gum.MachoExportDetails details);
+	public delegate bool FoundMachoSymbolFunc (Gum.MachoSymbolDetails details);
+	public delegate bool FoundMachoSectionFunc (Gum.MachoSectionDetails details);
+	public delegate bool FoundMachoChainedFixupsFunc (Gum.MachoChainedFixupsDetails details);
+	public delegate bool FoundMachoRebaseFunc (Gum.MachoRebaseDetails details);
+	public delegate bool FoundMachoBindFunc (Gum.MachoBindDetails details);
+	public delegate bool FoundMachoInitPointersFunc (Gum.MachoInitPointersDetails details);
+	public delegate bool FoundMachoInitOffsetsFunc (Gum.MachoInitOffsetsDetails details);
+	public delegate bool FoundMachoTermPointersFunc (Gum.MachoTermPointersDetails details);
+
+	[Compact]
+	public class MachoModuleImage {
+		public void * data;
+		public uint64 size;
+		public void * linkedit;
+
+		public uint64 source_offset;
+		public uint64 source_size;
+		public uint64 shared_offset;
+		public uint64 shared_size;
+		public GLib.Array<Gum.MachoModuleImageSegment> shared_segments;
+
+		public GLib.Bytes bytes;
+		public void * malloc_data;
+	}
+
+	public struct MachoModuleImageSegment {
+		public uint64 offset;
+		public uint64 size;
+		public int protection;
+	}
+
+	public struct MachoSectionDetails {
+		public string segment_name;
+		public string section_name;
+		public Gum.Address vm_address;
+		public uint64 size;
+		public Gum.DarwinPageProtection protection;
+		public uint32 file_offset;
+		public uint32 flags;
+	}
+
+	public struct MachoChainedFixupsDetails {
+		public Gum.Address vm_address;
+		uint64 file_offset;
+		uint32 size;
+	}
+
+	public struct MachoRebaseDetails {
+		public Gum.MachoSegment? segment;
+		public uint64 offset;
+		public MachoRebaseType type;
+		public Gum.Address slide;
+	}
+
+	public struct MachoBindDetails {
+		public Gum.MachoSegment? segment;
+		public uint64 offset;
+		public Gum.MachoBindType type;
+		public Gum.MachoBindOrdinal library_ordinal;
+		public string symbol_name;
+		public Gum.MachoBindSymbolFlags symbol_flags;
+		public int64 addend;
+	}
+
+	public struct MachoThreadedItem {
+		public bool is_authenticated;
+		public Gum.MachoThreadedItemType type;
+		public uint16 delta;
+		public uint8 key;
+		public bool has_address_diversity;
+		public uint16 diversity;
+
+		public uint16 bind_ordinal;
+
+		public Gum.Address rebase_address;
+
+		public static void parse (uint64 value, out Gum.MachoThreadedItem result);
+	}
+
+	public struct MachoInitPointersDetails {
+		public Gum.Address address;
+		public uint64 count;
+	}
+
+	public struct MachoInitOffsetsDetails {
+		public Gum.Address address;
+		public uint64 count;
+	}
+
+	public struct MachoTermPointersDetails {
+		public Gum.Address address;
+		public uint64 count;
+	}
+
+	public struct MachoSegment {
+		public string name;
+		public Gum.Address vm_address;
+		public uint64 vm_size;
+		public uint64 file_offset;
+		public uint64 file_size;
+		public Gum.DarwinPageProtection protection;
+	}
+
+	public struct MachoExportDetails {
+		public string name;
+		public uint64 flags;
+
+		public uint64 offset;
+
+		public uint64 stub;
+		public uint64 resolver;
+
+		public int reexport_library_ordinal;
+		public string reexport_symbol;
+	}
+
+	public struct MachoSymbolDetails {
+		public string name;
+		public Gum.Address address;
+
+		public uint8 type;
+		public uint8 section;
+		public uint16 description;
+	}
+
+	[CCode (cprefix = "GUM_MACHO_REBASE_")]
+	public enum MachoRebaseType {
+		POINTER = 1,
+		TEXT_ABSOLUTE32,
+		TEXT_PCREL32,
+	}
+
+	[CCode (cprefix = "GUM_MACHO_BIND_")]
+	public enum MachoBindType {
+		POINTER = 1,
+		TEXT_ABSOLUTE32,
+		TEXT_PCREL32,
+		THREADED_TABLE,
+		THREADED_ITEMS,
+	}
+
+	[CCode (cprefix = "GUM_MACHO_THREADED_")]
+	public enum MachoThreadedItemType {
+		REBASE,
+		BIND
+	}
+
+	[CCode (cprefix = "GUM_MACHO_BIND_")]
+	public enum MachoBindOrdinal {
+		SELF            =  0,
+		MAIN_EXECUTABLE = -1,
+		FLAT_LOOKUP     = -2,
+		WEAK_LOOKUP     = -3,
+	}
+
+	[Flags]
+	[CCode (cprefix = "GUM_MACHO_BIND_")]
+	public enum MachoBindSymbolFlags {
+		WEAK_IMPORT         = 0x1,
+		NON_WEAK_DEFINITION = 0x8,
+	}
+
+	public const int MACHO_EXPORT_KIND_MASK;
+
+	[CCode (cprefix = "GUM_MACHO_EXPORT_")]
+	public enum MachoExportSymbolKind {
+		REGULAR,
+		THREAD_LOCAL,
+		ABSOLUTE
+	}
+
+	[Flags]
+	[CCode (cprefix = "GUM_MACHO_EXPORT_")]
+	public enum MachoExportSymbolFlags {
+		WEAK_DEFINITION   = 0x04,
+		REEXPORT          = 0x08,
+		STUB_AND_RESOLVER = 0x10,
+	}
+
+	[CCode (has_type_id = false)]
+	public struct DarwinPort : uint {
+		[CCode (cname = "GUM_DARWIN_PORT_NULL")]
+		public const DarwinPort NULL;
+	}
+
+	[CCode (has_type_id = false)]
+	public struct DarwinPageProtection : int {
+	}
+
 	public class ElfModule : GLib.Object {
 		public ElfModule.from_file (string path) throws Gum.Error;
 		public ElfModule.from_blob (GLib.Bytes blob) throws Gum.Error;
@@ -804,6 +1428,7 @@ namespace Gum {
 		public uint64 mapped_size { get; }
 		public Gum.Address entrypoint { get; }
 		public string interpreter { get; }
+		public string? soname { get; }
 		public unowned string? source_path { get; }
 		public unowned GLib.Bytes? source_blob { get; }
 		public Gum.ElfSourceMode source_mode { get; }
@@ -1064,10 +1689,10 @@ namespace Gum {
 		public uint64 vm_size;
 		public uint64 file_offset;
 		public uint64 file_size;
-		public Gum.DarwinPageProtection protection;
+		public Gum.PageProtection protection;
 	}
 
-	public struct ElfSectionDetails {
+	public class ElfSectionDetails {
 		public string id;
 		public string name;
 		public Gum.ElfSectionType type;
@@ -1082,12 +1707,13 @@ namespace Gum {
 		public Gum.PageProtection protection;
 	}
 
+	[CCode (has_copy_function = false, has_destroy_function = false)]
 	public struct ElfRelocationDetails {
 		public Gum.Address address;
 		public uint32 type;
-		public Gum.ElfSymbolDetails? symbol;
+		public unowned Gum.ElfSymbolDetails? symbol;
 		public int64 addend;
-		public Gum.ElfSectionDetails? parent;
+		public unowned Gum.ElfSectionDetails parent;
 	}
 
 	public struct ElfDynamicEntryDetails {
@@ -1095,13 +1721,16 @@ namespace Gum {
 		public uint64 val;
 	}
 
-	public struct ElfSymbolDetails {
+	[Compact]
+	public class ElfSymbolDetails {
 		public string name;
 		public Gum.Address address;
 		public size_t size;
 		public Gum.ElfSymbolType type;
 		public Gum.ElfSymbolBind bind;
 		public Gum.ElfSectionDetails? section;
+
+		public ElfSymbolDetails copy ();
 	}
 
 	[CCode (cprefix = "GUM_ELF_SECTION_")]
@@ -1733,272 +2362,305 @@ namespace Gum {
 		JUMP_SLOT,
 	}
 
-	public class DarwinModule : GLib.Object {
-		public Filetype filetype;
-		public string? name;
-		public string? uuid;
+	[Compact]
+	[CCode (cheader_filename = "gum/arch-x86/gumx86writer.h", ref_function = "gum_x86_writer_ref", unref_function = "gum_x86_writer_unref", has_type_id = false)]
+	public class X86Writer {
+		public Gum.Address pc;
 
-		public DarwinPort task;
-		public bool is_local;
-		public bool is_kernel;
-		public Gum.CpuType cpu_type;
-		public size_t pointer_size;
-		public size_t page_size;
-		public Gum.Address base_address;
-		public string? source_path;
-		public GLib.Bytes? source_blob;
+		public X86Writer (void * code_address);
 
-		public DarwinModuleImage image;
+		public void reset (void * code_address);
+		public void set_target_cpu (Gum.CpuType cpu_type);
 
-		public void * info;
-		public void * symtab;
-		public void * dysymtab;
+		public void * cur ();
+		public uint offset ();
 
-		public Gum.Address preferred_address;
+		public bool flush ();
 
-		public GLib.Array<DarwinSegment> segments;
+		public bool put_label (void * id);
 
-		public bool lacks_exports_for_reexports {
-			get;
-		}
+		public static bool can_branch_directly_between (Gum.Address from, Gum.Address to);
+		public void put_call_address_with_arguments (Gum.CallingConvention conv, Gum.Address func, uint n_args, ...);
+		public void put_call_address_with_arguments_array (Gum.CallingConvention conv, Gum.Address func, [CCode (array_length_pos = 2.1, array_length_type = "guint")] Gum.Argument[] args);
+		public bool put_call_address (Gum.Address address);
+		public bool put_call_reg (Gum.X86Reg reg);
+		public bool put_jmp_address (Gum.Address address);
+		public bool put_jmp_reg (Gum.X86Reg reg);
+		public void put_jcc_short_label (Gum.X86Insn instruction_id, void * label_id, Gum.BranchHint hint);
 
-		public Gum.Address slide {
-			get;
-		}
+		public bool put_add_reg_imm (Gum.X86Reg reg, ssize_t imm_value);
+		public bool put_lock_cmpxchg_reg_ptr_reg (Gum.X86Reg dst_reg, Gum.X86Reg src_reg);
 
-		public enum Filetype {
-			OBJECT = 1,
-			EXECUTE,
-			FVMLIB,
-			CORE,
-			PRELOAD,
-			DYLIB,
-			DYLINKER,
-			BUNDLE,
-			DYLIB_STUB,
-			DSYM,
-			KEXT_BUNDLE,
-			FILESET,
-		}
+		public bool put_xor_reg_reg (Gum.X86Reg dst_reg, Gum.X86Reg src_reg);
 
-		[Flags]
-		public enum Flags {
-			NONE        = 0,
-			HEADER_ONLY = (1 << 0),
-		}
+		public bool put_mov_reg_reg (Gum.X86Reg dst_reg, Gum.X86Reg src_reg);
+		public bool put_mov_reg_u32 (Gum.X86Reg dst_reg, uint32 imm_value);
+		public bool put_mov_reg_u64 (Gum.X86Reg dst_reg, uint64 imm_value);
+		public void put_mov_reg_address (Gum.X86Reg dst_reg, Gum.Address address);
+		public bool put_mov_reg_offset_ptr_reg (Gum.X86Reg dst_reg, ssize_t dst_offset, Gum.X86Reg src_reg);
+		public bool put_mov_reg_reg_offset_ptr (Gum.X86Reg dst_reg, Gum.X86Reg src_reg, ssize_t src_offset);
 
-		public DarwinModule.from_file (string path, Gum.CpuType cpu_type, Gum.PtrauthSupport ptrauth_support, Gum.DarwinModule.Flags flags = NONE) throws Gum.Error;
-		public DarwinModule.from_blob (GLib.Bytes blob, Gum.CpuType cpu_type, Gum.PtrauthSupport ptrauth_support, Gum.DarwinModule.Flags flags = NONE) throws Gum.Error;
-		public DarwinModule.from_memory (string? name, Gum.DarwinPort task, Gum.Address base_address, Gum.DarwinModule.Flags flags = NONE) throws Gum.Error;
+		public bool put_lea_reg_reg_offset (Gum.X86Reg dst_reg, Gum.X86Reg src_reg, ssize_t src_offset);
 
-		public bool load () throws Gum.Error;
+		public void put_push_u32 (uint32 imm_value);
+		public bool put_push_reg (Gum.X86Reg reg);
+		public bool put_pop_reg (Gum.X86Reg reg);
+		public void put_pushax ();
+		public void put_popax ();
 
-		public bool resolve_export (string symbol, out Gum.DarwinExportDetails details);
-		public Gum.Address resolve_symbol_address (string symbol);
-		public void enumerate_imports (Gum.FoundImportFunc func);
-		public void enumerate_exports (Gum.FoundDarwinExportFunc func);
-		public void enumerate_symbols (Gum.FoundDarwinSymbolFunc func);
-		public void enumerate_sections (Gum.FoundDarwinSectionFunc func);
-		public bool is_address_in_text_section (Gum.Address address);
-		public void enumerate_chained_fixups (Gum.FoundDarwinChainedFixupsFunc func);
-		public void enumerate_rebases (Gum.FoundDarwinRebaseFunc func);
-		public void enumerate_binds (Gum.FoundDarwinBindFunc func);
-		public void enumerate_lazy_binds (Gum.FoundDarwinBindFunc func);
-		public void enumerate_init_pointers (Gum.FoundDarwinInitPointersFunc func);
-		public void enumerate_init_offsets (Gum.FoundDarwinInitOffsetsFunc func);
-		public void enumerate_term_pointers (Gum.FoundDarwinTermPointersFunc func);
-		public void enumerate_dependencies (Gum.FoundDependencyFunc func);
-		public unowned string? get_dependency_by_ordinal (int ordinal);
+		public bool put_test_reg_reg (Gum.X86Reg reg_a, Gum.X86Reg reg_b);
+
+		public void put_nop ();
 	}
-
-	public delegate bool FoundDarwinExportFunc (Gum.DarwinExportDetails details);
-	public delegate bool FoundDarwinSymbolFunc (Gum.DarwinSymbolDetails details);
-	public delegate bool FoundDarwinSectionFunc (Gum.DarwinSectionDetails details);
-	public delegate bool FoundDarwinChainedFixupsFunc (Gum.DarwinChainedFixupsDetails details);
-	public delegate bool FoundDarwinRebaseFunc (Gum.DarwinRebaseDetails details);
-	public delegate bool FoundDarwinBindFunc (Gum.DarwinBindDetails details);
-	public delegate bool FoundDarwinInitPointersFunc (Gum.DarwinInitPointersDetails details);
-	public delegate bool FoundDarwinInitOffsetsFunc (Gum.DarwinInitOffsetsDetails details);
-	public delegate bool FoundDarwinTermPointersFunc (Gum.DarwinTermPointersDetails details);
 
 	[Compact]
-	public class DarwinModuleImage {
-		public void * data;
-		public uint64 size;
-		public void * linkedit;
+	[CCode (cheader_filename = "gum/arch-x86/gumx86relocator.h", ref_function = "gum_x86_relocator_ref", unref_function = "gum_x86_relocator_unref", has_type_id = false)]
+	public class X86Relocator {
+		public int ref_count;
 
-		public uint64 source_offset;
-		public uint64 source_size;
-		public uint64 shared_offset;
-		public uint64 shared_size;
-		public GLib.Array<Gum.DarwinModuleImageSegment> shared_segments;
+		public void * capstone;
 
-		public GLib.Bytes bytes;
-		public void * malloc_data;
+		public uint8 * input_start;
+		public uint8 * input_cur;
+		public Gum.Address input_pc;
+		public void ** input_insns;
+		public Gum.X86Writer output;
+
+		public uint inpos;
+		public uint outpos;
+
+		public bool eob;
+		public bool eoi;
+
+		public X86Relocator (void * input_code, Gum.X86Writer output);
+
+		public void reset (void * input_code, Gum.X86Writer output);
+
+		public uint read_one (out void * instruction = null);
+
+		public void * peek_next_write_insn ();
+		public void * peek_next_write_source ();
+		public void skip_one ();
+		public bool write_one ();
+		public void write_all ();
 	}
 
-	public struct DarwinModuleImageSegment {
-		public uint64 offset;
-		public uint64 size;
-		public int protection;
+	[CCode (cheader_filename = "gum/arch-x86/gumx86writer.h", cprefix = "GUM_X86_", has_type_id = false)]
+	public enum X86Reg {
+		EAX,
+		ECX,
+		EDX,
+		EBX,
+		ESP,
+		EBP,
+		ESI,
+		EDI,
+		R8D,
+		R9D,
+		R10D,
+		R11D,
+		R12D,
+		R13D,
+		R14D,
+		R15D,
+		EIP,
+		RAX,
+		RCX,
+		RDX,
+		RBX,
+		RSP,
+		RBP,
+		RSI,
+		RDI,
+		R8,
+		R9,
+		R10,
+		R11,
+		R12,
+		R13,
+		R14,
+		R15,
+		RIP,
+		XAX,
+		XCX,
+		XDX,
+		XBX,
+		XSP,
+		XBP,
+		XSI,
+		XDI,
+		XIP,
+		NONE,
 	}
 
-	public struct DarwinSectionDetails {
-		public string segment_name;
-		public string section_name;
-		public Gum.Address vm_address;
-		public uint64 size;
-		public Gum.DarwinPageProtection protection;
-		public uint32 file_offset;
-		public uint32 flags;
+	[CCode (cname = "x86_insn", cheader_filename = "gum/arch-x86/gumx86writer.h", cprefix = "X86_INS_", has_type_id = false)]
+	public enum X86Insn {
+		JE,
+		JNE,
 	}
 
-	public struct DarwinChainedFixupsDetails {
-		public Gum.Address vm_address;
-		uint64 file_offset;
-		uint32 size;
+	[CCode (cheader_filename = "gum/gumdefs.h", cprefix = "GUM_", has_type_id = false)]
+	public enum BranchHint {
+		NO_HINT,
+		LIKELY,
+		UNLIKELY,
 	}
 
-	public struct DarwinRebaseDetails {
-		public Gum.DarwinSegment? segment;
-		public uint64 offset;
-		public DarwinRebaseType type;
-		public Gum.Address slide;
+	[Compact]
+	[CCode (cheader_filename = "gum/arch-arm/gumarmwriter.h", ref_function = "gum_arm_writer_ref", unref_function = "gum_arm_writer_unref", has_type_id = false)]
+	public class ArmWriter {
+		public int ref_count;
+		public bool flush_on_destroy;
+
+		public Gum.OS target_os;
+
+		public uint32 * base;
+		public uint32 * code;
+		public Gum.Address pc;
+
+		public ArmWriter (void * code_address);
+
+		public void reset (void * code_address);
+
+		public void * cur ();
+		public uint offset ();
+
+		public bool flush ();
+
+		public bool put_label (void * id);
+
+		public void put_call_address_with_arguments (Gum.Address func, uint n_args, ...);
+
+		public void put_branch_address (Gum.Address address);
+
+		public bool can_branch_directly_between (Gum.Address from, Gum.Address to);
+		public void put_b_label (void * label_id);
+
+		public bool put_push_regs (uint n, ...);
+		public bool put_pop_regs (uint n, ...);
+		public bool put_vpush_range (Gum.ArmReg first_reg, Gum.ArmReg last_reg);
+		public bool put_vpop_range (Gum.ArmReg first_reg, Gum.ArmReg last_reg);
+
+		public bool put_ldr_reg_address (Gum.ArmReg reg, Gum.Address address);
+		public void put_ldr_reg_reg (Gum.ArmReg dst_reg, Gum.ArmReg src_reg);
+		public bool put_ldr_reg_reg_offset (Gum.ArmReg dst_reg, Gum.ArmReg src_reg, ssize_t src_offset);
+
+		public void put_str_reg_reg (Gum.ArmReg src_reg, Gum.ArmReg dst_reg);
+		public bool put_str_reg_reg_offset (Gum.ArmReg src_reg, Gum.ArmReg dst_reg, ssize_t dst_offset);
+
+		public void put_mov_reg_reg (Gum.ArmReg dst_reg, Gum.ArmReg src_reg);
+		public void put_mov_reg_cpsr (Gum.ArmReg reg);
+		public void put_mov_cpsr_reg (Gum.ArmReg reg);
+		public bool put_add_reg_u16 (Gum.ArmReg dst_reg, uint16 val);
+		public bool put_add_reg_reg_imm (Gum.ArmReg dst_reg, Gum.ArmReg left_reg, uint32 right_value);
+		public bool put_sub_reg_u16 (Gum.ArmReg dst_reg, uint16 val);
+		public bool put_sub_reg_reg_imm (Gum.ArmReg dst_reg, Gum.ArmReg left_reg, uint32 right_value);
 	}
 
-	public struct DarwinBindDetails {
-		public Gum.DarwinSegment? segment;
-		public uint64 offset;
-		public Gum.DarwinBindType type;
-		public Gum.DarwinBindOrdinal library_ordinal;
-		public string symbol_name;
-		public Gum.DarwinBindSymbolFlags symbol_flags;
-		public int64 addend;
+	[Compact]
+	[CCode (cheader_filename = "gum/arch-arm/gumarmrelocator.h", ref_function = "gum_arm_relocator_ref", unref_function = "gum_arm_relocator_unref", has_type_id = false)]
+	public class ArmRelocator {
+		public int ref_count;
+
+		public void * capstone;
+
+		public uint8 * input_start;
+		public uint8 * input_cur;
+		public Gum.Address input_pc;
+		public Gum.ArmWriter output;
+
+		public uint inpos;
+		public uint outpos;
+
+		public bool eob;
+		public bool eoi;
+
+		public ArmRelocator (void * input_code, Gum.ArmWriter output);
+
+		public void reset (void * input_code, Gum.ArmWriter output);
+
+		public uint read_one (out void * instruction = null);
+
+		public void write_all ();
 	}
 
-	public struct DarwinThreadedItem {
-		public bool is_authenticated;
-		public Gum.DarwinThreadedItemType type;
-		public uint16 delta;
-		public uint8 key;
-		public bool has_address_diversity;
-		public uint16 diversity;
+	[Compact]
+	[CCode (cheader_filename = "gum/arch-arm/gumthumbwriter.h", ref_function = "gum_thumb_writer_ref", unref_function = "gum_thumb_writer_unref", has_type_id = false)]
+	public class ThumbWriter {
+		public int ref_count;
+		public bool flush_on_destroy;
 
-		public uint16 bind_ordinal;
+		public Gum.OS target_os;
 
-		public Gum.Address rebase_address;
+		public uint16 * base;
+		public uint16 * code;
+		public Gum.Address pc;
 
-		public static void parse (uint64 value, out Gum.DarwinThreadedItem result);
+		public ThumbWriter (void * code_address);
+
+		public void reset (void * code_address);
+
+		public void * cur ();
+		public uint offset ();
+
+		public bool flush ();
+
+		public bool put_label (void * id);
+
+		public void put_call_address_with_arguments (Gum.Address func, uint n_args, ...);
+
+		public void put_branch_address (Gum.Address address);
+
+		public bool can_branch_directly_between (Gum.Address from, Gum.Address to);
+		public void put_b_label (void * label_id);
+
+		public bool put_push_regs (uint n_regs, ...);
+		public bool put_pop_regs (uint n_regs, ...);
+		public bool put_vpush_range (Gum.ArmReg first_reg, Gum.ArmReg last_reg);
+		public bool put_vpop_range (Gum.ArmReg first_reg, Gum.ArmReg last_reg);
+
+		public bool put_ldr_reg_address (Gum.ArmReg reg, Gum.Address address);
+		public void put_ldr_reg_reg (Gum.ArmReg dst_reg, Gum.ArmReg src_reg);
+		public bool put_ldr_reg_reg_offset (Gum.ArmReg dst_reg, Gum.ArmReg src_reg, size_t src_offset);
+
+		public void put_str_reg_reg (Gum.ArmReg src_reg, Gum.ArmReg dst_reg);
+		public bool put_str_reg_reg_offset (Gum.ArmReg src_reg, Gum.ArmReg dst_reg, size_t dst_offset);
+
+		public void put_mov_reg_reg (Gum.ArmReg dst_reg, Gum.ArmReg src_reg);
+		public void put_mov_reg_cpsr (Gum.ArmReg reg);
+		public void put_mov_cpsr_reg (Gum.ArmReg reg);
+
+		public bool put_add_reg_imm (Gum.ArmReg dst_reg, ssize_t imm_value);
+		public bool put_add_reg_reg_imm (Gum.ArmReg dst_reg, Gum.ArmReg left_reg, ssize_t right_value);
+		public bool put_sub_reg_imm (Gum.ArmReg dst_reg, ssize_t imm_value);
+		public bool put_sub_reg_reg_imm (Gum.ArmReg dst_reg, Gum.ArmReg left_reg, ssize_t right_value);
 	}
 
-	public struct DarwinInitPointersDetails {
-		public Gum.Address address;
-		public uint64 count;
-	}
+	[Compact]
+	[CCode (cheader_filename = "gum/arch-arm/gumthumbrelocator.h", ref_function = "gum_thumb_relocator_ref", unref_function = "gum_thumb_relocator_unref", has_type_id = false)]
+	public class ThumbRelocator {
+		public int ref_count;
 
-	public struct DarwinInitOffsetsDetails {
-		public Gum.Address address;
-		public uint64 count;
-	}
+		public void * capstone;
 
-	public struct DarwinTermPointersDetails {
-		public Gum.Address address;
-		public uint64 count;
-	}
+		public uint8 * input_start;
+		public uint8 * input_cur;
+		public Gum.Address input_pc;
+		public Gum.ThumbWriter output;
 
-	public struct DarwinSegment {
-		public string name;
-		public Gum.Address vm_address;
-		public uint64 vm_size;
-		public uint64 file_offset;
-		public uint64 file_size;
-		public Gum.DarwinPageProtection protection;
-	}
+		public uint inpos;
+		public uint outpos;
 
-	public struct DarwinExportDetails {
-		public string name;
-		public uint64 flags;
+		public bool eob;
+		public bool eoi;
 
-		public uint64 offset;
+		public ThumbRelocator (void * input_code, Gum.ThumbWriter output);
 
-		public uint64 stub;
-		public uint64 resolver;
+		public void reset (void * input_code, Gum.ThumbWriter output);
 
-		public int reexport_library_ordinal;
-		public string reexport_symbol;
-	}
+		public uint read_one (out void * instruction = null);
 
-	public struct DarwinSymbolDetails {
-		public string name;
-		public Gum.Address address;
-
-		public uint8 type;
-		public uint8 section;
-		public uint16 description;
-	}
-
-	[CCode (cprefix = "GUM_DARWIN_REBASE_")]
-	public enum DarwinRebaseType {
-		POINTER = 1,
-		TEXT_ABSOLUTE32,
-		TEXT_PCREL32,
-	}
-
-	[CCode (cprefix = "GUM_DARWIN_BIND_")]
-	public enum DarwinBindType {
-		POINTER = 1,
-		TEXT_ABSOLUTE32,
-		TEXT_PCREL32,
-		THREADED_TABLE,
-		THREADED_ITEMS,
-	}
-
-	[CCode (cprefix = "GUM_DARWIN_THREADED_")]
-	public enum DarwinThreadedItemType {
-		REBASE,
-		BIND
-	}
-
-	[CCode (cprefix = "GUM_DARWIN_BIND_")]
-	public enum DarwinBindOrdinal {
-		SELF            =  0,
-		MAIN_EXECUTABLE = -1,
-		FLAT_LOOKUP     = -2,
-		WEAK_LOOKUP     = -3,
-	}
-
-	[Flags]
-	[CCode (cprefix = "GUM_DARWIN_BIND_")]
-	public enum DarwinBindSymbolFlags {
-		WEAK_IMPORT         = 0x1,
-		NON_WEAK_DEFINITION = 0x8,
-	}
-
-	public const int DARWIN_EXPORT_KIND_MASK;
-
-	[CCode (cprefix = "GUM_DARWIN_EXPORT_")]
-	public enum DarwinExportSymbolKind {
-		REGULAR,
-		THREAD_LOCAL,
-		ABSOLUTE
-	}
-
-	[Flags]
-	[CCode (cprefix = "GUM_DARWIN_EXPORT_")]
-	public enum DarwinExportSymbolFlags {
-		WEAK_DEFINITION   = 0x04,
-		REEXPORT          = 0x08,
-		STUB_AND_RESOLVER = 0x10,
-	}
-
-	[CCode (has_type_id = false)]
-	public struct DarwinPort : uint {
-		[CCode (cname = "GUM_DARWIN_PORT_NULL")]
-		public const DarwinPort NULL;
-	}
-
-	[CCode (has_type_id = false)]
-	public struct DarwinPageProtection : int {
+		public void write_all ();
 	}
 
 	[Compact]
@@ -2094,6 +2756,8 @@ namespace Gum {
 
 		public bool put_xpaci_reg (Gum.Arm64Reg reg);
 
+		public void put_svc_imm (uint16 imm);
+
 		public void put_nop ();
 		public void put_brk_imm (uint16 imm);
 
@@ -2134,8 +2798,33 @@ namespace Gum {
 		public bool write_one ();
 		public void write_all ();
 
-		public static bool can_relocate (void * address, uint min_bytes, Gum.RelocationScenario scenario, out uint maximum = null, out Gum.Arm64Reg available_scratch_reg = null);
+		public static bool can_relocate (void * address, uint min_bytes, Gum.RelocationScenario scenario, Gum.RelocationPolicy policy, out uint maximum = null, out Gum.Arm64Reg available_scratch_reg = null);
+		public static bool can_relocate_within (void * address, Gum.Address pc, uint min_bytes, Gum.RelocationScenario scenario, Gum.RelocationPolicy policy, Gum.MemoryRange? code_range, out uint maximum = null, out Gum.Arm64Reg available_scratch_reg = null);
 		public static uint relocate (void * from, uint min_bytes, void * to);
+	}
+
+	[CCode (cname = "arm_reg", cprefix = "ARM_REG_")]
+	public enum ArmReg {
+		R0,
+		R1,
+		R2,
+		R3,
+		R4,
+		R5,
+		R6,
+		R7,
+		R8,
+		R9,
+		R10,
+		R11,
+		R12,
+		SP,
+		LR,
+		PC,
+		Q0,
+		Q7,
+		Q8,
+		Q15,
 	}
 
 	[CCode (cname = "arm64_reg", cprefix = "ARM64_REG_")]

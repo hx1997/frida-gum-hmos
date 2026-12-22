@@ -1,5 +1,5 @@
 /*
- * Copyright (C) 2014-2024 Ole André Vadla Ravnås <oleavr@nowsecure.com>
+ * Copyright (C) 2014-2026 Ole André Vadla Ravnås <oleavr@nowsecure.com>
  * Copyright (C)      2019 Jon Wilson <jonwilson@zepler.net>
  *
  * Licence: wxWindows Library Licence, Version 3.1
@@ -8,6 +8,8 @@
 #include "gummipsrelocator.h"
 
 #include "gummemory.h"
+
+#include <string.h>
 
 #if GLIB_SIZEOF_VOID_P == 4
 # define GUM_DEFAULT_MIPS_MODE CS_MODE_MIPS32
@@ -28,6 +30,9 @@ struct _GumCodeGenCtx
 
   GumMipsWriter * output;
 };
+
+static gboolean gum_mips_relocator_register_is_free (
+    const GumMipsRelocator * self, guint n, mips_reg reg);
 
 static gboolean gum_mips_has_delay_slot (const cs_insn * insn);
 
@@ -220,6 +225,8 @@ gum_mips_relocator_read_one (GumMipsRelocator * self,
     case MIPS_INS_BLTZL:
     case MIPS_INS_BNE:
     case MIPS_INS_BNEL:
+    case MIPS_INS_BEQZ:
+    case MIPS_INS_BNEZ:
       self->eob = TRUE;
       self->eoi = FALSE;
       self->delay_slot_pending = TRUE;
@@ -370,7 +377,6 @@ gum_mips_relocator_write_one (GumMipsRelocator * self)
 
       break;
     }
-    case MIPS_INS_J:
     case MIPS_INS_BEQ:
     case MIPS_INS_BEQL:
     case MIPS_INS_BGEZ:
@@ -383,11 +389,33 @@ gum_mips_relocator_write_one (GumMipsRelocator * self)
     case MIPS_INS_BLTZL:
     case MIPS_INS_BNE:
     case MIPS_INS_BNEL:
-      /*
-       * No implementation for these yet. There is no conditional jump
-       * instruction for MIPS and the range of branch instructions is +-128 KB.
-       * This makes things a bit tricky.
-       */
+    case MIPS_INS_BEQZ:
+    case MIPS_INS_BNEZ:
+    {
+      const cs_mips_op * op;
+      guint32 branch;
+      gconstpointer not_taken = GSIZE_TO_POINTER (insn->address);
+
+      op = &ctx.detail->operands[ctx.detail->op_count - 1];
+      g_assert_cmpint (op->type, ==, MIPS_OP_IMM);
+
+      memcpy (&branch, insn->bytes, sizeof (branch));
+      gum_mips_writer_put_instruction (ctx.output, (branch & 0xffff0000) | 3);
+      gum_mips_writer_put_bytes (ctx.output, delay_slot_insn->bytes,
+          delay_slot_insn->size);
+      gum_mips_writer_put_beq_reg_reg_label (ctx.output, MIPS_REG_ZERO,
+          MIPS_REG_ZERO, not_taken);
+
+      gum_mips_writer_put_la_reg_address (ctx.output, MIPS_REG_AT, op->imm);
+      gum_mips_writer_put_jr_reg (ctx.output, MIPS_REG_AT);
+
+      gum_mips_writer_put_label (ctx.output, not_taken);
+
+      rewritten = TRUE;
+
+      break;
+    }
+    case MIPS_INS_J:
       g_assert_not_reached ();
     default:
       rewritten = FALSE;
@@ -435,6 +463,7 @@ gboolean
 gum_mips_relocator_can_relocate (gpointer address,
                                  guint min_bytes,
                                  GumRelocationScenario scenario,
+                                 GumRelocationPolicy policy,
                                  guint * maximum,
                                  mips_reg * available_scratch_reg)
 {
@@ -484,7 +513,7 @@ gum_mips_relocator_can_relocate (gpointer address,
   }
   while (reloc_bytes < min_bytes || rl.delay_slot_pending);
 
-  if (!rl.eoi)
+  if (policy == GUM_RELOCATION_CHECKED && !rl.eoi)
   {
     csh capstone;
     cs_insn * insn;
@@ -594,32 +623,21 @@ gum_mips_relocator_can_relocate (gpointer address,
 
   if (available_scratch_reg != NULL)
   {
-    gboolean at_used;
-    guint insn_index;
+    mips_reg requested_scratch_reg = *available_scratch_reg;
 
-    at_used = FALSE;
-
-    for (insn_index = 0; insn_index != n / 4; insn_index++)
+    if (requested_scratch_reg != MIPS_REG_INVALID)
     {
-      const cs_insn * insn = rl.input_insns[insn_index];
-      const cs_mips * info = &insn->detail->mips;
-      uint8_t op_index;
-
-      for (op_index = 0; op_index != info->op_count; op_index++)
-      {
-        const cs_mips_op * op = &info->operands[op_index];
-
-        if (op->type == MIPS_OP_REG)
-        {
-          at_used |= op->reg == MIPS_REG_AT;
-        }
-      }
+      if (!gum_mips_relocator_register_is_free (&rl, n, requested_scratch_reg))
+        *available_scratch_reg = MIPS_REG_INVALID;
     }
-
-    if (!at_used)
+    else if (gum_mips_relocator_register_is_free (&rl, n, MIPS_REG_AT))
+    {
       *available_scratch_reg = MIPS_REG_AT;
+    }
     else
+    {
       *available_scratch_reg = MIPS_REG_INVALID;
+    }
   }
 
   gum_mips_relocator_clear (&rl);
@@ -630,6 +648,31 @@ gum_mips_relocator_can_relocate (gpointer address,
     *maximum = n;
 
   return n >= min_bytes;
+}
+
+static gboolean
+gum_mips_relocator_register_is_free (const GumMipsRelocator * self,
+                                     guint n,
+                                     mips_reg reg)
+{
+  guint insn_index;
+
+  for (insn_index = 0; insn_index != n / 4; insn_index++)
+  {
+    const cs_insn * insn = self->input_insns[insn_index];
+    const cs_mips * info = &insn->detail->mips;
+    uint8_t op_index;
+
+    for (op_index = 0; op_index != info->op_count; op_index++)
+    {
+      const cs_mips_op * op = &info->operands[op_index];
+
+      if (op->type == MIPS_OP_REG && op->reg == reg)
+        return FALSE;
+    }
+  }
+
+  return TRUE;
 }
 
 guint
@@ -685,6 +728,8 @@ gum_mips_has_delay_slot (const cs_insn * insn)
     case MIPS_INS_BLTZL:
     case MIPS_INS_BNE:
     case MIPS_INS_BNEL:
+    case MIPS_INS_BEQZ:
+    case MIPS_INS_BNEZ:
       return TRUE;
     default:
       return FALSE;

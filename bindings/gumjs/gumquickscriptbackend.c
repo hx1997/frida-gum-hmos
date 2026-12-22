@@ -1,5 +1,5 @@
 /*
- * Copyright (C) 2020-2025 Ole André Vadla Ravnås <oleavr@nowsecure.com>
+ * Copyright (C) 2020-2026 Ole André Vadla Ravnås <oleavr@nowsecure.com>
  * Copyright (C) 2020 Francesco Tamagni <mrmacete@protonmail.ch>
  *
  * Licence: wxWindows Library Licence, Version 3.1
@@ -11,15 +11,12 @@
 #include "gumquickscript-runtime.h"
 #include "gumquickscriptbackend-priv.h"
 #include "gumscripttask.h"
+#include "gumsourcemap.h"
 
 #include <stdlib.h>
 #include <string.h>
 
-#if G_BYTE_ORDER == G_BIG_ENDIAN
-# define GUM_QUICKJS_BYTECODE_MAGIC 0x42
-#else
-# define GUM_QUICKJS_BYTECODE_MAGIC 0x02
-#endif
+#define GUM_QUICKJS_BYTECODE_MAGIC 0x05
 
 typedef struct _GumCompileProgramOperation GumCompileProgramOperation;
 typedef struct _GumCreateScriptData GumCreateScriptData;
@@ -34,7 +31,7 @@ struct _GumQuickScriptBackend
 
   GMutex mutex;
   GRecMutex scope_mutex;
-  gboolean scope_mutex_trapped;
+  volatile gint scope_mutex_trap_depth;
 
   GumScriptScheduler * scheduler;
 };
@@ -237,7 +234,7 @@ gum_quick_script_backend_init (GumQuickScriptBackend * self)
 {
   g_mutex_init (&self->mutex);
   g_rec_mutex_init (&self->scope_mutex);
-  self->scope_mutex_trapped = FALSE;
+  self->scope_mutex_trap_depth = 0;
 
   self->scheduler = g_object_ref (gum_script_backend_get_scheduler ());
 }
@@ -266,6 +263,8 @@ gum_quick_script_backend_finalize (GObject * object)
 JSRuntime *
 gum_quick_script_backend_make_runtime (GumQuickScriptBackend * self)
 {
+  JSRuntime * rt;
+
 #ifndef HAVE_ASAN
   const JSMallocFunctions mf = {
     gum_quick_malloc,
@@ -274,10 +273,16 @@ gum_quick_script_backend_make_runtime (GumQuickScriptBackend * self)
     gum_quick_malloc_usable_size
   };
 
-  return JS_NewRuntime2 (&mf, self);
+  rt = JS_NewRuntime2 (&mf, self);
 #else
-  return JS_NewRuntime ();
+  rt = JS_NewRuntime ();
 #endif
+
+#ifdef HAVE_TINY_STACK
+  JS_SetMaxStackSize (rt, GUM_QUICK_TINY_STACK_SIZE);
+#endif
+
+  return rt;
 }
 
 GumESProgram *
@@ -417,8 +422,7 @@ gum_quick_script_backend_compile_program (GumQuickScriptBackend * self,
 
     g_array_append_val (program->entrypoints, val);
 
-    program->global_source_map =
-        gum_script_backend_extract_inline_source_map (source);
+    program->global_source_map = gum_source_map_try_extract_inline (source);
   }
 
   goto beach;
@@ -1014,6 +1018,7 @@ gum_compile_script_task_run (GumScriptTask * task,
   GError * error = NULL;
 
   rt = gum_quick_script_backend_make_runtime (self);
+  JS_SetStripInfo (rt, JS_STRIP_SOURCE);
   ctx = JS_NewContext (rt);
 
   program = gum_quick_script_backend_compile_program (self, ctx, d->name,
@@ -1025,20 +1030,13 @@ gum_compile_script_task_run (GumScriptTask * task,
     uint8_t * code;
     size_t size;
     GBytes * bytes;
-    GDestroyNotify free_impl;
 
     /* TODO: Add support for compiling ESM-flavored scripts to bytecode. */
     val = g_array_index (program->entrypoints, JSValue, 0);
 
-#ifndef HAVE_ASAN
-    free_impl = gum_free;
-#else
-    free_impl = free;
-#endif
-
     code = JS_WriteObject (ctx, &size, val, JS_WRITE_OBJ_BYTECODE);
-
-    bytes = g_bytes_new_with_free_func (code, size, free_impl, code);
+    bytes = g_bytes_new (code, size);
+    js_free (ctx, code);
 
     gum_script_task_return_pointer (task, bytes,
         (GDestroyNotify) g_bytes_unref);
@@ -1162,7 +1160,7 @@ gum_quick_script_backend_with_lock_held (GumScriptBackend * backend,
 {
   GumQuickScriptBackend * self = GUM_QUICK_SCRIPT_BACKEND (backend);
 
-  if (self->scope_mutex_trapped)
+  if (g_atomic_int_get (&self->scope_mutex_trap_depth) != 0)
   {
     func (user_data);
     return;
@@ -1178,7 +1176,7 @@ gum_quick_script_backend_is_locked (GumScriptBackend * backend)
 {
   GumQuickScriptBackend * self = GUM_QUICK_SCRIPT_BACKEND (backend);
 
-  if (self->scope_mutex_trapped)
+  if (g_atomic_int_get (&self->scope_mutex_trap_depth) != 0)
     return FALSE;
 
   if (!g_rec_mutex_trylock (&self->scope_mutex))
@@ -1192,13 +1190,20 @@ gum_quick_script_backend_is_locked (GumScriptBackend * backend)
 gboolean
 gum_quick_script_backend_is_scope_mutex_trapped (GumQuickScriptBackend * self)
 {
-  return self->scope_mutex_trapped;
+  return g_atomic_int_get (&self->scope_mutex_trap_depth) != 0;
 }
 
 void
 gum_quick_script_backend_mark_scope_mutex_trapped (GumQuickScriptBackend * self)
 {
-  self->scope_mutex_trapped = TRUE;
+  g_atomic_int_inc (&self->scope_mutex_trap_depth);
+}
+
+void
+gum_quick_script_backend_unmark_scope_mutex_trapped (
+    GumQuickScriptBackend * self)
+{
+  g_atomic_int_add (&self->scope_mutex_trap_depth, -1);
 }
 
 static GumESProgram *
@@ -1506,13 +1511,23 @@ static void *
 gum_quick_malloc (JSMallocState * state,
                   size_t size)
 {
-  return gum_malloc (size);
+  void * ptr;
+
+  ptr = gum_malloc (size);
+
+  state->malloc_count++;
+  state->malloc_size += gum_malloc_usable_size (ptr);
+
+  return ptr;
 }
 
 static void
 gum_quick_free (JSMallocState * state,
                 void * ptr)
 {
+  state->malloc_count--;
+  state->malloc_size -= gum_malloc_usable_size (ptr);
+
   gum_free (ptr);
 }
 
@@ -1521,7 +1536,16 @@ gum_quick_realloc (JSMallocState * state,
                    void * ptr,
                    size_t size)
 {
-  return gum_realloc (ptr, size);
+  void * new_ptr;
+  size_t old_size;
+
+  old_size = gum_malloc_usable_size (ptr);
+
+  new_ptr = gum_realloc (ptr, size);
+
+  state->malloc_size += gum_malloc_usable_size (new_ptr) - old_size;
+
+  return new_ptr;
 }
 
 static size_t

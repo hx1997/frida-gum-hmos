@@ -1,5 +1,5 @@
 /*
- * Copyright (C) 2020-2023 Ole André Vadla Ravnås <oleavr@nowsecure.com>
+ * Copyright (C) 2020-2026 Ole André Vadla Ravnås <oleavr@nowsecure.com>
  * Copyright (C) 2021 Abdelrahman Eid <hot3eed@gmail.com>
  *
  * Licence: wxWindows Library Licence, Version 3.1
@@ -288,6 +288,14 @@ _gum_quick_args_parse (GumQuickArgs * self,
         gum_quick_args_free_cstring_later (self, str);
 
         *va_arg (ap, const char **) = str;
+
+        break;
+      }
+      case 'r':
+      {
+        if (!_gum_quick_memory_range_get (ctx, arg, core,
+            va_arg (ap, GumMemoryRange *)))
+          goto propagate_exception;
 
         break;
       }
@@ -736,24 +744,20 @@ _gum_quick_bytes_get (JSContext * ctx,
 {
   uint8_t * data;
   size_t size;
-  JSValue exception;
-  gboolean buffer_is_empty;
   gboolean is_array_buffer;
   JSValue element = JS_NULL;
   guint8 * tmp_array = NULL;
 
   data = JS_GetArrayBuffer (ctx, &size, val);
 
-  exception = JS_GetException (ctx);
-  buffer_is_empty = data == NULL && JS_IsNull (exception);
-  JS_FreeValue (ctx, exception);
-
-  is_array_buffer = data != NULL || buffer_is_empty;
+  is_array_buffer = data != NULL || !JS_HasException (ctx);
 
   if (!is_array_buffer)
   {
     JSValue buf;
     size_t byte_offset, byte_length;
+
+    JS_FreeValue (ctx, JS_GetException (ctx));
 
     buf = JS_GetTypedArrayBuffer (ctx, val, &byte_offset, &byte_length, NULL);
     if (!JS_IsException (buf))
@@ -1304,6 +1308,54 @@ _gum_quick_enum_new (JSContext * ctx,
   return result;
 }
 
+gboolean
+_gum_quick_enum_get (JSContext * ctx,
+                     JSValueConst val,
+                     GType type,
+                     gint * value)
+{
+  gboolean success = FALSE;
+  const char * str;
+  GEnumClass * enum_class;
+  GEnumValue * enum_value;
+
+  str = JS_ToCString (ctx, val);
+  if (str == NULL)
+    return FALSE;
+
+  enum_class = g_type_class_ref (type);
+
+  enum_value = g_enum_get_value_by_nick (enum_class, str);
+  if (enum_value != NULL)
+  {
+    *value = enum_value->value;
+    success = TRUE;
+  }
+  else
+  {
+    GString * options;
+    guint i;
+
+    options = g_string_new ("");
+    for (i = 0; i != enum_class->n_values; i++)
+    {
+      if (i != 0)
+        g_string_append (options, ", ");
+      g_string_append (options, enum_class->values[i].value_nick);
+    }
+
+    _gum_quick_throw (ctx, "invalid value: %s (expected one of: %s)", str,
+        options->str);
+
+    g_string_free (options, TRUE);
+  }
+
+  g_type_class_unref (enum_class);
+  JS_FreeCString (ctx, str);
+
+  return success;
+}
+
 JSValue
 _gum_quick_native_pointer_new (JSContext * ctx,
                                gpointer ptr,
@@ -1487,11 +1539,80 @@ _gum_quick_native_resource_new (JSContext * ctx,
   res = g_slice_new (GumQuickNativeResource);
   ptr = &res->native_pointer;
   ptr->value = data;
+  res->ref_count = 1;
+  res->size = 0;
+  res->owns_pages = FALSE;
   res->notify = notify;
 
   JS_SetOpaque (wrapper, res);
 
   return wrapper;
+}
+
+JSValue
+_gum_quick_native_resource_new_from_pages (JSContext * ctx,
+                                           gpointer data,
+                                           gsize size,
+                                           GumQuickCore * core)
+{
+  JSValue wrapper;
+  GumQuickNativeResource * res;
+
+  wrapper = _gum_quick_native_resource_new (ctx, data, NULL, core);
+
+  res = JS_GetOpaque (wrapper, core->native_resource_class);
+  res->size = size;
+  res->owns_pages = TRUE;
+
+  return wrapper;
+}
+
+GumQuickNativeResource *
+_gum_quick_native_resource_try_get (JSContext * ctx,
+                                    JSValueConst val,
+                                    GumQuickCore * core)
+{
+  GumQuickNativeResource * resource;
+  JSValue handle;
+
+  resource = JS_GetOpaque (val, core->native_resource_class);
+  if (resource != NULL || !JS_IsObject (val))
+    return resource;
+
+  handle = JS_GetProperty (ctx, val, GUM_QUICK_CORE_ATOM (core, handle));
+  if (JS_IsException (handle))
+  {
+    JS_FreeValue (ctx, JS_GetException (ctx));
+    return NULL;
+  }
+
+  resource = JS_GetOpaque (handle, core->native_resource_class);
+
+  JS_FreeValue (ctx, handle);
+
+  return resource;
+}
+
+GumQuickNativeResource *
+_gum_quick_native_resource_ref (GumQuickNativeResource * resource)
+{
+  g_atomic_int_inc (&resource->ref_count);
+
+  return resource;
+}
+
+void
+_gum_quick_native_resource_unref (GumQuickNativeResource * resource)
+{
+  if (!g_atomic_int_dec_and_test (&resource->ref_count))
+    return;
+
+  if (resource->owns_pages)
+    gum_memory_free (resource->native_pointer.value, resource->size);
+  else if (resource->notify != NULL)
+    resource->notify (resource->native_pointer.value);
+
+  g_slice_free (GumQuickNativeResource, resource);
 }
 
 JSValue

@@ -1,7 +1,8 @@
 /*
- * Copyright (C) 2008-2024 Ole André Vadla Ravnås <oleavr@nowsecure.com>
+ * Copyright (C) 2008-2026 Ole André Vadla Ravnås <oleavr@nowsecure.com>
  * Copyright (C) 2023 Stefano Moioli <smxdev4@gmail.com>
  * Copyright (C) 2024 Yannis Juglaret <yjuglaret@mozilla.com>
+ * Copyright (C) 2026 Håvard Sørbø <havard@hsorbo.no>
  *
  * Licence: wxWindows Library Licence, Version 3.1
  */
@@ -34,6 +35,23 @@
 #if !defined (GUM_USE_SYSTEM_ALLOC) && defined (HAVE_FRIDA_LIBFFI)
 # include <ffi.h>
 #endif
+#ifdef HAVE_DARWIN
+# include <sys/sysctl.h>
+#endif
+#if defined (HAVE_ARM64) && defined (HAVE_LINUX)
+# include <sys/auxv.h>
+#endif
+#if defined (HAVE_ARM64) && defined (HAVE_FREEBSD)
+# include <sys/auxv.h>
+# include <machine/elf.h>
+#endif
+#if defined (HAVE_ARM) && __ARM_ARCH_ISA_THUMB < 2
+# if defined (HAVE_GETAUXVAL)
+#  include <sys/auxv.h>
+# elif defined (HAVE_QNX)
+#  include <sys/syspage.h>
+# endif
+#endif
 
 #define DEBUG_HEAP_LEAKS 0
 
@@ -57,6 +75,13 @@ static void gum_on_thread_init (void);
 static void gum_on_thread_realize (void);
 static void gum_on_thread_dispose (void);
 static void gum_on_thread_finalize (void);
+# ifdef HAVE_GLIBC
+static void gum_internal_thread_discard_dead_stack (
+    GumInternalThreadDetails * details);
+static const GumMemoryRange * gum_internal_thread_details_find_stack (
+    GumInternalThreadDetails * details, GumAddress address);
+static void gum_internal_thread_scrub_stack_down_to (GumAddress end);
+# endif
 static void gum_internal_thread_details_free (
     GumInternalThreadDetails * details);
 static void gum_on_fd_opened (gint fd, const gchar * description);
@@ -417,9 +442,77 @@ gum_on_thread_dispose (void)
 static void
 gum_on_thread_finalize (void)
 {
+#ifdef HAVE_GLIBC
+  GumInternalThreadDetails * details;
+#endif
+
   if (gum_cached_interceptor != NULL)
     gum_interceptor_unignore_current_thread (gum_cached_interceptor);
+
+#ifdef HAVE_GLIBC
+  details = g_private_get (&gum_internal_thread_details_key);
+  if (details != NULL)
+    gum_internal_thread_discard_dead_stack (details);
+#endif
 }
+
+#ifdef HAVE_GLIBC
+
+static void
+gum_internal_thread_discard_dead_stack (GumInternalThreadDetails * details)
+{
+  GumAddress sp;
+  const GumMemoryRange * stack;
+  gsize page_size;
+  GumAddress end;
+
+  sp = GUM_ADDRESS (__builtin_frame_address (0));
+  stack = gum_internal_thread_details_find_stack (details, sp);
+  if (stack == NULL)
+    return;
+
+  page_size = gum_query_page_size ();
+  end = (sp & ~GUM_ADDRESS (page_size - 1)) - page_size;
+
+  gum_internal_thread_scrub_stack_down_to (end);
+  gum_memory_discard (GSIZE_TO_POINTER (stack->base_address),
+      end - stack->base_address);
+}
+
+static const GumMemoryRange *
+gum_internal_thread_details_find_stack (
+    GumInternalThreadDetails * details,
+    GumAddress address)
+{
+  guint i;
+
+  for (i = 0; i != details->n_cloaked_ranges; i++)
+  {
+    const GumMemoryRange * range = &details->cloaked_ranges[i];
+
+    if (address >= range->base_address &&
+        address < range->base_address + range->size)
+    {
+      return range;
+    }
+  }
+
+  return NULL;
+}
+
+GUM_NOINLINE static void
+gum_internal_thread_scrub_stack_down_to (GumAddress end)
+{
+  volatile guint8 * scratch;
+  gsize size, i;
+
+  size = GUM_ADDRESS (__builtin_frame_address (0)) - end;
+  scratch = g_alloca (size);
+  for (i = 0; i != size; i++)
+    scratch[i] = 0;
+}
+
+#endif
 
 static void
 gum_internal_thread_details_free (GumInternalThreadDetails * details)
@@ -700,14 +793,18 @@ gum_do_query_cpu_features (void)
 {
   GumCpuFeatures features = 0;
   gboolean cpu_supports_avx2 = FALSE;
+  gboolean cpu_supports_avx512 = FALSE;
   gboolean cpu_supports_cet_ss = FALSE;
+  gboolean cpu_supports_cet_ibt = FALSE;
   gboolean os_enabled_xsave = FALSE;
   guint a, b, c, d;
 
   if (gum_get_cpuid (7, &a, &b, &c, &d))
   {
     cpu_supports_avx2 = (b & (1 << 5)) != 0;
+    cpu_supports_avx512 = (b & (1 << 16)) != 0;
     cpu_supports_cet_ss = (c & (1 << 7)) != 0;
+    cpu_supports_cet_ibt = (d & (1 << 20)) != 0;
   }
 
   if (gum_get_cpuid (1, &a, &b, &c, &d))
@@ -716,8 +813,14 @@ gum_do_query_cpu_features (void)
   if (cpu_supports_avx2 && os_enabled_xsave)
     features |= GUM_CPU_AVX2;
 
+  if (cpu_supports_avx512 && os_enabled_xsave)
+    features |= GUM_CPU_AVX512;
+
   if (cpu_supports_cet_ss)
     features |= GUM_CPU_CET_SS;
+
+  if (cpu_supports_cet_ibt)
+    features |= GUM_CPU_CET_IBT;
 
   return features;
 }
@@ -772,6 +875,20 @@ gum_do_query_cpu_features (void)
 # endif
 #else
   features |= GUM_CPU_THUMB_INTERWORK;
+#endif
+
+#if __ARM_ARCH_ISA_THUMB >= 2
+  features |= GUM_CPU_THUMB2;
+#elif defined (HAVE_GETAUXVAL)
+  {
+    const gchar * platform = (const gchar *) getauxval (AT_PLATFORM);
+
+    if (platform != NULL && platform[0] == 'v' && atoi (platform + 1) >= 7)
+      features |= GUM_CPU_THUMB2;
+  }
+#elif defined (HAVE_QNX)
+  if ((SYSPAGE_ENTRY (cpuinfo)->flags & ARM_CPU_FLAG_V7) != 0)
+    features |= GUM_CPU_THUMB2;
 #endif
 
 #ifdef __ARM_VFPV2__
@@ -852,12 +969,48 @@ gum_do_query_cpu_features (void)
 {
   GumCpuFeatures features = 0;
   GumDarwinAllImageInfos infos;
-  GumDarwinCpuSubtype subtype;
+  GumMachoCpuSubtype subtype;
+  gint mte = 0;
+  size_t mte_size = sizeof (mte);
 
-  gum_darwin_query_all_image_infos (mach_task_self (), &infos);
+  gum_darwin_query_all_image_infos (mach_task_self (), &infos, NULL);
 
-  subtype = *((GumDarwinCpuSubtype *) (infos.dyld_image_load_address + 8));
-  if ((subtype & GUM_DARWIN_CPU_SUBTYPE_MASK) == GUM_DARWIN_CPU_SUBTYPE_ARM64E)
+  subtype = *((GumMachoCpuSubtype *) (infos.dyld_image_load_address + 8));
+  if ((subtype & GUM_MACHO_CPU_SUBTYPE_MASK) == GUM_MACHO_CPU_SUBTYPE_ARM64E)
+    features |= GUM_CPU_PTRAUTH;
+
+  sysctlbyname ("hw.optional.arm.FEAT_MTE", &mte, &mte_size, NULL, 0);
+  if (mte)
+    features |= GUM_CPU_MTE;
+
+  return features;
+}
+
+#elif defined (HAVE_ARM64) && defined (HAVE_LINUX)
+
+#define GUM_HWCAP_PACA (1UL << 30)
+
+static GumCpuFeatures
+gum_do_query_cpu_features (void)
+{
+  GumCpuFeatures features = 0;
+
+  if ((getauxval (AT_HWCAP) & GUM_HWCAP_PACA) != 0)
+    features |= GUM_CPU_PTRAUTH;
+
+  return features;
+}
+
+#elif defined (HAVE_ARM64) && defined (HAVE_FREEBSD)
+
+static GumCpuFeatures
+gum_do_query_cpu_features (void)
+{
+  GumCpuFeatures features = 0;
+  gulong hwcap = 0;
+
+  elf_aux_info (AT_HWCAP, &hwcap, sizeof (hwcap));
+  if ((hwcap & HWCAP_PACA) != 0)
     features |= GUM_CPU_PTRAUTH;
 
   return features;

@@ -1,5 +1,5 @@
 /*
- * Copyright (C) 2022-2025 Ole André Vadla Ravnås <oleavr@nowsecure.com>
+ * Copyright (C) 2022-2026 Ole André Vadla Ravnås <oleavr@nowsecure.com>
  * Copyright (C) 2023 Francesco Tamagni <mrmacete@protonmail.ch>
  *
  * Licence: wxWindows Library Licence, Version 3.1
@@ -10,15 +10,21 @@
 #include "gum-init.h"
 #include "gummodule-elf.h"
 #include "gum/gumfreebsd.h"
+#include "gumfreebsd-priv.h"
+#ifdef HAVE_PROSPERO
+# include "gumprocess-prospero.h"
+#endif
 
 #include <dlfcn.h>
 #include <errno.h>
 #include <pthread_np.h>
 #include <stdlib.h>
+#include <string.h>
 #include <strings.h>
 #include <ucontext.h>
 #include <unistd.h>
 #include <sys/ptrace.h>
+#include <sys/syscall.h>
 #include <sys/sysctl.h>
 #include <sys/thr.h>
 #include <sys/types.h>
@@ -29,13 +35,44 @@
     ({ \
       gssize __result; \
       \
-      do __result = (gssize) (expression); \
+      do __result = (expression); \
       while (__result == -EINTR); \
       \
       __result; \
     })
 
+#define gum_sys_fork() gum_freebsd_syscall (SYS_fork, 0, 0, 0, 0)
+#define gum_sys_exit(status) gum_freebsd_syscall (SYS_exit, status, 0, 0, 0)
+#define gum_sys_socketpair(domain, type, protocol, fds) \
+    gum_freebsd_syscall (SYS_socketpair, domain, type, protocol, \
+        GPOINTER_TO_SIZE (fds))
+#define gum_sys_read(fd, buffer, length) \
+    gum_freebsd_syscall (SYS_read, fd, GPOINTER_TO_SIZE (buffer), length, 0)
+#define gum_sys_write(fd, buffer, length) \
+    gum_freebsd_syscall (SYS_write, fd, GPOINTER_TO_SIZE (buffer), length, 0)
+#define gum_sys_close(fd) gum_freebsd_syscall (SYS_close, fd, 0, 0, 0)
+#define gum_sys_waitpid(pid, status) \
+    gum_freebsd_syscall (SYS_wait4, pid, GPOINTER_TO_SIZE (status), 0, 0)
+#ifdef HAVE_PROSPERO
+# define gum_sys_ptrace(request, pid, addr, data) \
+    ({ \
+      gssize __result = _gum_prospero_ptrace (request, pid, \
+          (caddr_t) (addr), data); \
+      \
+      (__result == -1) ? -errno : __result; \
+    })
+# define gum_sys_interrupt_thread(pid, tid) \
+    gum_freebsd_syscall (SYS_kill, pid, SIGSTOP, 0, 0)
+#else
+# define gum_sys_ptrace(request, pid, addr, data) \
+    gum_freebsd_syscall (SYS_ptrace, request, pid, GPOINTER_TO_SIZE (addr), \
+        data)
+# define gum_sys_interrupt_thread(pid, tid) \
+    gum_freebsd_syscall (SYS_thr_kill2, pid, tid, SIGSTOP, 0)
+#endif
+
 typedef struct _GumModifyThreadContext GumModifyThreadContext;
+typedef struct _GumEmitRangesContext GumEmitRangesContext;
 
 struct _GumModifyThreadContext
 {
@@ -45,19 +82,39 @@ struct _GumModifyThreadContext
   lwpid_t interruptible_thread;
 };
 
+struct _GumEmitRangesContext
+{
+  GumPageProtection prot;
+  GumFoundRangeFunc func;
+  gpointer user_data;
+};
+
 static void gum_deinit_libc_module (void);
 
 static void gum_do_modify_thread (GumModifyThreadContext * ctx);
+static gboolean gum_regs_differ (const struct reg * a, const struct reg * b);
+static void gum_apply_modified_regs (lwpid_t thread,
+    const struct reg * observed, const struct reg * modified);
+static void gum_merge_regs (struct reg * current, const struct reg * observed,
+    const struct reg * modified);
 static gboolean gum_read_chunk (gint fd, gpointer buffer, gsize length);
 static gboolean gum_write_chunk (gint fd, gconstpointer buffer, gsize length);
 static gboolean gum_wait_for_child_signal (pid_t pid, gint expected_signal);
-
-static void gum_store_cpu_context (GumThreadId thread_id,
-    GumCpuContext * cpu_context, gpointer user_data);
+static gssize gum_freebsd_syscall (gsize n, gsize a, gsize b, gsize c,
+    gsize d);
 
 static gchar * gum_query_program_path_for_target (int target, GError ** error);
 
+#ifndef HAVE_PROSPERO
+static struct kinfo_proc * gum_query_threads (guint * count);
+static gboolean gum_thread_details_from_proc (GumThreadDetails * thread,
+    const struct kinfo_proc * p, GumThreadFlags flags);
+static void gum_store_cpu_context (GumThreadId thread_id,
+    GumCpuContext * cpu_context, gpointer user_data);
 static GumThreadState gum_thread_state_from_proc (const struct kinfo_proc * p);
+#endif
+static gboolean gum_emit_range_from_vm_entry (
+    const struct kinfo_vmentry * entry, gpointer user_data);
 static GumPageProtection gum_page_protection_from_vmentry (int native_prot);
 
 static GumModule * gum_libc_module;
@@ -135,6 +192,40 @@ gum_process_has_thread (GumThreadId thread_id)
   return thr_kill (thread_id, 0) == 0;
 }
 
+GumThreadDetails *
+gum_process_find_thread_by_id (GumThreadId thread_id,
+                               GumThreadFlags flags)
+{
+#ifdef HAVE_PROSPERO
+  return _gum_prospero_find_thread_by_id (thread_id, flags);
+#else
+  GumThreadDetails * result = NULL;
+  struct kinfo_proc * threads;
+  guint n, i;
+
+  threads = gum_query_threads (&n);
+  if (threads == NULL)
+    return NULL;
+
+  for (i = 0; i != n; i++)
+  {
+    const struct kinfo_proc * p = &threads[i];
+    GumThreadDetails thread = { 0, };
+
+    if (p->ki_tid != thread_id)
+      continue;
+
+    if (gum_thread_details_from_proc (&thread, p, flags))
+      result = gum_thread_details_copy (&thread);
+    break;
+  }
+
+  g_free (threads);
+
+  return result;
+#endif
+}
+
 gboolean
 gum_process_modify_thread (GumThreadId thread_id,
                            GumModifyThreadFunc func,
@@ -145,6 +236,9 @@ gum_process_modify_thread (GumThreadId thread_id,
 
   if (thread_id == gum_process_get_current_thread_id ())
   {
+#ifdef HAVE_PROSPERO
+    success = _gum_prospero_modify_current_thread (thread_id, func, user_data);
+#else
     ucontext_t uc;
     volatile gboolean modified = FALSE;
 
@@ -162,49 +256,55 @@ gum_process_modify_thread (GumThreadId thread_id,
     }
 
     success = TRUE;
+#endif
   }
   else
   {
     GumModifyThreadContext ctx;
-    gint child, fd;
+    gssize child;
+    gint fd;
+    struct reg regs;
     GumCpuContext cpu_context;
     guint i;
     guint8 close_ack;
-    ssize_t n;
+    gssize n;
     int status;
 
-    if (socketpair (AF_UNIX, SOCK_STREAM, 0, ctx.fd) != 0)
+    if (gum_sys_socketpair (AF_UNIX, SOCK_STREAM, 0, ctx.fd) != 0)
       return FALSE;
     ctx.pid = getpid ();
     ctx.target_thread = thread_id;
     ctx.interruptible_thread = pthread_getthreadid_np ();
 
-    child = fork ();
-    if (child == -1)
+    child = gum_sys_fork ();
+    if (child < 0)
       goto beach;
     if (child == 0)
     {
       gum_do_modify_thread (&ctx);
-      _Exit (0);
+      gum_sys_exit (0);
     }
 
     fd = ctx.fd[0];
-    close (ctx.fd[1]);
+    gum_sys_close (ctx.fd[1]);
     ctx.fd[1] = -1;
 
-    if (!gum_read_chunk (fd, &cpu_context, sizeof (GumCpuContext)))
+    if (!gum_read_chunk (fd, &regs, sizeof (regs)))
       goto beach;
 
+    gum_freebsd_parse_regs (&regs, &cpu_context);
     func (thread_id, &cpu_context, user_data);
+    gum_freebsd_unparse_regs (&cpu_context, &regs);
 
-    if (!gum_write_chunk (fd, &cpu_context, sizeof (GumCpuContext)))
+    if (!gum_write_chunk (fd, &regs, sizeof (regs)))
       goto beach;
 
-    n = GUM_TEMP_FAILURE_RETRY (read (fd, &close_ack, sizeof (close_ack)));
+    n = GUM_TEMP_FAILURE_RETRY (
+        gum_sys_read (fd, &close_ack, sizeof (close_ack)));
     if (n != 0)
       goto beach;
 
-    waitpid (child, &status, 0);
+    GUM_TEMP_FAILURE_RETRY (gum_sys_waitpid (child, &status));
 
     success = TRUE;
 
@@ -213,7 +313,7 @@ beach:
     {
       gint sockfd = ctx.fd[i];
       if (sockfd != -1)
-        close (sockfd);
+        gum_sys_close (sockfd);
     }
   }
 
@@ -225,52 +325,97 @@ gum_do_modify_thread (GumModifyThreadContext * ctx)
 {
   const gint fd = ctx->fd[1];
   gboolean attached;
-  struct reg regs;
-  GumCpuContext cpu_context;
+  struct reg observed, modified;
 
   attached = FALSE;
 
-  close (ctx->fd[0]);
+  gum_sys_close (ctx->fd[0]);
   ctx->fd[0] = -1;
 
-  if (ptrace (PT_ATTACH, ctx->pid, NULL, 0) != 0)
+  if (gum_sys_ptrace (PT_ATTACH, ctx->pid, NULL, 0) != 0)
     goto beach;
   attached = TRUE;
   if (!gum_wait_for_child_signal (ctx->pid, SIGSTOP))
     goto beach;
 
-  if (ptrace (PT_GETREGS, ctx->target_thread, (caddr_t) &regs, 0) != 0)
+  if (gum_sys_ptrace (PT_GETREGS, ctx->target_thread, &observed, 0) != 0)
     goto beach;
-  if (ptrace (PT_SUSPEND, ctx->target_thread, NULL, 0) != 0)
+  if (gum_sys_ptrace (PT_SUSPEND, ctx->target_thread, NULL, 0) != 0)
     goto beach;
-  if (ptrace (PT_CONTINUE, ctx->pid, GSIZE_TO_POINTER (1), 0) != 0)
-    goto beach;
-
-  gum_freebsd_parse_regs (&regs, &cpu_context);
-  if (!gum_write_chunk (fd, &cpu_context, sizeof (GumCpuContext)))
+  if (gum_sys_ptrace (PT_CONTINUE, ctx->pid, GSIZE_TO_POINTER (1), 0) != 0)
     goto beach;
 
-  if (!gum_read_chunk (fd, &cpu_context, sizeof (GumCpuContext)))
+  if (!gum_write_chunk (fd, &observed, sizeof (observed)))
     goto beach;
-  gum_freebsd_unparse_regs (&cpu_context, &regs);
 
-  if (thr_kill2 (ctx->pid, ctx->interruptible_thread, SIGSTOP) != 0)
+  if (!gum_read_chunk (fd, &modified, sizeof (modified)))
+    goto beach;
+
+  if (gum_sys_interrupt_thread (ctx->pid, ctx->interruptible_thread) != 0)
     goto beach;
   if (!gum_wait_for_child_signal (ctx->pid, SIGSTOP))
     goto beach;
-  if (ptrace (PT_SETREGS, ctx->target_thread, (caddr_t) &regs, 0) != 0)
-    goto beach;
+  if (gum_regs_differ (&modified, &observed))
+    gum_apply_modified_regs (ctx->target_thread, &observed, &modified);
 
   goto beach;
 
 beach:
   {
     if (attached)
-      ptrace (PT_DETACH, ctx->pid, NULL, 0);
+      gum_sys_ptrace (PT_DETACH, ctx->pid, NULL, 0);
 
-    close (fd);
+    gum_sys_close (fd);
 
     return;
+  }
+}
+
+static gboolean
+gum_regs_differ (const struct reg * a,
+                 const struct reg * b)
+{
+  const guint8 * x = (const guint8 *) a;
+  const guint8 * y = (const guint8 *) b;
+  gsize i;
+
+  for (i = 0; i != sizeof (struct reg); i++)
+  {
+    if (x[i] != y[i])
+      return TRUE;
+  }
+
+  return FALSE;
+}
+
+static void
+gum_apply_modified_regs (lwpid_t thread,
+                         const struct reg * observed,
+                         const struct reg * modified)
+{
+  struct reg regs;
+
+  if (gum_sys_ptrace (PT_GETREGS, thread, &regs, 0) != 0)
+    return;
+
+  gum_merge_regs (&regs, observed, modified);
+  gum_sys_ptrace (PT_SETREGS, thread, &regs, 0);
+}
+
+static void
+gum_merge_regs (struct reg * current,
+                const struct reg * observed,
+                const struct reg * modified)
+{
+  guint8 * c = (guint8 *) current;
+  const guint8 * o = (const guint8 *) observed;
+  const guint8 * m = (const guint8 *) modified;
+  gsize i;
+
+  for (i = 0; i != sizeof (struct reg); i++)
+  {
+    if (m[i] != o[i])
+      c[i] = m[i];
   }
 }
 
@@ -286,7 +431,7 @@ gum_read_chunk (gint fd,
   {
     ssize_t n;
 
-    n = GUM_TEMP_FAILURE_RETRY (read (fd, cursor, remaining));
+    n = GUM_TEMP_FAILURE_RETRY (gum_sys_read (fd, cursor, remaining));
     if (n <= 0)
       return FALSE;
 
@@ -309,7 +454,7 @@ gum_write_chunk (gint fd,
   {
     ssize_t n;
 
-    n = GUM_TEMP_FAILURE_RETRY (write (fd, cursor, remaining));
+    n = GUM_TEMP_FAILURE_RETRY (gum_sys_write (fd, cursor, remaining));
     if (n <= 0)
       return FALSE;
 
@@ -326,7 +471,7 @@ gum_wait_for_child_signal (pid_t pid,
 {
   int status;
 
-  if (waitpid (pid, &status, 0) == -1)
+  if (GUM_TEMP_FAILURE_RETRY (gum_sys_waitpid (pid, &status)) < 0)
     return FALSE;
 
   if (!WIFSTOPPED (status))
@@ -335,15 +480,121 @@ gum_wait_for_child_signal (pid_t pid,
   return WSTOPSIG (status) == expected_signal;
 }
 
+static gssize
+gum_freebsd_syscall (gsize n,
+                     gsize a,
+                     gsize b,
+                     gsize c,
+                     gsize d)
+{
+  gssize result;
+
+#if defined (HAVE_PROSPERO)
+  result = syscall (n, a, b, c, d);
+  if (result == -1)
+    result = -errno;
+#elif defined (HAVE_I386) && GLIB_SIZEOF_VOID_P == 4
+  asm volatile (
+      "pushl %%edx\n\t"
+      "pushl %%ecx\n\t"
+      "pushl %%edi\n\t"
+      "pushl %%esi\n\t"
+      "pushl %%eax\n\t"
+      "int $0x80\n\t"
+      "jnc 1f\n\t"
+      "negl %%eax\n\t"
+      "1:\n\t"
+      "addl $20, %%esp\n\t"
+      : "=a" (result),
+        "+c" (c),
+        "+d" (d)
+      : "0" (n),
+        "S" (a),
+        "D" (b)
+      : "memory", "cc"
+  );
+#elif defined (HAVE_I386) && GLIB_SIZEOF_VOID_P == 8
+  register gsize r10 asm ("r10") = d;
+
+  asm volatile (
+      "syscall\n\t"
+      "jnc 1f\n\t"
+      "negq %%rax\n\t"
+      "1:\n\t"
+      : "=a" (result),
+        "+D" (a),
+        "+S" (b),
+        "+d" (c),
+        "+r" (r10)
+      : "0" (n)
+      : "rcx", "r8", "r9", "r11", "memory", "cc"
+  );
+#elif defined (HAVE_ARM64)
+  register gsize x8 asm ("x8") = n;
+  register gsize x0 asm ("x0") = a;
+  register gsize x1 asm ("x1") = b;
+  register gsize x2 asm ("x2") = c;
+  register gsize x3 asm ("x3") = d;
+
+  asm volatile (
+      "svc 0\n\t"
+      "b.cc 1f\n\t"
+      "neg x0, x0\n\t"
+      "1:\n\t"
+      : "+r" (x0),
+        "+r" (x1),
+        "+r" (x2),
+        "+r" (x3)
+      : "r" (x8)
+      : "memory", "cc"
+  );
+
+  result = x0;
+#else
+# error FIXME
+#endif
+
+  return result;
+}
+
 void
 _gum_process_enumerate_threads (GumFoundThreadFunc func,
                                 gpointer user_data,
                                 GumThreadFlags flags)
 {
-  int mib[4];
-  struct kinfo_proc * threads = NULL;
-  size_t size;
+#ifdef HAVE_PROSPERO
+  _gum_prospero_enumerate_threads (func, user_data, flags);
+#else
+  struct kinfo_proc * threads;
   guint n, i;
+
+  threads = gum_query_threads (&n);
+  if (threads == NULL)
+    return;
+
+  for (i = 0; i != n; i++)
+  {
+    GumThreadDetails thread = { 0, };
+
+    if (!gum_thread_details_from_proc (&thread, &threads[i], flags))
+      continue;
+
+    if (!func (&thread, user_data))
+      break;
+  }
+
+  g_free (threads);
+#endif
+}
+
+#ifndef HAVE_PROSPERO
+
+static struct kinfo_proc *
+gum_query_threads (guint * count)
+{
+  struct kinfo_proc * threads = NULL;
+  int mib[4];
+  size_t size;
 
   mib[0] = CTL_KERN;
   mib[1] = KERN_PROC;
@@ -352,7 +603,7 @@ _gum_process_enumerate_threads (GumFoundThreadFunc func,
 
   size = 0;
   if (sysctl (mib, G_N_ELEMENTS (mib), NULL, &size, NULL, 0) != 0)
-    goto beach;
+    return NULL;
 
   while (TRUE)
   {
@@ -367,48 +618,50 @@ _gum_process_enumerate_threads (GumFoundThreadFunc func,
 
     still_too_small = errno == ENOMEM && size == previous_size;
     if (!still_too_small)
-      goto beach;
+    {
+      g_free (threads);
+      return NULL;
+    }
 
     size += size / 10;
   }
 
-  n = size / sizeof (struct kinfo_proc);
-  for (i = 0; i != n; i++)
+  *count = size / sizeof (struct kinfo_proc);
+
+  return threads;
+}
+
+static gboolean
+gum_thread_details_from_proc (GumThreadDetails * thread,
+                              const struct kinfo_proc * p,
+                              GumThreadFlags flags)
+{
+  thread->id = p->ki_tid;
+
+  if ((flags & GUM_THREAD_FLAGS_NAME) != 0)
   {
-    struct kinfo_proc * p = &threads[i];
-    GumThreadDetails thread = { 0, };
-
-    thread.id = p->ki_tid;
-
-    if ((flags & GUM_THREAD_FLAGS_NAME) != 0)
+    if (p->ki_tdname[0] != '\0')
     {
-      if (p->ki_tdname[0] != '\0')
-      {
-        thread.name = p->ki_tdname;
-        thread.flags |= GUM_THREAD_FLAGS_NAME;
-      }
+      thread->name = p->ki_tdname;
+      thread->flags |= GUM_THREAD_FLAGS_NAME;
     }
-
-    if ((flags & GUM_THREAD_FLAGS_STATE) != 0)
-    {
-      thread.state = gum_thread_state_from_proc (p);
-      thread.flags |= GUM_THREAD_FLAGS_STATE;
-    }
-
-    if ((flags & GUM_THREAD_FLAGS_CPU_CONTEXT) != 0)
-    {
-      if (!gum_process_modify_thread (thread.id, gum_store_cpu_context,
-            &thread.cpu_context, GUM_MODIFY_THREAD_FLAGS_ABORT_SAFELY))
-        continue;
-      thread.flags |= GUM_THREAD_FLAGS_CPU_CONTEXT;
-    }
-
-    if (!func (&thread, user_data))
-      break;
   }
 
-beach:
-  g_free (threads);
+  if ((flags & GUM_THREAD_FLAGS_STATE) != 0)
+  {
+    thread->state = gum_thread_state_from_proc (p);
+    thread->flags |= GUM_THREAD_FLAGS_STATE;
+  }
+
+  if ((flags & GUM_THREAD_FLAGS_CPU_CONTEXT) != 0)
+  {
+    if (!gum_process_modify_thread (thread->id, gum_store_cpu_context,
+          &thread->cpu_context, GUM_MODIFY_THREAD_FLAGS_ABORT_SAFELY))
+      return FALSE;
+    thread->flags |= GUM_THREAD_FLAGS_CPU_CONTEXT;
+  }
+
+  return TRUE;
 }
 
 static void
@@ -418,6 +671,8 @@ gum_store_cpu_context (GumThreadId thread_id,
 {
   memcpy (user_data, cpu_context, sizeof (GumCpuContext));
 }
+
+#endif
 
 gchar *
 gum_freebsd_query_program_path_for_self (GError ** error)
@@ -495,6 +750,53 @@ gum_freebsd_enumerate_ranges (pid_t pid,
                               GumFoundRangeFunc func,
                               gpointer user_data)
 {
+  GumEmitRangesContext ctx;
+
+  ctx.prot = prot;
+  ctx.func = func;
+  ctx.user_data = user_data;
+
+  _gum_freebsd_enumerate_vm_entries (pid, gum_emit_range_from_vm_entry, &ctx);
+}
+
+static gboolean
+gum_emit_range_from_vm_entry (const struct kinfo_vmentry * entry,
+                              gpointer user_data)
+{
+  GumEmitRangesContext * ctx = user_data;
+  GumRangeDetails details;
+  GumMemoryRange range;
+  GumFileMapping file;
+
+  range.base_address = entry->kve_start;
+  range.size = entry->kve_end - entry->kve_start;
+
+  details.range = &range;
+  details.protection = gum_page_protection_from_vmentry (entry->kve_protection);
+  if (entry->kve_type == KVME_TYPE_VNODE)
+  {
+    file.path = entry->kve_path;
+    file.offset = entry->kve_offset;
+    file.size = entry->kve_vn_size;
+
+    details.file = &file;
+  }
+  else
+  {
+    details.file = NULL;
+  }
+
+  if ((details.protection & ctx->prot) != ctx->prot)
+    return TRUE;
+
+  return ctx->func (&details, ctx->user_data);
+}
+
+void
+_gum_freebsd_enumerate_vm_entries (pid_t pid,
+                                   GumFoundVmEntryFunc func,
+                                   gpointer user_data)
+{
   int mib[4];
   gpointer entries = NULL;
   gpointer cursor, end;
@@ -532,37 +834,13 @@ gum_freebsd_enumerate_ranges (pid_t pid,
 
   while (cursor != end)
   {
-    struct kinfo_vmentry * e = cursor;
-    GumRangeDetails details;
-    GumMemoryRange range;
-    GumFileMapping file;
+    const struct kinfo_vmentry * e = cursor;
 
     if (e->kve_structsize == 0)
       break;
 
-    range.base_address = e->kve_start;
-    range.size = e->kve_end - e->kve_start;
-
-    details.range = &range;
-    details.protection = gum_page_protection_from_vmentry (e->kve_protection);
-    if (e->kve_type == KVME_TYPE_VNODE)
-    {
-      file.path = e->kve_path;
-      file.offset = e->kve_offset;
-      file.size = e->kve_vn_size;
-
-      details.file = &file;
-    }
-    else
-    {
-      details.file = NULL;
-    }
-
-    if ((details.protection & prot) == prot)
-    {
-      if (!func (&details, user_data))
-        goto beach;
-    }
+    if (!func (e, user_data))
+      goto beach;
 
     cursor += e->kve_structsize;
   }
@@ -696,6 +974,8 @@ gum_thread_unset_hardware_watchpoint (GumThreadId thread_id,
   return FALSE;
 }
 
+#ifndef HAVE_PROSPERO
+
 static GumThreadState
 gum_thread_state_from_proc (const struct kinfo_proc * p)
 {
@@ -717,6 +997,8 @@ gum_thread_state_from_proc (const struct kinfo_proc * p)
   }
 }
 
+#endif
+
 static GumPageProtection
 gum_page_protection_from_vmentry (int native_prot)
 {
@@ -736,7 +1018,22 @@ void
 gum_freebsd_parse_ucontext (const ucontext_t * uc,
                             GumCpuContext * ctx)
 {
-#if defined (HAVE_I386) && GLIB_SIZEOF_VOID_P == 8
+#if defined (HAVE_I386) && GLIB_SIZEOF_VOID_P == 4
+  const mcontext_t * mc = &uc->uc_mcontext;
+
+  ctx->eip = mc->mc_eip;
+
+  ctx->edi = mc->mc_edi;
+  ctx->esi = mc->mc_esi;
+  ctx->ebp = mc->mc_ebp;
+  ctx->esp = mc->mc_esp;
+  ctx->ebx = mc->mc_ebx;
+  ctx->edx = mc->mc_edx;
+  ctx->ecx = mc->mc_ecx;
+  ctx->eax = mc->mc_eax;
+
+  ctx->xmm = NULL;
+#elif defined (HAVE_I386) && GLIB_SIZEOF_VOID_P == 8
   const mcontext_t * mc = &uc->uc_mcontext;
 
   ctx->rip = mc->mc_rip;
@@ -758,6 +1055,9 @@ gum_freebsd_parse_ucontext (const ucontext_t * uc,
   ctx->rdx = mc->mc_rdx;
   ctx->rcx = mc->mc_rcx;
   ctx->rax = mc->mc_rax;
+
+  ctx->xmm = (GumX86VectorReg *)
+      ((const guint8 *) mc->mc_fpstate + GUM_FXSAVE_OFFSET_XMM);
 #elif defined (HAVE_ARM64)
   const struct gpregs * gp = &uc->uc_mcontext.mc_gpregs;
   gsize i;
@@ -784,7 +1084,20 @@ void
 gum_freebsd_unparse_ucontext (const GumCpuContext * ctx,
                               ucontext_t * uc)
 {
-#if defined (HAVE_I386) && GLIB_SIZEOF_VOID_P == 8
+#if defined (HAVE_I386) && GLIB_SIZEOF_VOID_P == 4
+  mcontext_t * mc = &uc->uc_mcontext;
+
+  mc->mc_eip = ctx->eip;
+
+  mc->mc_edi = ctx->edi;
+  mc->mc_esi = ctx->esi;
+  mc->mc_ebp = ctx->ebp;
+  mc->mc_esp = ctx->esp;
+  mc->mc_ebx = ctx->ebx;
+  mc->mc_edx = ctx->edx;
+  mc->mc_ecx = ctx->ecx;
+  mc->mc_eax = ctx->eax;
+#elif defined (HAVE_I386) && GLIB_SIZEOF_VOID_P == 8
   mcontext_t * mc = &uc->uc_mcontext;
 
   mc->mc_rip = ctx->rip;
@@ -829,7 +1142,20 @@ void
 gum_freebsd_parse_regs (const struct reg * regs,
                         GumCpuContext * ctx)
 {
-#if defined (HAVE_I386) && GLIB_SIZEOF_VOID_P == 8
+#if defined (HAVE_I386) && GLIB_SIZEOF_VOID_P == 4
+  ctx->eip = regs->r_eip;
+
+  ctx->edi = regs->r_edi;
+  ctx->esi = regs->r_esi;
+  ctx->ebp = regs->r_ebp;
+  ctx->esp = regs->r_esp;
+  ctx->ebx = regs->r_ebx;
+  ctx->edx = regs->r_edx;
+  ctx->ecx = regs->r_ecx;
+  ctx->eax = regs->r_eax;
+
+  ctx->xmm = NULL;
+#elif defined (HAVE_I386) && GLIB_SIZEOF_VOID_P == 8
   ctx->rip = regs->r_rip;
 
   ctx->r15 = regs->r_r15;
@@ -849,6 +1175,8 @@ gum_freebsd_parse_regs (const struct reg * regs,
   ctx->rdx = regs->r_rdx;
   ctx->rcx = regs->r_rcx;
   ctx->rax = regs->r_rax;
+
+  ctx->xmm = NULL;
 #elif defined (HAVE_ARM64)
   gsize i;
 
@@ -868,7 +1196,18 @@ void
 gum_freebsd_unparse_regs (const GumCpuContext * ctx,
                           struct reg * regs)
 {
-#if defined (HAVE_I386) && GLIB_SIZEOF_VOID_P == 8
+#if defined (HAVE_I386) && GLIB_SIZEOF_VOID_P == 4
+  regs->r_eip = ctx->eip;
+
+  regs->r_edi = ctx->edi;
+  regs->r_esi = ctx->esi;
+  regs->r_ebp = ctx->ebp;
+  regs->r_esp = ctx->esp;
+  regs->r_ebx = ctx->ebx;
+  regs->r_edx = ctx->edx;
+  regs->r_ecx = ctx->ecx;
+  regs->r_eax = ctx->eax;
+#elif defined (HAVE_I386) && GLIB_SIZEOF_VOID_P == 8
   regs->r_rip = ctx->rip;
 
   regs->r_r15 = ctx->r15;

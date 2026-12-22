@@ -1,5 +1,5 @@
 /*
- * Copyright (C) 2015-2025 Ole André Vadla Ravnås <oleavr@nowsecure.com>
+ * Copyright (C) 2015-2026 Ole André Vadla Ravnås <oleavr@nowsecure.com>
  * Copyright (C) 2023 Francesco Tamagni <mrmacete@protonmail.ch>
  *
  * Licence: wxWindows Library Licence, Version 3.1
@@ -14,12 +14,29 @@
 #include <devctl.h>
 #include <dlfcn.h>
 #include <fcntl.h>
+#include <process.h>
 #include <sys/elf.h>
 #include <sys/neutrino.h>
 #include <sys/procfs.h>
 #include <ucontext.h>
 
 #define GUM_PSR_THUMB 0x20
+#define GUM_THREAD_ID_LIMIT 32768
+#define GUM_BRIDGES_PER_PAGE 512
+#define GUM_BRIDGE_SIZE 8
+#define GUM_BRIDGE_THUMB_ENTRY 0
+#define GUM_BRIDGE_ARM_ENTRY 4
+#define GUM_ARM_PC_OFFSET 8
+
+#ifdef HAVE_ARM
+typedef struct _GumInstructionSetBridge GumInstructionSetBridge;
+
+struct _GumInstructionSetBridge
+{
+  guint8 * code;
+  guint32 * target;
+};
+#endif
 
 static void gum_deinit_libc_module (void);
 
@@ -33,9 +50,28 @@ static void gum_cpu_context_from_qnx (const debug_greg_t * gregs,
 static void gum_cpu_context_to_qnx (const GumCpuContext * ctx,
     debug_greg_t * gregs);
 
+#ifdef HAVE_ARM
+static void gum_obtain_instruction_set_bridge (GumThreadId thread_id,
+    GumInstructionSetBridge * bridge);
+static guint8 * gum_make_instruction_set_bridges (void);
+static void gum_resolve_bridged_pc (const GumInstructionSetBridge * bridge,
+    GumCpuContext * ctx);
+static void gum_bridge_instruction_set_change (
+    const GumInstructionSetBridge * bridge, guint32 psr, GumCpuContext * ctx);
+static void gum_deinit_instruction_set_bridges (void);
+#endif
+static gboolean gum_transfer_thread_gregs (GumThreadId thread_id,
+    procfs_greg * gregs, gboolean write_back);
+static gboolean gum_collect_thread_details (GumThreadDetails * details,
+    const debug_thread_t * thread, GumThreadFlags flags, gchar * name_buffer);
 static GumThreadState gum_thread_state_from_system_thread_state (int state);
 
 static GumModule * gum_libc_module;
+#ifdef HAVE_ARM
+static guint8 * gum_instruction_set_bridges[
+    GUM_THREAD_ID_LIMIT / GUM_BRIDGES_PER_PAGE];
+static gint gum_instruction_set_bridge_pages = 0;
+#endif
 
 GumModule *
 gum_process_get_libc_module (void)
@@ -119,6 +155,32 @@ beach:
   return found;
 }
 
+GumThreadDetails *
+gum_process_find_thread_by_id (GumThreadId thread_id,
+                               GumThreadFlags flags)
+{
+  GumThreadDetails * result = NULL;
+  gint fd;
+  debug_thread_t thread = { 0, };
+  GumThreadDetails details = { 0, };
+  gchar thread_name[_NTO_THREAD_NAME_MAX];
+
+  fd = open ("/proc/self/as", O_RDONLY);
+  g_assert (fd != -1);
+
+  thread.tid = thread_id;
+  if (devctl (fd, DCMD_PROC_TIDSTATUS, &thread, sizeof (thread), NULL) == 0 &&
+      thread.tid == thread_id && thread.state != STATE_DEAD)
+  {
+    if (gum_collect_thread_details (&details, &thread, flags, thread_name))
+      result = gum_thread_details_copy (&details);
+  }
+
+  close (fd);
+
+  return result;
+}
+
 gboolean
 gum_process_modify_thread (GumThreadId thread_id,
                            GumModifyThreadFunc func,
@@ -127,23 +189,180 @@ gum_process_modify_thread (GumThreadId thread_id,
 {
   gboolean success = FALSE;
   gboolean holding = FALSE;
-  pid_t child;
-  int status;
+  procfs_greg gregs;
+  GumCpuContext cpu_context;
+#ifdef HAVE_ARM
+  GumInstructionSetBridge bridge;
+
+  gum_obtain_instruction_set_bridge (thread_id, &bridge);
+#endif
 
   if (ThreadCtl (_NTO_TCTL_ONE_THREAD_HOLD, GSIZE_TO_POINTER (thread_id)) == -1)
     goto beach;
   holding = TRUE;
 
+  if (!gum_transfer_thread_gregs (thread_id, &gregs, FALSE))
+    goto beach;
+
+  gum_cpu_context_from_qnx (&gregs, &cpu_context);
+#ifdef HAVE_ARM
+  gum_resolve_bridged_pc (&bridge, &cpu_context);
+#endif
+  func (thread_id, &cpu_context, user_data);
+#ifdef HAVE_ARM
+  gum_bridge_instruction_set_change (&bridge, gregs.arm.spsr, &cpu_context);
+#endif
+  gum_cpu_context_to_qnx (&cpu_context, &gregs);
+
+  success = gum_transfer_thread_gregs (thread_id, &gregs, TRUE);
+
+beach:
+  if (holding)
+    ThreadCtl (_NTO_TCTL_ONE_THREAD_CONT, GSIZE_TO_POINTER (thread_id));
+
+  return success;
+}
+
+#ifdef HAVE_ARM
+
+static void
+gum_obtain_instruction_set_bridge (GumThreadId thread_id,
+                                   GumInstructionSetBridge * bridge)
+{
+  guint8 ** page = &gum_instruction_set_bridges[
+      thread_id / GUM_BRIDGES_PER_PAGE];
+  const guint index = thread_id % GUM_BRIDGES_PER_PAGE;
+  guint8 * bridges;
+
+  bridges = g_atomic_pointer_get (page);
+  if (bridges == NULL)
+  {
+    guint8 * fresh = gum_make_instruction_set_bridges ();
+
+    if (g_atomic_pointer_compare_and_exchange (page, NULL, fresh))
+    {
+      if (g_atomic_int_add (&gum_instruction_set_bridge_pages, 1) == 0)
+        _gum_register_destructor (gum_deinit_instruction_set_bridges);
+    }
+    else
+    {
+      gum_memory_free (fresh, 2 * gum_query_page_size ());
+    }
+
+    bridges = g_atomic_pointer_get (page);
+  }
+
+  bridge->code = bridges + (index * GUM_BRIDGE_SIZE);
+  bridge->target = (guint32 *) (bridges + gum_query_page_size ()) + index;
+}
+
+static guint8 *
+gum_make_instruction_set_bridges (void)
+{
+  const gsize page_size = gum_query_page_size ();
+  guint8 * bridges;
+  guint i;
+
+  bridges = gum_memory_allocate (NULL, 2 * page_size, page_size, GUM_PAGE_RW);
+
+  for (i = 0; i != GUM_BRIDGES_PER_PAGE; i++)
+  {
+    guint32 * code = (guint32 *) (bridges + (i * GUM_BRIDGE_SIZE));
+    const gsize distance = (page_size + (i * 4)) -
+        ((i * GUM_BRIDGE_SIZE) + GUM_BRIDGE_ARM_ENTRY + GUM_ARM_PC_OFFSET);
+
+    code[0] = GUINT32_TO_LE (0x46c04778); /* bx pc; nop */
+    code[1] = GUINT32_TO_LE (0xe59ff000 | distance); /* ldr pc, [pc, #d] */
+  }
+
+  gum_mprotect (bridges, page_size, GUM_PAGE_RX);
+  gum_clear_cache (bridges, page_size);
+
+  return bridges;
+}
+
+static void
+gum_resolve_bridged_pc (const GumInstructionSetBridge * bridge,
+                        GumCpuContext * ctx)
+{
+  const gboolean is_thumb = (ctx->cpsr & GUM_PSR_THUMB) != 0;
+  guint32 target;
+
+  if (ctx->pc != GPOINTER_TO_SIZE (bridge->code) +
+      (is_thumb ? GUM_BRIDGE_THUMB_ENTRY : GUM_BRIDGE_ARM_ENTRY))
+  {
+    return;
+  }
+
+  target = *bridge->target;
+
+  ctx->pc = target & ~1U;
+  if ((target & 1) != 0)
+    ctx->cpsr |= GUM_PSR_THUMB;
+  else
+    ctx->cpsr &= ~GUM_PSR_THUMB;
+}
+
+static void
+gum_bridge_instruction_set_change (const GumInstructionSetBridge * bridge,
+                                   guint32 psr,
+                                   GumCpuContext * ctx)
+{
+  const gboolean is_thumb = (psr & GUM_PSR_THUMB) != 0;
+  const gboolean wants_thumb =
+      (ctx->cpsr & GUM_PSR_THUMB) != 0 || (ctx->pc & 1) != 0;
+  const guint32 target = ctx->pc & ~1U;
+
+  ctx->cpsr = (ctx->cpsr & ~GUM_PSR_THUMB) | (psr & GUM_PSR_THUMB);
+
+  if (wants_thumb == is_thumb)
+  {
+    ctx->pc = target;
+    return;
+  }
+
+  *bridge->target = target | (wants_thumb ? 1 : 0);
+
+  ctx->pc = GPOINTER_TO_SIZE (bridge->code) +
+      (is_thumb ? GUM_BRIDGE_THUMB_ENTRY : GUM_BRIDGE_ARM_ENTRY);
+}
+
+static void
+gum_deinit_instruction_set_bridges (void)
+{
+  guint i;
+
+  for (i = 0; i != G_N_ELEMENTS (gum_instruction_set_bridges); i++)
+  {
+    guint8 * bridges = gum_instruction_set_bridges[i];
+
+    if (bridges != NULL)
+    {
+      gum_memory_free (bridges, 2 * gum_query_page_size ());
+      gum_instruction_set_bridges[i] = NULL;
+    }
+  }
+
+  gum_instruction_set_bridge_pages = 0;
+}
+
+#endif
+
+static gboolean
+gum_transfer_thread_gregs (GumThreadId thread_id, procfs_greg * gregs,
+                           gboolean write_back)
+{
+  pid_t child;
+  int status;
+
   child = vfork ();
   if (child == -1)
-    goto beach;
+    return FALSE;
 
   if (child == 0)
   {
     gchar as_path[PATH_MAX];
     int fd, res G_GNUC_UNUSED;
-    procfs_greg gregs;
-    GumCpuContext cpu_context;
 
     sprintf (as_path, "/proc/%d/as", getppid ());
 
@@ -154,14 +373,10 @@ gum_process_modify_thread (GumThreadId thread_id,
         NULL);
     g_assert (res == 0);
 
-    res = devctl (fd, DCMD_PROC_GETGREG, &gregs, sizeof (gregs), NULL);
-    g_assert (res == 0);
-
-    gum_cpu_context_from_qnx (&gregs, &cpu_context);
-    func (thread_id, &cpu_context, user_data);
-    gum_cpu_context_to_qnx (&cpu_context, &gregs);
-
-    res = devctl (fd, DCMD_PROC_SETGREG, &gregs, sizeof (gregs), NULL);
+    if (write_back)
+      res = devctl (fd, DCMD_PROC_SETGREG, gregs, sizeof (*gregs), NULL);
+    else
+      res = devctl (fd, DCMD_PROC_GETGREG, gregs, sizeof (*gregs), NULL);
     g_assert (res == 0);
 
     close (fd);
@@ -170,13 +385,7 @@ gum_process_modify_thread (GumThreadId thread_id,
 
   waitpid (child, &status, 0);
 
-  success = TRUE;
-
-beach:
-  if (holding)
-    ThreadCtl (_NTO_TCTL_ONE_THREAD_CONT, GSIZE_TO_POINTER (thread_id));
-
-  return success;
+  return TRUE;
 }
 
 void
@@ -206,36 +415,46 @@ _gum_process_enumerate_threads (GumFoundThreadFunc func,
     if (thread.state == STATE_DEAD)
       continue;
 
-    details.id = thread.tid;
-
-    if ((flags & GUM_THREAD_FLAGS_NAME) != 0)
-    {
-      if (pthread_getname_np (thread.tid, thread_name,
-            sizeof (thread_name)) == 0 && thread_name[0] != '\0')
-      {
-        details.name = thread_name;
-        details.flags |= GUM_THREAD_FLAGS_NAME;
-      }
-    }
-
-    if ((flags & GUM_THREAD_FLAGS_STATE) != 0)
-    {
-      details.state = gum_thread_state_from_system_thread_state (thread.state);
-      details.flags |= GUM_THREAD_FLAGS_STATE;
-    }
-
-    if ((flags & GUM_THREAD_FLAGS_CPU_CONTEXT) != 0)
-    {
-      if (!gum_process_modify_thread (details.id, gum_store_cpu_context,
-            &details.cpu_context, GUM_MODIFY_THREAD_FLAGS_ABORT_SAFELY))
-        continue;
-      details.flags |= GUM_THREAD_FLAGS_CPU_CONTEXT;
-    }
-
-    carry_on = func (&details, user_data);
+    if (gum_collect_thread_details (&details, &thread, flags, thread_name))
+      carry_on = func (&details, user_data);
   }
 
   close (fd);
+}
+
+static gboolean
+gum_collect_thread_details (GumThreadDetails * details,
+                            const debug_thread_t * thread,
+                            GumThreadFlags flags,
+                            gchar * name_buffer)
+{
+  details->id = thread->tid;
+
+  if ((flags & GUM_THREAD_FLAGS_NAME) != 0)
+  {
+    if (pthread_getname_np (thread->tid, name_buffer,
+          _NTO_THREAD_NAME_MAX) == 0 && name_buffer[0] != '\0')
+    {
+      details->name = name_buffer;
+      details->flags |= GUM_THREAD_FLAGS_NAME;
+    }
+  }
+
+  if ((flags & GUM_THREAD_FLAGS_STATE) != 0)
+  {
+    details->state = gum_thread_state_from_system_thread_state (thread->state);
+    details->flags |= GUM_THREAD_FLAGS_STATE;
+  }
+
+  if ((flags & GUM_THREAD_FLAGS_CPU_CONTEXT) != 0)
+  {
+    if (!gum_process_modify_thread (details->id, gum_store_cpu_context,
+          &details->cpu_context, GUM_MODIFY_THREAD_FLAGS_ABORT_SAFELY))
+      return FALSE;
+    details->flags |= GUM_THREAD_FLAGS_CPU_CONTEXT;
+  }
+
+  return TRUE;
 }
 
 static void
@@ -589,46 +808,15 @@ beach:
 gchar *
 gum_qnx_query_program_path_for_self (GError ** error)
 {
-  gchar * program_path = NULL;
-  int fd;
-  struct
-  {
-    procfs_debuginfo info;
-    char buffer[PATH_MAX];
-  } name;
+  gchar path[PATH_MAX];
 
-  fd = open ("/proc/self/as", O_RDONLY);
-  if (fd == -1)
-    goto failure;
-
-  if (devctl (fd, DCMD_PROC_MAPDEBUG_BASE, &name, sizeof (name), 0) != EOK)
-    goto failure;
-
-  if (g_path_is_absolute (name.info.path))
-  {
-    program_path = g_strdup (name.info.path);
-  }
-  else
-  {
-    gchar * cwd = g_get_current_dir ();
-    program_path = g_canonicalize_filename (name.info.path, cwd);
-    g_free (cwd);
-  }
-
-  goto beach;
-
-failure:
+  if (_cmdname (path) == NULL)
   {
     g_set_error (error, GUM_ERROR, GUM_ERROR_FAILED, "%s", g_strerror (errno));
-    goto beach;
+    return NULL;
   }
-beach:
-  {
-    if (fd != -1)
-      close (fd);
 
-    return program_path;
-  }
+  return g_canonicalize_filename (path, "/");
 }
 
 static void
@@ -648,6 +836,8 @@ gum_cpu_context_from_qnx (const debug_greg_t * gregs,
   ctx->edx = regs->edx;
   ctx->ecx = regs->ecx;
   ctx->eax = regs->eax;
+
+  ctx->xmm = NULL;
 #elif defined (HAVE_ARM)
   const ARM_CPU_REGISTERS * regs = &gregs->arm;
 
@@ -760,6 +950,8 @@ gum_qnx_parse_ucontext (const ucontext_t * uc,
   ctx->edx = cpu->edx;
   ctx->ecx = cpu->ecx;
   ctx->eax = cpu->eax;
+
+  ctx->xmm = NULL;
 #elif defined (HAVE_ARM)
   const ARM_CPU_REGISTERS * cpu = &uc->uc_mcontext.cpu;
   guint i;

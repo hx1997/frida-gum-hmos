@@ -1,5 +1,5 @@
 /*
- * Copyright (C) 2009-2024 Ole André Vadla Ravnås <oleavr@nowsecure.com>
+ * Copyright (C) 2009-2026 Ole André Vadla Ravnås <oleavr@nowsecure.com>
  * Copyright (C) 2010-2013 Karl Trygve Kalleberg <karltk@boblycat.org>
  *
  * Licence: wxWindows Library Licence, Version 3.1
@@ -10,6 +10,7 @@
 #include "fakeeventsink.h"
 #include "gumx86writer.h"
 #include "gummemory.h"
+#include "gumstalker-priv.h"
 #include "stalkerdummychannel.h"
 #include "testutil.h"
 
@@ -43,6 +44,13 @@
 #define NTH_EXEC_EVENT_LOCATION(N) \
     (gum_fake_event_sink_get_nth_event_as_exec (fixture->sink, N)->location)
 
+#define WORKLOAD_INPUT_SIZE 16384
+#define TINY_CODE_RANGE_SIZE (2 * 1024 * 1024)
+#define RETURN_SITE_COUNT 16
+#define RETURN_SITE_ITERATIONS 100
+#define INDIRECT_SITE_ITERATIONS 100
+#define INDIRECT_SITE_SETTLING_ROUNDS 3
+
 typedef struct _TestStalkerFixture
 {
   GumStalker * stalker;
@@ -51,6 +59,7 @@ typedef struct _TestStalkerFixture
   const GumMemoryRange * runner_range;
 
   guint8 * code;
+  gsize code_size;
   guint8 * last_invoke_calladdr;
   guint8 * last_invoke_retaddr;
 } TestStalkerFixture;
@@ -67,6 +76,7 @@ test_stalker_fixture_setup (TestStalkerFixture * fixture,
                             gconstpointer data)
 {
   fixture->stalker = gum_stalker_new ();
+  test_util_exclude_runner_code (fixture->stalker);
   fixture->transformer = NULL;
   fixture->sink = GUM_FAKE_EVENT_SINK (gum_fake_event_sink_new ());
   fixture->runner_range = gum_module_get_range (gum_process_get_main_module ());
@@ -100,7 +110,7 @@ test_stalker_fixture_teardown (TestStalkerFixture * fixture,
   g_object_unref (fixture->stalker);
 
   if (fixture->code != NULL)
-    gum_free_pages (fixture->code);
+    gum_memory_free (fixture->code, fixture->code_size);
 }
 
 static guint8 *
@@ -109,14 +119,17 @@ test_stalker_fixture_dup_code (TestStalkerFixture * fixture,
                                guint tpl_size)
 {
   GumAddressSpec spec;
+  gsize page_size;
 
   spec.near_address = gum_stalker_follow_me;
   spec.max_distance = G_MAXINT32 / 2;
 
   if (fixture->code != NULL)
-    gum_free_pages (fixture->code);
-  fixture->code = gum_alloc_n_pages_near (
-      (tpl_size / gum_query_page_size ()) + 1, GUM_PAGE_RW, &spec);
+    gum_memory_free (fixture->code, fixture->code_size);
+  page_size = gum_query_page_size ();
+  fixture->code_size = ((tpl_size / page_size) + 1) * page_size;
+  fixture->code = gum_memory_allocate_near (&spec, fixture->code_size,
+      page_size, GUM_PAGE_RW);
   memcpy (fixture->code, tpl_code, tpl_size);
   gum_memory_mark_code (fixture->code, tpl_size);
 
@@ -145,6 +158,7 @@ test_stalker_fixture_follow_and_invoke (TestStalkerFixture * fixture,
   GumAddressSpec spec;
   gint ret;
   guint8 * code;
+  gsize page_size;
   GumX86Writer cw;
 #if GLIB_SIZEOF_VOID_P == 4
   guint align_correction_follow = 0;
@@ -160,7 +174,8 @@ test_stalker_fixture_follow_and_invoke (TestStalkerFixture * fixture,
   spec.near_address = gum_stalker_follow_me;
   spec.max_distance = G_MAXINT32 / 2;
 
-  code = gum_alloc_n_pages_near (1, GUM_PAGE_RW, &spec);
+  page_size = gum_query_page_size ();
+  code = gum_memory_allocate_near (&spec, page_size, page_size, GUM_PAGE_RW);
 
   gum_x86_writer_init (&cw, code);
 
@@ -200,7 +215,10 @@ test_stalker_fixture_follow_and_invoke (TestStalkerFixture * fixture,
   invoke_func = GUM_POINTER_TO_FUNCPTR (GCallback, code);
   invoke_func ();
 
-  gum_free_pages (code);
+  while (gum_stalker_garbage_collect (fixture->stalker))
+    g_usleep (10000);
+
+  gum_memory_free (code, page_size);
 
   return ret;
 }
@@ -215,6 +233,8 @@ silence_warnings (void)
 typedef struct _PatchCodeContext PatchCodeContext;
 typedef struct _UnfollowTransformContext UnfollowTransformContext;
 typedef struct _InvalidationTransformContext InvalidationTransformContext;
+typedef struct _CalloutInvalidationContext CalloutInvalidationContext;
+typedef struct _BranchForcingContext BranchForcingContext;
 typedef struct _InvalidationTarget InvalidationTarget;
 
 struct _PatchCodeContext
@@ -238,6 +258,22 @@ struct _InvalidationTransformContext
   guint n;
 };
 
+struct _CalloutInvalidationContext
+{
+  gconstpointer target_function;
+  guint num_callouts;
+  guint num_callouts_put;
+  guint num_callouts_invoked;
+  guint num_callouts_released;
+};
+
+struct _BranchForcingContext
+{
+  GumAddress branch;
+  gconstpointer target;
+  guint num_target_blocks;
+};
+
 struct _InvalidationTarget
 {
   GumStalkerTransformer * transformer;
@@ -248,3 +284,87 @@ struct _InvalidationTarget
   StalkerDummyChannel channel;
   volatile gboolean finished;
 };
+
+typedef gint (* WorkloadCompressFunc) (gconstpointer input, gsize size,
+    guint32 preset, gconstpointer allocator, guint32 * checksum);
+typedef guint (* ReturnSiteFunc) (guint n);
+typedef enum _TestWaitKind TestWaitKind;
+typedef struct _WaitLoop WaitLoop;
+
+enum _TestWaitKind
+{
+  TEST_WAIT_NONE,
+  TEST_WAIT_READ,
+  TEST_WAIT_SLEEP,
+  TEST_WAIT_CONDITION
+};
+
+struct _WaitLoop
+{
+  TestWaitKind kind;
+  volatile GumThreadId thread_id;
+  volatile gboolean stop;
+  volatile guint iterations;
+#ifdef HAVE_WINDOWS
+  HANDLE pipe_handles[2];
+#else
+  gint pipe_fds[2];
+#endif
+  GMutex mutex;
+  GCond cond;
+  guint wakeups;
+};
+
+struct _GumTestStalkerObserver
+{
+  GObject parent;
+
+  guint64 total;
+
+  gconstpointer backpatch_target;
+  guint n_backpatches_to_target;
+
+  const GumMemoryRange * backpatch_range;
+  guint n_links_within_range;
+
+  guint64 n_call_regs;
+  guint64 n_rets;
+  guint64 n_jmp_regs;
+  guint64 n_static_branches;
+
+  guint8 * recorded_backpatches;
+  gsize recorded_size;
+};
+
+#define GUM_TYPE_TEST_STALKER_OBSERVER (gum_test_stalker_observer_get_type ())
+G_DECLARE_FINAL_TYPE (GumTestStalkerObserver, gum_test_stalker_observer, GUM,
+                      TEST_STALKER_OBSERVER, GObject)
+
+GumMemoryRange make_workload_input (
+    const GumMemoryRange * runner_range);
+guint32 compress_and_checksum (const GumMemoryRange * input);
+guint32 compress_with_preset (const GumMemoryRange * input,
+    guint32 preset);
+WorkloadCompressFunc get_workload_compress_func (void);
+gboolean skip_if_stores_are_private (void);
+guint cache_workload (guint n);
+guint cache_workload_leaf (guint x);
+guint cache_workload_rejected (guint x);
+guint cache_workload_uncacheable (guint x);
+GumStalkerTransformer * make_counting_transformer (
+    guint * n_transforms, gboolean cacheable);
+void wait_loop_init (WaitLoop * self, TestWaitKind kind);
+void wait_loop_clear (WaitLoop * self);
+void wait_loop_wake (WaitLoop * self);
+void wait_loop_wait (WaitLoop * self);
+guint64 count_slow_paths (ReturnSiteFunc func, guint n,
+    const volatile guint64 * counter, guint * result);
+void pretend_workload (const GumMemoryRange * runner_range);
+gdouble measure_cold_workload (const GumMemoryRange * runner_range,
+    GumEventSink * sink);
+gdouble measure_cold_workload_with_cache (
+    const GumMemoryRange * runner_range, GumEventSink * sink,
+    const gchar * cache_dir);
+gchar * run_test_helper (const gchar * test_path, gchar ** envp);
+
+extern GumStalkerCacheLoadMode cache_load_mode;

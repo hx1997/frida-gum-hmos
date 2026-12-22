@@ -4,7 +4,24 @@
 
 #include "gumarmreader.h"
 
-static guint gum_rotate_right_32bit (guint val, guint rotation);
+#define GUM_LDR_PC_PC_MINUS_4  0xe51ff004
+#define GUM_LDR_IP_PC          0xe59fc000
+#define GUM_BX_IP              0xe12fff1c
+#define GUM_ADD_PC_PC_IP       0xe08ff00c
+#define GUM_ADD_PC_IP_PC       0xe08cf00f
+#define GUM_ADD_IP_PC_IP       0xe08fc00c
+#define GUM_LDR_IP_PC_4        0xe59fc004
+#define GUM_ADD_IP_IP_PC       0xe08cc00f
+#define GUM_LDR_PC_IP          0xe59cf000
+#define GUM_ADD_IMM_MASK       0xfffff000
+#define GUM_ADD_IP_PC_IMM      0xe28fc000
+#define GUM_ADD_IP_IP_IMM      0xe28cc000
+#define GUM_LDR_PC_IP_IMM_MASK 0xff5ff000
+#define GUM_LDR_PC_IP_IMM      0xe51cf000
+#define GUM_LDR_ADD_OFFSET     (1U << 23)
+#define GUM_MAX_PLT_ADDS       2
+
+static guint32 gum_arm_expand_imm (guint32 insn);
 
 gpointer
 gum_arm_reader_try_get_relative_jump_target (gconstpointer address)
@@ -29,86 +46,62 @@ gum_arm_reader_try_get_relative_jump_target (gconstpointer address)
 gpointer
 gum_arm_reader_try_get_indirect_jump_target (gconstpointer address)
 {
-  gpointer result = NULL;
-  cs_insn * insn;
-  cs_arm_op * op0;
-  cs_arm_op * op1;
-  cs_arm_op * op2;
-  cs_arm_op * op3;
+  const guint32 * code = address;
+  gsize slot;
+  guint32 insn;
+  guint i;
 
-  /*
-   * First instruction: add r12, pc, 0
-   */
-  insn = gum_arm_reader_disassemble_instruction_at (address);
-  if (insn == NULL)
+  if (GUINT32_FROM_LE (code[0]) == GUM_LDR_PC_PC_MINUS_4)
+    return GSIZE_TO_POINTER (code[1]);
+
+  if (GUINT32_FROM_LE (code[0]) == GUM_LDR_IP_PC)
+  {
+    insn = GUINT32_FROM_LE (code[1]);
+
+    if (insn == GUM_BX_IP)
+      return GSIZE_TO_POINTER (code[2]);
+
+    if (insn == GUM_ADD_PC_PC_IP || insn == GUM_ADD_PC_IP_PC)
+      return GSIZE_TO_POINTER (GPOINTER_TO_SIZE (address) + 12 + code[2]);
+  }
+
+  if (GUINT32_FROM_LE (code[0]) == GUM_LDR_IP_PC_4 &&
+      GUINT32_FROM_LE (code[1]) == GUM_ADD_IP_PC_IP &&
+      GUINT32_FROM_LE (code[2]) == GUM_BX_IP)
+  {
+    return GSIZE_TO_POINTER (GPOINTER_TO_SIZE (address) + 12 + code[3]);
+  }
+
+  if (GUINT32_FROM_LE (code[0]) == GUM_LDR_IP_PC_4 &&
+      GUINT32_FROM_LE (code[1]) == GUM_ADD_IP_IP_PC &&
+      GUINT32_FROM_LE (code[2]) == GUM_LDR_PC_IP)
+  {
+    slot = GPOINTER_TO_SIZE (address) + 12 + code[3];
+    return *((gpointer *) GSIZE_TO_POINTER (slot));
+  }
+
+  insn = GUINT32_FROM_LE (code[0]);
+  if ((insn & GUM_ADD_IMM_MASK) != GUM_ADD_IP_PC_IMM)
     return NULL;
-  op0 = &insn->detail->arm.operands[0];
-  op1 = &insn->detail->arm.operands[1];
-  op2 = &insn->detail->arm.operands[2];
-  op3 = &insn->detail->arm.operands[3];
-  if (insn->id == ARM_INS_ADD &&
-      op0->type == ARM_OP_REG && op0->reg == ARM_REG_R12 &&
-      op1->type == ARM_OP_REG && op1->reg == ARM_REG_PC &&
-      op2->type == ARM_OP_IMM)
+  slot = GPOINTER_TO_SIZE (address) + 8 + gum_arm_expand_imm (insn);
+
+  i = 1;
+  insn = GUINT32_FROM_LE (code[i]);
+  while ((insn & GUM_ADD_IMM_MASK) == GUM_ADD_IP_IP_IMM &&
+      i != 1 + GUM_MAX_PLT_ADDS)
   {
-    result = (gpointer) address + 8 +
-        gum_rotate_right_32bit (op2->imm, op3->imm);
+    slot += gum_arm_expand_imm (insn);
+    insn = GUINT32_FROM_LE (code[++i]);
   }
+
+  if ((insn & GUM_LDR_PC_IP_IMM_MASK) != GUM_LDR_PC_IP_IMM)
+    return NULL;
+  if ((insn & GUM_LDR_ADD_OFFSET) != 0)
+    slot += insn & GUM_INT12_MASK;
   else
-    goto beach;
+    slot -= insn & GUM_INT12_MASK;
 
-  /*
-   * Second instruction: add r12, r12, 96, 20
-   */
-  insn = gum_arm_reader_disassemble_instruction_at (address + 4);
-  op0 = &insn->detail->arm.operands[0];
-  op1 = &insn->detail->arm.operands[1];
-  op2 = &insn->detail->arm.operands[2];
-  op3 = &insn->detail->arm.operands[3];
-  if (insn->id == ARM_INS_ADD &&
-      op0->type == ARM_OP_REG && op0->reg == ARM_REG_R12 &&
-      op1->type == ARM_OP_REG && op1->reg == ARM_REG_R12 &&
-      op2->type == ARM_OP_IMM)
-  {
-    if (insn->detail->arm.op_count == 4)
-    {
-      /*
-       * I couldn't really find the documentation of WHY this
-       * should be shifted by 12, but it seems to be how both
-       * objdump and IDA decode.
-       */
-      result += (op2->imm << 12);
-    }
-    else
-      result += op2->imm;
-  }
-  else
-  {
-    result = NULL;
-    goto beach;
-  }
-
-  /*
-   * Third instruction: ldr pc, [r12, x]
-   */
-  insn = gum_arm_reader_disassemble_instruction_at (address + 8);
-  op0 = &insn->detail->arm.operands[0];
-  op1 = &insn->detail->arm.operands[1];
-  if (insn->id == ARM_INS_LDR &&
-      op0->type == ARM_OP_REG && op0->reg == ARM_REG_PC &&
-      op1->type == ARM_OP_MEM && op1->mem.base == ARM_REG_R12)
-  {
-    result = *((gpointer *) (result + op1->mem.disp));
-  }
-  else
-  {
-    result = NULL;
-  }
-
-beach:
-  cs_free (insn, 1);
-
-  return result;
+  return *((gpointer *) GSIZE_TO_POINTER (slot));
 }
 
 cs_insn *
@@ -128,12 +121,14 @@ gum_arm_reader_disassemble_instruction_at (gconstpointer address)
   return insn;
 }
 
-static guint
-gum_rotate_right_32bit (guint val,
-                        guint rotation)
+static guint32
+gum_arm_expand_imm (guint32 insn)
 {
-  if (rotation == 0x0)
-    return val;
-  return ((val >> rotation) & (-1 << (32 - rotation))) |
-      (val << (32 - rotation));
+  guint32 value = insn & 0xff;
+  guint rotation = ((insn >> 8) & 0xf) * 2;
+
+  if (rotation == 0)
+    return value;
+
+  return (value >> rotation) | (value << (32 - rotation));
 }

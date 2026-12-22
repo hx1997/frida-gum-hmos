@@ -1,6 +1,7 @@
 /*
- * Copyright (C) 2010-2025 Ole André Vadla Ravnås <oleavr@nowsecure.com>
+ * Copyright (C) 2010-2026 Ole André Vadla Ravnås <oleavr@nowsecure.com>
  * Copyright (C) 2022-2023 Francesco Tamagni <mrmacete@protonmail.ch>
+ * Copyright (C) 2026 Håvard Sørbø <havard@hsorbo.no>
  *
  * Licence: wxWindows Library Licence, Version 3.1
  */
@@ -8,6 +9,7 @@
 #include "gummodule-darwin.h"
 
 #include "gumdarwin-priv.h"
+#include "gumleb.h"
 #include "gum/gumdarwin.h"
 
 #include <dlfcn.h>
@@ -34,11 +36,12 @@ struct _GumNativeModule
 
   GMutex mutex;
 
-  gpointer cached_handle;
-  gboolean attempted_handle_creation;
+  gint initialized;
 
-  GumDarwinModule * cached_darwin_module;
-  gboolean attempted_darwin_module_creation;
+  GumMachoModule * cached_macho;
+  gboolean attempted_macho_creation;
+
+  GArray * function_starts;
 };
 
 struct _GumEnumerateImportsContext
@@ -55,7 +58,7 @@ struct _GumEnumerateExportsContext
   gpointer user_data;
 
   GumDarwinModuleResolver * resolver;
-  GumDarwinModule * module;
+  GumMachoModule * module;
   gboolean carry_on;
 };
 
@@ -79,7 +82,12 @@ static void gum_native_module_iface_init (gpointer g_iface,
     gpointer iface_data);
 static void gum_native_module_dispose (GObject * object);
 static void gum_native_module_finalize (GObject * object);
+static gboolean gum_collect_function_starts (
+    const GumMachoFunctionStartsDetails * details, gpointer user_data);
+static gboolean gum_append_end_of_last_function (
+    const GumMachoSectionDetails * details, gpointer user_data);
 static const gchar * gum_native_module_get_name (GumModule * module);
+static const gchar * gum_native_module_get_version (GumModule * module);
 static const gchar * gum_native_module_get_path (GumModule * module);
 static const GumMemoryRange * gum_native_module_get_range (GumModule * module);
 static void gum_native_module_ensure_initialized (GumModule * module);
@@ -91,20 +99,26 @@ static GumAddress gum_resolve_export (const char * module_name,
     const char * symbol_name, gpointer user_data);
 static void gum_native_module_enumerate_exports (GumModule * module,
     GumFoundExportFunc func, gpointer user_data);
-static gboolean gum_emit_export (const GumDarwinExportDetails * details,
+static void gum_native_module_enumerate_exports_with_prefix (
+    GumModule * module, const gchar * prefix, GumFoundExportFunc func,
+    gpointer user_data);
+static void gum_enumerate_exports_with_prefix (
+    GumEnumerateExportsContext * ctx, const gchar * darwin_prefix,
+    const gchar * prefix);
+static gboolean gum_emit_export (const GumMachoExportDetails * details,
     gpointer user_data);
 static void gum_native_module_enumerate_symbols (GumModule * module,
     GumFoundSymbolFunc func, gpointer user_data);
-static gboolean gum_emit_symbol (const GumDarwinSymbolDetails * details,
+static gboolean gum_emit_symbol (const GumMachoSymbolDetails * details,
     gpointer user_data);
 static gboolean gum_append_symbol_section (
-    const GumDarwinSectionDetails * details, gpointer user_data);
+    const GumMachoSectionDetails * details, gpointer user_data);
 static void gum_symbol_section_destroy (GumSymbolSection * self);
 static void gum_native_module_enumerate_ranges (GumModule * module,
     GumPageProtection prot, GumFoundRangeFunc func, gpointer user_data);
 static void gum_native_module_enumerate_sections (GumModule * module,
     GumFoundSectionFunc func, gpointer user_data);
-static gboolean gum_emit_section (const GumDarwinSectionDetails * details,
+static gboolean gum_emit_section (const GumMachoSectionDetails * details,
     gpointer user_data);
 static void gum_native_module_enumerate_dependencies (GumModule * module,
     GumFoundDependencyFunc func, gpointer user_data);
@@ -134,11 +148,14 @@ gum_native_module_iface_init (gpointer g_iface,
   GumModuleInterface * iface = g_iface;
 
   iface->get_name = gum_native_module_get_name;
+  iface->get_version = gum_native_module_get_version;
   iface->get_path = gum_native_module_get_path;
   iface->get_range = gum_native_module_get_range;
   iface->ensure_initialized = gum_native_module_ensure_initialized;
   iface->enumerate_imports = gum_native_module_enumerate_imports;
   iface->enumerate_exports = gum_native_module_enumerate_exports;
+  iface->enumerate_exports_with_prefix =
+      gum_native_module_enumerate_exports_with_prefix;
   iface->enumerate_symbols = gum_native_module_enumerate_symbols;
   iface->enumerate_ranges = gum_native_module_enumerate_ranges;
   iface->enumerate_sections = gum_native_module_enumerate_sections;
@@ -159,8 +176,7 @@ gum_native_module_dispose (GObject * object)
 
   GUM_NATIVE_MODULE_LOCK (self);
 
-  g_clear_object (&self->cached_darwin_module);
-  g_clear_pointer (&self->cached_handle, dlclose);
+  g_clear_object (&self->cached_macho);
 
   GUM_NATIVE_MODULE_UNLOCK (self);
 
@@ -173,6 +189,8 @@ gum_native_module_finalize (GObject * object)
   GumNativeModule * self = GUM_NATIVE_MODULE (object);
 
   g_mutex_clear (&self->mutex);
+
+  g_clear_pointer (&self->function_starts, g_array_unref);
 
   g_free (self->path);
 
@@ -250,48 +268,116 @@ _gum_native_module_detach_resolver (GumNativeModule * self)
   self->resolver = NULL;
 }
 
-gpointer
-_gum_native_module_get_handle (GumNativeModule * self)
+GumMachoModule *
+_gum_native_module_get_macho_module (GumNativeModule * self)
 {
   GUM_NATIVE_MODULE_LOCK (self);
 
-  if (!self->attempted_handle_creation)
+  if (!self->attempted_macho_creation)
   {
-    self->attempted_handle_creation = TRUE;
+    self->attempted_macho_creation = TRUE;
 
-    if (self->resolver->task == mach_task_self ())
-      self->cached_handle = dlopen (self->path, RTLD_LAZY);
+    self->cached_macho = gum_macho_module_new_from_memory (self->path,
+        self->resolver->task, self->range.base_address,
+        GUM_MACHO_MODULE_FLAGS_NONE, NULL);
+    gum_macho_module_ensure_image_loaded (self->cached_macho, NULL);
   }
 
   GUM_NATIVE_MODULE_UNLOCK (self);
 
-  return self->cached_handle;
+  return self->cached_macho;
 }
 
-GumDarwinModule *
-_gum_native_module_get_darwin_module (GumNativeModule * self)
+GArray *
+_gum_native_module_get_function_starts (GumNativeModule * self)
 {
+  GumMachoModule * macho;
+  GArray * starts;
+
+  macho = _gum_native_module_get_macho_module (self);
+
   GUM_NATIVE_MODULE_LOCK (self);
 
-  if (!self->attempted_darwin_module_creation)
+  if (self->function_starts == NULL)
   {
-    self->attempted_darwin_module_creation = TRUE;
+    starts = g_array_new (FALSE, FALSE, sizeof (GumAddress));
+    g_array_append_val (starts, self->range.base_address);
 
-    self->cached_darwin_module = gum_darwin_module_new_from_memory (self->path,
-        self->resolver->task, self->range.base_address,
-        GUM_DARWIN_MODULE_FLAGS_NONE, NULL);
-    gum_darwin_module_ensure_image_loaded (self->cached_darwin_module, NULL);
+    gum_macho_module_enumerate_function_starts (macho,
+        gum_collect_function_starts, starts);
+    g_array_remove_index (starts, 0);
+
+    if (starts->len != 0)
+    {
+      gum_macho_module_enumerate_sections (macho,
+          gum_append_end_of_last_function, starts);
+    }
+
+    self->function_starts = starts;
   }
 
   GUM_NATIVE_MODULE_UNLOCK (self);
 
-  return self->cached_darwin_module;
+  return self->function_starts;
+}
+
+static gboolean
+gum_collect_function_starts (const GumMachoFunctionStartsDetails * details,
+                             gpointer user_data)
+{
+  GArray * starts = user_data;
+  const guint8 * p, * end;
+  GumAddress function;
+
+  p = GSIZE_TO_POINTER (details->vm_address);
+  end = p + details->size;
+
+  function = g_array_index (starts, GumAddress, 0);
+  while (p != end)
+  {
+    guint64 delta;
+
+    delta = gum_read_uleb128 (&p, end);
+    if (delta == 0)
+      break;
+
+    function += delta;
+    g_array_append_val (starts, function);
+  }
+
+  return FALSE;
+}
+
+static gboolean
+gum_append_end_of_last_function (const GumMachoSectionDetails * details,
+                                 gpointer user_data)
+{
+  GArray * starts = user_data;
+  GumAddress last_function, section_end;
+
+  last_function = g_array_index (starts, GumAddress, starts->len - 1);
+  section_end = details->vm_address + details->size;
+
+  if (last_function < details->vm_address || last_function >= section_end)
+    return TRUE;
+
+  g_array_append_val (starts, section_end);
+
+  return FALSE;
 }
 
 static const gchar *
 gum_native_module_get_name (GumModule * module)
 {
   return GUM_NATIVE_MODULE (module)->name;
+}
+
+static const gchar *
+gum_native_module_get_version (GumModule * module)
+{
+  GumMachoModule * macho_module =
+      _gum_native_module_get_macho_module (GUM_NATIVE_MODULE (module));
+  return macho_module->source_version;
 }
 
 static const gchar *
@@ -309,7 +395,29 @@ gum_native_module_get_range (GumModule * module)
 static void
 gum_native_module_ensure_initialized (GumModule * module)
 {
-  _gum_native_module_get_handle (GUM_NATIVE_MODULE (module));
+  GumNativeModule * self;
+  gpointer loaded_handle, handle;
+
+  self = GUM_NATIVE_MODULE (module);
+
+  if (self->resolver->task != mach_task_self ())
+    return;
+
+  if (g_atomic_int_get (&self->initialized))
+    return;
+
+  loaded_handle = dlopen (self->path, RTLD_LAZY | RTLD_NOLOAD);
+  if (loaded_handle == NULL)
+    return;
+
+  handle = dlopen (self->path, RTLD_LAZY);
+  if (handle != NULL)
+  {
+    dlclose (handle);
+    g_atomic_int_set (&self->initialized, TRUE);
+  }
+
+  dlclose (loaded_handle);
 }
 
 static void
@@ -327,8 +435,8 @@ gum_native_module_enumerate_imports (GumModule * module,
 
   ctx.resolver = self->resolver;
 
-  gum_darwin_module_enumerate_imports (
-      _gum_native_module_get_darwin_module (self), gum_emit_import,
+  gum_macho_module_enumerate_imports (
+      _gum_native_module_get_macho_module (self), gum_emit_import,
       gum_resolve_export, &ctx);
 }
 
@@ -339,7 +447,7 @@ gum_emit_import (const GumImportDetails * details,
   GumEnumerateImportsContext * ctx = user_data;
   gboolean carry_on;
   GumImportDetails d;
-  GumDarwinModule * module = NULL;
+  GumMachoModule * module = NULL;
 
   d.type = GUM_IMPORT_UNKNOWN;
   d.name = gum_symbol_name_from_darwin (details->name);
@@ -349,8 +457,8 @@ gum_emit_import (const GumImportDetails * details,
 
   if (d.module != NULL)
   {
-    module = gum_darwin_module_resolver_find_module_by_name (ctx->resolver,
-        d.module);
+    module = gum_darwin_module_resolver_find_macho_module_by_name (
+        ctx->resolver, d.module);
   }
   else
   {
@@ -363,8 +471,8 @@ gum_emit_import (const GumImportDetails * details,
     {
       Dl_info info;
 
-      module = gum_darwin_module_resolver_find_module_by_address (ctx->resolver,
-          d.address);
+      module = gum_darwin_module_resolver_find_macho_module_by_address (
+          ctx->resolver, d.address);
       if (module != NULL)
         d.module = module->name;
       else if (inprocess && dladdr (GSIZE_TO_POINTER (d.address), &info))
@@ -408,7 +516,7 @@ gum_resolve_export (const char * module_name,
                     gpointer user_data)
 {
   GumEnumerateImportsContext * ctx = user_data;
-  GumDarwinModule * module;
+  GumMachoModule * module;
 
   if (module_name == NULL)
   {
@@ -416,7 +524,7 @@ gum_resolve_export (const char * module_name,
     return GUM_ADDRESS (dlsym (RTLD_DEFAULT, name));
   }
 
-  module = gum_darwin_module_resolver_find_module_by_name (ctx->resolver,
+  module = gum_darwin_module_resolver_find_macho_module_by_name (ctx->resolver,
       module_name);
   if (module != NULL)
   {
@@ -441,38 +549,38 @@ gum_native_module_enumerate_exports (GumModule * module,
                                      gpointer user_data)
 {
   GumNativeModule * self;
-  GumDarwinModule * darwin_module;
+  GumMachoModule * macho_module;
   GumEnumerateExportsContext ctx;
 
   self = GUM_NATIVE_MODULE (module);
 
-  darwin_module = _gum_native_module_get_darwin_module (self);
+  macho_module = _gum_native_module_get_macho_module (self);
 
   ctx.func = func;
   ctx.user_data = user_data;
 
   ctx.resolver = self->resolver;
-  ctx.module = darwin_module;
+  ctx.module = macho_module;
   ctx.carry_on = TRUE;
   if (ctx.module != NULL)
   {
-    gum_darwin_module_enumerate_exports (ctx.module, gum_emit_export, &ctx);
+    gum_macho_module_enumerate_exports (ctx.module, gum_emit_export, &ctx);
 
-    if (gum_darwin_module_get_lacks_exports_for_reexports (ctx.module))
+    if (gum_macho_module_get_lacks_exports_for_reexports (ctx.module))
     {
       GPtrArray * reexports = ctx.module->reexports;
       guint i;
 
       for (i = 0; ctx.carry_on && i != reexports->len; i++)
       {
-        GumDarwinModule * reexport;
+        GumMachoModule * reexport;
 
-        reexport = gum_darwin_module_resolver_find_module_by_name (ctx.resolver,
-            g_ptr_array_index (reexports, i));
+        reexport = gum_darwin_module_resolver_find_macho_module_by_name (
+            ctx.resolver, g_ptr_array_index (reexports, i));
         if (reexport != NULL)
         {
           ctx.module = reexport;
-          gum_darwin_module_enumerate_exports (reexport, gum_emit_export, &ctx);
+          gum_macho_module_enumerate_exports (reexport, gum_emit_export, &ctx);
 
           g_object_unref (reexport);
         }
@@ -481,8 +589,76 @@ gum_native_module_enumerate_exports (GumModule * module,
   }
 }
 
+static void
+gum_native_module_enumerate_exports_with_prefix (GumModule * module,
+                                                 const gchar * prefix,
+                                                 GumFoundExportFunc func,
+                                                 gpointer user_data)
+{
+  GumNativeModule * self;
+  GumEnumerateExportsContext ctx;
+  gchar * darwin_prefix;
+
+  self = GUM_NATIVE_MODULE (module);
+
+  ctx.func = func;
+  ctx.user_data = user_data;
+
+  ctx.resolver = self->resolver;
+  ctx.module = _gum_native_module_get_macho_module (self);
+  ctx.carry_on = TRUE;
+  if (ctx.module == NULL)
+    return;
+
+  darwin_prefix = g_strconcat ("_", prefix, NULL);
+
+  gum_enumerate_exports_with_prefix (&ctx, darwin_prefix, prefix);
+
+  if (ctx.carry_on &&
+      gum_macho_module_get_lacks_exports_for_reexports (ctx.module))
+  {
+    GPtrArray * reexports = ctx.module->reexports;
+    guint i;
+
+    for (i = 0; ctx.carry_on && i != reexports->len; i++)
+    {
+      GumMachoModule * reexport;
+
+      reexport = gum_darwin_module_resolver_find_macho_module_by_name (
+          ctx.resolver, g_ptr_array_index (reexports, i));
+      if (reexport != NULL)
+      {
+        ctx.module = reexport;
+        gum_enumerate_exports_with_prefix (&ctx, darwin_prefix, prefix);
+
+        g_object_unref (reexport);
+      }
+    }
+  }
+
+  g_free (darwin_prefix);
+}
+
+/*
+ * Names are reported without their leading underscore, which most but not all
+ * Darwin symbols carry, so both spellings of the prefix are looked up.
+ */
+static void
+gum_enumerate_exports_with_prefix (GumEnumerateExportsContext * ctx,
+                                   const gchar * darwin_prefix,
+                                   const gchar * prefix)
+{
+  gum_macho_module_enumerate_exports_with_prefix (ctx->module, darwin_prefix,
+      gum_emit_export, ctx);
+  if (!ctx->carry_on)
+    return;
+
+  gum_macho_module_enumerate_exports_with_prefix (ctx->module, prefix,
+      gum_emit_export, ctx);
+}
+
 static gboolean
-gum_emit_export (const GumDarwinExportDetails * details,
+gum_emit_export (const GumMachoExportDetails * details,
                  gpointer user_data)
 {
   GumEnumerateExportsContext * ctx = user_data;
@@ -504,10 +680,12 @@ gum_native_module_enumerate_symbols (GumModule * module,
                                      GumFoundSymbolFunc func,
                                      gpointer user_data)
 {
-  GumDarwinModule * dm;
+  GumMachoModule * macho_module;
   GumEnumerateSymbolsContext ctx;
 
-  dm = _gum_native_module_get_darwin_module (GUM_NATIVE_MODULE (module));
+  macho_module =
+
+      _gum_native_module_get_macho_module (GUM_NATIVE_MODULE (module));
 
   ctx.func = func;
   ctx.user_data = user_data;
@@ -516,16 +694,16 @@ gum_native_module_enumerate_symbols (GumModule * module,
   g_array_set_clear_func (ctx.sections,
       (GDestroyNotify) gum_symbol_section_destroy);
 
-  gum_darwin_module_enumerate_sections (dm, gum_append_symbol_section,
-      ctx.sections);
+  gum_macho_module_enumerate_sections (macho_module,
+      gum_append_symbol_section, ctx.sections);
 
-  gum_darwin_module_enumerate_symbols (dm, gum_emit_symbol, &ctx);
+  gum_macho_module_enumerate_symbols (macho_module, gum_emit_symbol, &ctx);
 
   g_array_free (ctx.sections, TRUE);
 }
 
 static gboolean
-gum_emit_symbol (const GumDarwinSymbolDetails * details,
+gum_emit_symbol (const GumMachoSymbolDetails * details,
                  gpointer user_data)
 {
   GumEnumerateSymbolsContext * ctx = user_data;
@@ -561,7 +739,7 @@ gum_emit_symbol (const GumDarwinSymbolDetails * details,
 }
 
 static gboolean
-gum_append_symbol_section (const GumDarwinSectionDetails * details,
+gum_append_symbol_section (const GumMachoSectionDetails * details,
                            gpointer user_data)
 {
   GArray * sections = user_data;
@@ -588,20 +766,20 @@ gum_native_module_enumerate_ranges (GumModule * module,
                                     GumFoundRangeFunc func,
                                     gpointer user_data)
 {
-  GumDarwinModule * darwin_module;
+  GumMachoModule * macho_module;
   GumAddress slide;
   gint pid;
   gum_mach_header_t * header;
   guint8 * p;
   guint cmd_index;
 
-  darwin_module =
-      _gum_native_module_get_darwin_module (GUM_NATIVE_MODULE (module));
-  slide = gum_darwin_module_get_slide (darwin_module);
+  macho_module =
+      _gum_native_module_get_macho_module (GUM_NATIVE_MODULE (module));
+  slide = gum_macho_module_get_slide (macho_module);
 
   pid = getpid ();
 
-  header = GSIZE_TO_POINTER (darwin_module->base_address);
+  header = GSIZE_TO_POINTER (macho_module->base_address);
   p = (guint8 *) (header + 1);
   for (cmd_index = 0; cmd_index != header->ncmds; cmd_index++)
   {
@@ -662,20 +840,22 @@ gum_native_module_enumerate_sections (GumModule * module,
                                       GumFoundSectionFunc func,
                                       gpointer user_data)
 {
-  GumDarwinModule * dm;
+  GumMachoModule * macho_module;
   GumEnumerateSectionsContext ctx;
 
-  dm = _gum_native_module_get_darwin_module (GUM_NATIVE_MODULE (module));
+  macho_module =
+
+      _gum_native_module_get_macho_module (GUM_NATIVE_MODULE (module));
 
   ctx.func = func;
   ctx.user_data = user_data;
   ctx.next_section_id = 0;
 
-  gum_darwin_module_enumerate_sections (dm, gum_emit_section, &ctx);
+  gum_macho_module_enumerate_sections (macho_module, gum_emit_section, &ctx);
 }
 
 static gboolean
-gum_emit_section (const GumDarwinSectionDetails * details,
+gum_emit_section (const GumMachoSectionDetails * details,
                   gpointer user_data)
 {
   GumEnumerateSectionsContext * ctx = user_data;
@@ -702,8 +882,8 @@ gum_native_module_enumerate_dependencies (GumModule * module,
                                           GumFoundDependencyFunc func,
                                           gpointer user_data)
 {
-  gum_darwin_module_enumerate_dependencies (
-      _gum_native_module_get_darwin_module (GUM_NATIVE_MODULE (module)), func,
+  gum_macho_module_enumerate_dependencies (
+      _gum_native_module_get_macho_module (GUM_NATIVE_MODULE (module)), func,
       user_data);
 }
 
@@ -713,15 +893,8 @@ gum_native_module_find_export_by_name (GumModule * module,
 {
   GumNativeModule * self = GUM_NATIVE_MODULE (module);
 
-  if (self->resolver->task == mach_task_self ())
-  {
-    gpointer handle = _gum_native_module_get_handle (self);
-    if (handle != NULL)
-      return GUM_ADDRESS (dlsym (handle, symbol_name));
-  }
-
   return gum_darwin_module_resolver_find_export_address (self->resolver,
-      _gum_native_module_get_darwin_module (self), symbol_name);
+      _gum_native_module_get_macho_module (self), symbol_name);
 }
 
 GumAddress

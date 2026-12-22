@@ -1,6 +1,7 @@
 /*
- * Copyright (C) 2014-2023 Ole André Vadla Ravnås <oleavr@nowsecure.com>
- * Copyright (C) 2023 Håvard Sørbø <havard@hsorbo.no>
+ * Copyright (C) 2014-2026 Ole André Vadla Ravnås <oleavr@nowsecure.com>
+ * Copyright (C) 2023-2026 Håvard Sørbø <havard@hsorbo.no>
+ * Copyright (C) 2026 inforcqb <fanjiawei080615@qq.com>
  *
  * Licence: wxWindows Library Licence, Version 3.1
  */
@@ -16,7 +17,13 @@ TESTLIST_BEGIN (arm64writer)
   TESTENTRY (bl_imm)
   TESTENTRY (bl_label)
   TESTENTRY (br_reg)
+  TESTENTRY (jmp_reg)
+  TESTENTRY (jmp_reg_with_ptrauth)
+  TESTENTRY (jmp_reg_no_auth)
+  TESTENTRY (jmp_reg_no_auth_with_ptrauth)
+  TESTENTRY (bti)
   TESTENTRY (blr_reg)
+  TESTENTRY (paciza_reg)
   TESTENTRY (ret)
 
   TESTENTRY (push_reg_reg)
@@ -29,6 +36,7 @@ TESTLIST_BEGIN (arm64writer)
   TESTENTRY (ldr_integer_reg_reg_imm)
   TESTENTRY (ldr_integer_reg_reg_imm_mode)
   TESTENTRY (ldr_fp_reg_reg_imm)
+  TESTENTRY (ldur_reg_reg_offset)
   TESTENTRY (ldrsw_reg_reg_imm)
   TESTENTRY (str_integer_reg_reg_imm)
   TESTENTRY (str_integer_reg_reg_imm_mode)
@@ -41,15 +49,24 @@ TESTLIST_BEGIN (arm64writer)
   TESTENTRY (and_reg_reg_imm)
   TESTENTRY (and_reg_reg_neg_imm)
   TESTENTRY (eor_reg_reg_reg)
+  TESTENTRY (eor_reg_reg_imm)
   TESTENTRY (tst_reg_imm)
   TESTENTRY (cmp_reg_reg)
+  TESTENTRY (mrs_reg_sysreg)
 
   TESTENTRY (call_reg)
+
+  TESTENTRY (reference_log)
+  TESTENTRY (absolute_calls)
+  TESTENTRY (literal_pool)
+  TESTENTRY (literal_pool_is_aligned)
 TESTLIST_END ()
 
 #ifdef HAVE_ARM64
 static void gum_emit_ldr_in_large_block (gpointer mem, gpointer user_data);
 #endif
+static void assert_reference_equals (const GumArm64Reference * reference,
+    GumArm64ReferenceKind kind, GumAddress pc, GumAddress target);
 
 TESTCASE (call_reg)
 {
@@ -173,10 +190,50 @@ TESTCASE (br_reg)
   assert_output_n_equals (0, 0xd61f0060);
 }
 
+TESTCASE (jmp_reg)
+{
+  gum_arm64_writer_put_jmp_reg (&fixture->aw, ARM64_REG_X3);
+  assert_output_n_equals (0, 0xd65f0060); /* ret x3 */
+}
+
+TESTCASE (jmp_reg_with_ptrauth)
+{
+  fixture->aw.ptrauth_support = GUM_PTRAUTH_SUPPORTED;
+
+  gum_arm64_writer_put_jmp_reg (&fixture->aw, ARM64_REG_X3);
+  assert_output_n_equals (0, 0xd61f087f); /* braaz x3 */
+}
+
+TESTCASE (jmp_reg_no_auth)
+{
+  gum_arm64_writer_put_jmp_reg_no_auth (&fixture->aw, ARM64_REG_X3);
+  assert_output_n_equals (0, 0xd65f0060); /* ret x3 */
+}
+
+TESTCASE (jmp_reg_no_auth_with_ptrauth)
+{
+  fixture->aw.ptrauth_support = GUM_PTRAUTH_SUPPORTED;
+
+  gum_arm64_writer_put_jmp_reg_no_auth (&fixture->aw, ARM64_REG_X3);
+  assert_output_n_equals (0, 0xd61f0060); /* br x3 */
+}
+
+TESTCASE (bti)
+{
+  gum_arm64_writer_put_bti (&fixture->aw);
+  assert_output_n_equals (0, 0xd50324df); /* bti jc */
+}
+
 TESTCASE (blr_reg)
 {
   gum_arm64_writer_put_blr_reg (&fixture->aw, ARM64_REG_X5);
   assert_output_n_equals (0, 0xd63f00a0);
+}
+
+TESTCASE (paciza_reg)
+{
+  gum_arm64_writer_put_paciza_reg (&fixture->aw, ARM64_REG_X19);
+  assert_output_n_equals (0, 0xdac123f3);
 }
 
 TESTCASE (ret)
@@ -236,18 +293,19 @@ TESTCASE (ldr_d_address)
 TESTCASE (ldr_in_large_block)
 {
   const gsize code_size_in_pages = 512;
-  gsize code_size;
+  gsize page_size, code_size;
   gpointer code;
   gint (* impl) (void);
 
-  code_size = code_size_in_pages * gum_query_page_size ();
-  code = gum_alloc_n_pages (code_size_in_pages, GUM_PAGE_RW);
+  page_size = gum_query_page_size ();
+  code_size = code_size_in_pages * page_size;
+  code = gum_memory_allocate (NULL, code_size, page_size, GUM_PAGE_RW);
   gum_memory_patch_code (code, code_size, gum_emit_ldr_in_large_block, code);
 
   impl = gum_sign_code_pointer (code);
   g_assert_cmpint (impl (), ==, 0x1337);
 
-  gum_free_pages (code);
+  gum_memory_free (code, code_size);
 }
 
 static void
@@ -306,6 +364,48 @@ TESTCASE (ldr_fp_reg_reg_imm)
   gum_arm64_writer_put_ldr_reg_reg_offset (&fixture->aw, ARM64_REG_Q3,
       ARM64_REG_X7, 16);
   assert_output_n_equals (2, 0x3dc004e3);
+}
+
+TESTCASE (ldur_reg_reg_offset)
+{
+  g_assert_true (gum_arm64_writer_put_ldur_reg_reg_offset (&fixture->aw,
+      ARM64_REG_X3, ARM64_REG_X5, -8));
+  assert_output_n_equals (0, 0xf85f80a3);
+
+  g_assert_true (gum_arm64_writer_put_ldur_reg_reg_offset (&fixture->aw,
+      ARM64_REG_W3, ARM64_REG_X5, -4));
+  assert_output_n_equals (1, 0xb85fc0a3);
+
+  g_assert_true (gum_arm64_writer_put_ldur_reg_reg_offset (&fixture->aw,
+      ARM64_REG_X3, ARM64_REG_X5, 3));
+  assert_output_n_equals (2, 0xf84030a3);
+
+  g_assert_true (gum_arm64_writer_put_ldur_reg_reg_offset (&fixture->aw,
+      ARM64_REG_X3, ARM64_REG_SP, -256));
+  assert_output_n_equals (3, 0xf85003e3);
+
+  g_assert_true (gum_arm64_writer_put_ldur_reg_reg_offset (&fixture->aw,
+      ARM64_REG_W3, ARM64_REG_SP, 255));
+  assert_output_n_equals (4, 0xb84ff3e3);
+
+  g_assert_true (gum_arm64_writer_put_ldur_reg_reg_offset (&fixture->aw,
+      ARM64_REG_D3, ARM64_REG_X7, -8));
+  assert_output_n_equals (5, 0xfc5f80e3);
+
+  g_assert_true (gum_arm64_writer_put_ldur_reg_reg_offset (&fixture->aw,
+      ARM64_REG_S3, ARM64_REG_X7, 1));
+  assert_output_n_equals (6, 0xbc4010e3);
+
+  g_assert_true (gum_arm64_writer_put_ldur_reg_reg_offset (&fixture->aw,
+      ARM64_REG_Q3, ARM64_REG_X7, -16));
+  assert_output_n_equals (7, 0x3cdf00e3);
+
+  g_assert_false (gum_arm64_writer_put_ldur_reg_reg_offset (&fixture->aw,
+      ARM64_REG_X3, ARM64_REG_X5, 256));
+  g_assert_false (gum_arm64_writer_put_ldur_reg_reg_offset (&fixture->aw,
+      ARM64_REG_X3, ARM64_REG_X5, -257));
+  g_assert_cmpuint (gum_arm64_writer_offset (&fixture->aw), ==,
+      8 * sizeof (guint32));
 }
 
 TESTCASE (ldrsw_reg_reg_imm)
@@ -441,6 +541,21 @@ TESTCASE (eor_reg_reg_reg)
   assert_output_n_equals (1, 0x4a0700a3);
 }
 
+TESTCASE (eor_reg_reg_imm)
+{
+  gum_arm64_writer_put_eor_reg_reg_imm (&fixture->aw, ARM64_REG_X3,
+      ARM64_REG_X5, 63);
+  assert_output_n_equals (0, 0xd24014a3);
+
+  gum_arm64_writer_put_eor_reg_reg_imm (&fixture->aw, ARM64_REG_W3,
+      ARM64_REG_W5, 0xff);
+  assert_output_n_equals (1, 0x52001ca3);
+
+  gum_arm64_writer_put_eor_reg_reg_imm (&fixture->aw, ARM64_REG_X0,
+      ARM64_REG_X0, G_GUINT64_CONSTANT (0xff00000000000000));
+  assert_output_n_equals (2, 0xd2481c00);
+}
+
 TESTCASE (tst_reg_imm)
 {
   gum_arm64_writer_put_tst_reg_imm (&fixture->aw, ARM64_REG_X3, 16383);
@@ -454,4 +569,164 @@ TESTCASE (cmp_reg_reg)
 {
   gum_arm64_writer_put_cmp_reg_reg (&fixture->aw, ARM64_REG_X3, ARM64_REG_X5);
   assert_output_n_equals (0, 0xeb05007f);
+}
+
+TESTCASE (mrs_reg_sysreg)
+{
+  g_assert_true (gum_arm64_writer_put_mrs (&fixture->aw, ARM64_REG_X0,
+      GUM_ARM64_SYSREG_TPIDR_EL0));
+  assert_output_n_equals (0, 0xd53bd040);
+
+  g_assert_true (gum_arm64_writer_put_mrs (&fixture->aw, ARM64_REG_X3,
+      GUM_ARM64_SYSREG_TPIDRRO_EL0));
+  assert_output_n_equals (1, 0xd53bd063);
+
+  g_assert_true (gum_arm64_writer_put_mrs (&fixture->aw, ARM64_REG_X0,
+      GUM_ARM64_SYSREG (3, 0, 13, 0, 4)));
+  assert_output_n_equals (2, 0xd538d080);
+
+  g_assert_true (gum_arm64_writer_put_mrs (&fixture->aw, ARM64_REG_X0,
+      GUM_ARM64_SYSREG (3, 4, 13, 0, 2)));
+  assert_output_n_equals (3, 0xd53cd040);
+
+  g_assert_true (gum_arm64_writer_put_mrs (&fixture->aw, ARM64_REG_X17,
+      GUM_ARM64_SYSREG (3, 0, 4, 1, 0)));
+  assert_output_n_equals (4, 0xd5384111);
+}
+
+TESTCASE (reference_log)
+{
+  GumArm64Writer * aw = &fixture->aw;
+  GumMetalArray log;
+
+  gum_metal_array_init (&log, sizeof (GumArm64Reference));
+  aw->reference_log = &log;
+  aw->pc = 0x10000;
+
+  gum_arm64_writer_put_b_imm (aw, 0x20000);
+  gum_arm64_writer_put_ldr_reg_address (aw, ARM64_REG_X0, 0x123456789abc);
+  gum_arm64_writer_put_ldr_reg_u64 (aw, ARM64_REG_X1, 0x42);
+  gum_arm64_writer_put_cbz_reg_imm (aw, ARM64_REG_X2, 0x10100);
+  gum_arm64_writer_put_cbz_reg_label (aw, ARM64_REG_X3, "beach");
+  gum_arm64_writer_put_adrp_reg_address (aw, ARM64_REG_X4, 0x30000);
+  gum_arm64_writer_put_label (aw, "beach");
+  gum_arm64_writer_flush (aw);
+
+  aw->reference_log = NULL;
+
+  g_assert_cmpuint (log.length, ==, 5);
+  assert_reference_equals (gum_metal_array_element_at (&log, 0),
+      GUM_ARM64_REFERENCE_PC_RELATIVE, 0x10000, 0x20000);
+  assert_reference_equals (gum_metal_array_element_at (&log, 1),
+      GUM_ARM64_REFERENCE_PC_RELATIVE, 0x1000c, 0x10100);
+  assert_reference_equals (gum_metal_array_element_at (&log, 2),
+      GUM_ARM64_REFERENCE_PC_RELATIVE, 0x10014, 0x30000);
+  assert_reference_equals (gum_metal_array_element_at (&log, 3),
+      GUM_ARM64_REFERENCE_ADDRESS_LITERAL, 0x10018, 0x123456789abc);
+  assert_reference_equals (gum_metal_array_element_at (&log, 4),
+      GUM_ARM64_REFERENCE_INTEGER_LITERAL, 0x10020, 0x42);
+
+  g_assert_cmphex (*((guint64 *) ((guint8 *) fixture->output + 24)), ==,
+      0x123456789abc);
+  g_assert_cmphex (*((guint64 *) ((guint8 *) fixture->output + 32)), ==,
+      0x42);
+
+  gum_metal_array_free (&log);
+}
+
+static void
+assert_reference_equals (const GumArm64Reference * reference,
+                         GumArm64ReferenceKind kind,
+                         GumAddress pc,
+                         GumAddress target)
+{
+  g_assert_cmpuint (reference->kind, ==, kind);
+  g_assert_cmphex (reference->pc, ==, pc);
+  g_assert_cmphex (reference->target, ==, target);
+}
+
+TESTCASE (absolute_calls)
+{
+  GumArm64Writer * aw = &fixture->aw;
+
+  aw->pc = 0x10000;
+  aw->call_addressing = GUM_ARM64_ADDRESSING_ABSOLUTE;
+  gum_arm64_writer_put_call_address_with_arguments (aw, 0x10100, 0);
+  gum_arm64_writer_flush (aw);
+
+  assert_output_n_equals (0, 0x58000040); /* ldr x0, #8 */
+  assert_output_n_equals (1, 0xd63f0000); /* blr x0 */
+  g_assert_cmphex (*((guint64 *) ((guint8 *) fixture->output + 8)), ==,
+      0x10100);
+}
+
+TESTCASE (literal_pool)
+{
+  GumArm64Writer * aw = &fixture->aw;
+  guint64 pool[4] = { 0, };
+  GumMetalArray log;
+
+  gum_metal_array_init (&log, sizeof (GumArm64Reference));
+  aw->reference_log = &log;
+  aw->pc = 0x10000;
+  aw->literal_pool = pool;
+  aw->literal_pool_pc = 0x20000;
+
+  gum_arm64_writer_put_ldr_reg_address (aw, ARM64_REG_X0, 0x123456789abc);
+  gum_arm64_writer_put_ldr_reg_u64 (aw, ARM64_REG_X1, 0x42);
+  gum_arm64_writer_put_ldr_reg_address (aw, ARM64_REG_X2, 0x123456789abc);
+  gum_arm64_writer_put_ldr_reg_u32 (aw, ARM64_REG_W3, 0x1337);
+  gum_arm64_writer_flush (aw);
+
+  aw->reference_log = NULL;
+
+  g_assert_cmpuint (gum_arm64_writer_offset (aw), ==, 4 * sizeof (guint32));
+  g_assert_cmphex (aw->pc, ==, 0x10010);
+  assert_output_n_equals (0, 0x58080000); /* ldr x0, 0x20000 */
+  assert_output_n_equals (1, 0x58080021); /* ldr x1, 0x20008 */
+  assert_output_n_equals (2, 0x5807ffc2); /* ldr x2, 0x20000 */
+  assert_output_n_equals (3, 0x18080023); /* ldr w3, 0x20010 */
+
+  g_assert_cmphex (pool[0], ==, 0x123456789abc);
+  g_assert_cmphex (pool[1], ==, 0x42);
+  g_assert_cmphex (((guint32 *) pool)[4], ==, 0x1337);
+  g_assert_true (aw->literal_pool == (guint8 *) pool + 20);
+  g_assert_cmphex (aw->literal_pool_pc, ==, 0x20014);
+
+  g_assert_cmpuint (log.length, ==, 7);
+  assert_reference_equals (gum_metal_array_element_at (&log, 0),
+      GUM_ARM64_REFERENCE_PC_RELATIVE, 0x10000, 0x20000);
+  assert_reference_equals (gum_metal_array_element_at (&log, 1),
+      GUM_ARM64_REFERENCE_ADDRESS_LITERAL, 0x20000, 0x123456789abc);
+  assert_reference_equals (gum_metal_array_element_at (&log, 2),
+      GUM_ARM64_REFERENCE_PC_RELATIVE, 0x10004, 0x20008);
+  assert_reference_equals (gum_metal_array_element_at (&log, 3),
+      GUM_ARM64_REFERENCE_INTEGER_LITERAL, 0x20008, 0x42);
+  assert_reference_equals (gum_metal_array_element_at (&log, 4),
+      GUM_ARM64_REFERENCE_PC_RELATIVE, 0x10008, 0x20000);
+  assert_reference_equals (gum_metal_array_element_at (&log, 5),
+      GUM_ARM64_REFERENCE_ADDRESS_LITERAL, 0x20000, 0x123456789abc);
+  assert_reference_equals (gum_metal_array_element_at (&log, 6),
+      GUM_ARM64_REFERENCE_PC_RELATIVE, 0x1000c, 0x20010);
+
+  gum_metal_array_free (&log);
+}
+
+TESTCASE (literal_pool_is_aligned)
+{
+  GumArm64Writer * aw = &fixture->aw;
+  guint64 pool[3] = { 0, };
+
+  aw->pc = 0x10000;
+  aw->literal_pool = (guint8 *) pool + 4;
+  aw->literal_pool_pc = 0x20004;
+
+  gum_arm64_writer_put_ldr_reg_u64 (aw, ARM64_REG_X0, 0x42);
+  gum_arm64_writer_flush (aw);
+
+  assert_output_n_equals (0, 0x58080040); /* ldr x0, 0x20008 */
+  g_assert_cmphex (pool[0], ==, 0);
+  g_assert_cmphex (pool[1], ==, 0x42);
+  g_assert_true (aw->literal_pool == &pool[2]);
+  g_assert_cmphex (aw->literal_pool_pc, ==, 0x20010);
 }

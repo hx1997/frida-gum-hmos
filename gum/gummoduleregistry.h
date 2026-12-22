@@ -1,5 +1,5 @@
 /*
- * Copyright (C) 2025 Ole André Vadla Ravnås <oleavr@nowsecure.com>
+ * Copyright (C) 2025-2026 Ole André Vadla Ravnås <oleavr@nowsecure.com>
  *
  * Licence: wxWindows Library Licence, Version 3.1
  */
@@ -15,6 +15,9 @@ G_BEGIN_DECLS
 G_DECLARE_FINAL_TYPE (GumModuleRegistry, gum_module_registry, GUM,
                       MODULE_REGISTRY, GObject)
 
+GUM_API void gum_module_registry_set_rtld_notifier_offsets (
+    const guint * offsets, guint n_offsets);
+
 GUM_API GumModuleRegistry * gum_module_registry_obtain (void);
 
 GUM_API void gum_module_registry_enumerate_modules (GumModuleRegistry * self,
@@ -22,6 +25,9 @@ GUM_API void gum_module_registry_enumerate_modules (GumModuleRegistry * self,
 
 GUM_API void gum_module_registry_lock (GumModuleRegistry * self);
 GUM_API void gum_module_registry_unlock (GumModuleRegistry * self);
+
+GUM_API void gum_module_registry_begin_replay (GumModuleRegistry * self);
+GUM_API void gum_module_registry_end_replay (GumModuleRegistry * self);
 
 G_END_DECLS
 

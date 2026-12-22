@@ -1,8 +1,8 @@
 [wrap-git]
-url = https://github.com/frida/v8.git
-revision = 990fdb00e1506126019493dd3bda4d416c81eaee
+url = https://github.com/frida-forks/v8.git
+revision = 4ec22453afc6e1f7e855ee01ca691f08302fe54a
 depth = 1
 
 [provide]
-dependency_names = v8-10.0
+dependency_names = v8-15.7
 

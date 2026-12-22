@@ -1,11 +1,12 @@
 /*
- * Copyright (C) 2010-2025 Ole André Vadla Ravnås <oleavr@nowsecure.com>
+ * Copyright (C) 2010-2026 Ole André Vadla Ravnås <oleavr@nowsecure.com>
  * Copyright (C) 2015 Asger Hautop Drewsen <asgerdrewsen@gmail.com>
  * Copyright (C) 2015 Marc Hartmayer <hello@hartmayer.com>
  * Copyright (C) 2020-2022 Francesco Tamagni <mrmacete@protonmail.ch>
  * Copyright (C) 2020 Marcus Mengs <mame8282@googlemail.com>
  * Copyright (C) 2021 Abdelrahman Eid <hot3eed@gmail.com>
  * Copyright (C) 2024 Simon Zuckerbraun <Simon_Zuckerbraun@trendmicro.com>
+ * Copyright (C) 2026 Håvard Sørbø <havard@hsorbo.no>
  *
  * Licence: wxWindows Library Licence, Version 3.1
  */
@@ -66,7 +67,6 @@ enum GumMemoryValueType
   GUM_MEMORY_VALUE_UTF16_STRING,
   GUM_MEMORY_VALUE_ANSI_STRING
 };
-
 
 struct GumV8WeakRef
 {
@@ -219,7 +219,7 @@ GUMJS_DECLARE_FUNCTION (gumjs_set_unhandled_exception_callback)
 GUMJS_DECLARE_FUNCTION (gumjs_set_incoming_message_callback)
 GUMJS_DECLARE_FUNCTION (gumjs_wait_for_event)
 
-static void gumjs_global_get (Local<Name> property,
+static Intercepted gumjs_global_get (Local<Name> property,
     const PropertyCallbackInfo<Value> & info);
 
 GUMJS_DECLARE_GETTER (gumjs_frida_get_heap_size)
@@ -403,6 +403,10 @@ GUMJS_DECLARE_GETTER (gumjs_cpu_context_get_gpr)
 GUMJS_DECLARE_SETTER (gumjs_cpu_context_set_gpr)
 G_GNUC_UNUSED GUMJS_DECLARE_GETTER (gumjs_cpu_context_get_vector)
 G_GNUC_UNUSED GUMJS_DECLARE_SETTER (gumjs_cpu_context_set_vector)
+#ifdef HAVE_I386
+GUMJS_DECLARE_GETTER (gumjs_cpu_context_get_xmm)
+GUMJS_DECLARE_SETTER (gumjs_cpu_context_set_xmm)
+#endif
 G_GNUC_UNUSED GUMJS_DECLARE_GETTER (gumjs_cpu_context_get_double)
 G_GNUC_UNUSED GUMJS_DECLARE_SETTER (gumjs_cpu_context_set_double)
 G_GNUC_UNUSED GUMJS_DECLARE_GETTER (gumjs_cpu_context_get_float)
@@ -446,7 +450,7 @@ static gboolean gum_v8_ffi_abi_get (GumV8Core * core, Local<Value> name,
 static gboolean gum_v8_value_to_ffi_type (GumV8Core * core,
     const Local<Value> svalue, GumFFIArg * value, const ffi_type * type);
 static gboolean gum_v8_value_from_ffi_type (GumV8Core * core,
-    Local<Value> * svalue, const GumFFIRet * value, const ffi_type * type);
+    Local<Value> * svalue, const GumFFIArg * value, const ffi_type * type);
 
 static const GumV8Function gumjs_global_functions[] =
 {
@@ -622,9 +626,11 @@ _gum_v8_core_init (GumV8Core * self,
   self->scheduler = scheduler;
   self->exceptor = gum_exceptor_obtain ();
   self->isolate = isolate;
+  self->external_memory = new ExternalMemoryAccounter ();
 
   self->current_scope = nullptr;
   self->current_owner = GUM_THREAD_ID_INVALID;
+  self->transaction_released_owner = GUM_THREAD_ID_INVALID;
   self->usage_count = 0;
   self->flush_notify = NULL;
 
@@ -641,18 +647,15 @@ _gum_v8_core_init (GumV8Core * self,
   self->scheduled_callbacks = g_hash_table_new (NULL, NULL);
   self->next_callback_id = 1;
 
-  auto module = External::New (isolate, self);
+  auto module = External::New (isolate, self, kExternalPointerTypeTagDefault);
 
   _gum_v8_module_add (module, scope, gumjs_global_functions, isolate);
 
-  NamedPropertyHandlerConfiguration global_access;
-  global_access.getter = gumjs_global_get;
-  global_access.data = module;
-  global_access.flags = (PropertyHandlerFlags) (
+  scope->SetHandler (NamedPropertyHandlerConfiguration (gumjs_global_get,
+      nullptr, nullptr, nullptr, nullptr, module, (PropertyHandlerFlags) (
         (int) PropertyHandlerFlags::kNonMasking |
         (int) PropertyHandlerFlags::kOnlyInterceptStrings
-      );
-  scope->SetHandler (global_access);
+      )));
 
   auto frida = _gum_v8_create_module ("Frida", scope, isolate);
   _gum_v8_module_add (module, frida, gumjs_frida_values, isolate);
@@ -705,7 +708,7 @@ _gum_v8_core_init (GumV8Core * self,
   auto native_callback = _gum_v8_create_class ("NativeCallback",
       gumjs_native_callback_construct, scope, module, isolate);
   native_callback->Inherit (native_pointer);
-  native_callback->InstanceTemplate ()->SetInternalFieldCount (2);
+  native_callback->InstanceTemplate ()->SetInternalFieldCount (3);
 
   auto cc = _gum_v8_create_class ("CallbackContext", nullptr, scope,
       module, isolate);
@@ -719,56 +722,59 @@ _gum_v8_core_init (GumV8Core * self,
   self->cpu_context = new Global<FunctionTemplate> (isolate, cpu_context);
 
 #define GUM_DEFINE_CPU_CONTEXT_ACCESSOR_GPR_ALIASED(A, R) \
-    cpu_context_object->SetAccessor ( \
+    cpu_context_object->SetNativeDataProperty ( \
         _gum_v8_string_new_ascii (isolate, G_STRINGIFY (A)), \
         gumjs_cpu_context_get_gpr, \
         gumjs_cpu_context_set_gpr, \
         Integer::NewFromUnsigned (isolate, \
             G_STRUCT_OFFSET (GumCpuContext, R)), \
-        DEFAULT, \
         DontDelete)
 #define GUM_DEFINE_CPU_CONTEXT_ACCESSOR_GPR(R) \
     GUM_DEFINE_CPU_CONTEXT_ACCESSOR_GPR_ALIASED (R, R)
 
 #define GUM_DEFINE_CPU_CONTEXT_ACCESSOR_VECTOR(A, R) \
-    cpu_context_object->SetAccessor ( \
+    cpu_context_object->SetNativeDataProperty ( \
         _gum_v8_string_new_ascii (isolate, G_STRINGIFY (A)), \
         gumjs_cpu_context_get_vector, \
         gumjs_cpu_context_set_vector, \
         Integer::NewFromUnsigned (isolate, \
             G_STRUCT_OFFSET (GumCpuContext, R) << 8 | \
               sizeof (((GumCpuContext *) NULL)->R)), \
-        DEFAULT, \
+        DontDelete)
+
+#define GUM_DEFINE_CPU_CONTEXT_ACCESSOR_XMM(A, INDEX) \
+    cpu_context_object->SetNativeDataProperty ( \
+        _gum_v8_string_new_ascii (isolate, G_STRINGIFY (A)), \
+        gumjs_cpu_context_get_xmm, \
+        gumjs_cpu_context_set_xmm, \
+        Integer::NewFromUnsigned (isolate, INDEX), \
         DontDelete)
 
 #define GUM_DEFINE_CPU_CONTEXT_ACCESSOR_DOUBLE(A, R) \
-    cpu_context_object->SetAccessor ( \
+    cpu_context_object->SetNativeDataProperty ( \
         _gum_v8_string_new_ascii (isolate, G_STRINGIFY (A)), \
         gumjs_cpu_context_get_double, \
         gumjs_cpu_context_set_double, \
         Integer::NewFromUnsigned (isolate, \
             G_STRUCT_OFFSET (GumCpuContext, R)), \
-        DEFAULT, \
         DontDelete)
 
 #define GUM_DEFINE_CPU_CONTEXT_ACCESSOR_FLOAT(A, R) \
-    cpu_context_object->SetAccessor ( \
+    cpu_context_object->SetNativeDataProperty ( \
         _gum_v8_string_new_ascii (isolate, G_STRINGIFY (A)), \
         gumjs_cpu_context_get_float, \
         gumjs_cpu_context_set_float, \
         Integer::NewFromUnsigned (isolate, \
             G_STRUCT_OFFSET (GumCpuContext, R)), \
-        DEFAULT, \
         DontDelete)
 
 #define GUM_DEFINE_CPU_CONTEXT_ACCESSOR_FLAGS(A, R) \
-    cpu_context_object->SetAccessor ( \
+    cpu_context_object->SetNativeDataProperty ( \
         _gum_v8_string_new_ascii (isolate, G_STRINGIFY (A)), \
         gumjs_cpu_context_get_flags, \
         gumjs_cpu_context_set_flags, \
         Integer::NewFromUnsigned (isolate, \
             G_STRUCT_OFFSET (GumCpuContext, R)), \
-        DEFAULT, \
         DontDelete)
 
 #if defined (HAVE_I386) && GLIB_SIZEOF_VOID_P == 4
@@ -785,6 +791,15 @@ _gum_v8_core_init (GumV8Core * self,
   GUM_DEFINE_CPU_CONTEXT_ACCESSOR_GPR (edi);
 
   GUM_DEFINE_CPU_CONTEXT_ACCESSOR_GPR (eip);
+
+  GUM_DEFINE_CPU_CONTEXT_ACCESSOR_XMM (xmm0, 0);
+  GUM_DEFINE_CPU_CONTEXT_ACCESSOR_XMM (xmm1, 1);
+  GUM_DEFINE_CPU_CONTEXT_ACCESSOR_XMM (xmm2, 2);
+  GUM_DEFINE_CPU_CONTEXT_ACCESSOR_XMM (xmm3, 3);
+  GUM_DEFINE_CPU_CONTEXT_ACCESSOR_XMM (xmm4, 4);
+  GUM_DEFINE_CPU_CONTEXT_ACCESSOR_XMM (xmm5, 5);
+  GUM_DEFINE_CPU_CONTEXT_ACCESSOR_XMM (xmm6, 6);
+  GUM_DEFINE_CPU_CONTEXT_ACCESSOR_XMM (xmm7, 7);
 #elif defined (HAVE_I386) && GLIB_SIZEOF_VOID_P == 8
   GUM_DEFINE_CPU_CONTEXT_ACCESSOR_GPR_ALIASED (pc, rip);
   GUM_DEFINE_CPU_CONTEXT_ACCESSOR_GPR_ALIASED (sp, rsp);
@@ -808,6 +823,23 @@ _gum_v8_core_init (GumV8Core * self,
   GUM_DEFINE_CPU_CONTEXT_ACCESSOR_GPR (r15);
 
   GUM_DEFINE_CPU_CONTEXT_ACCESSOR_GPR (rip);
+
+  GUM_DEFINE_CPU_CONTEXT_ACCESSOR_XMM (xmm0, 0);
+  GUM_DEFINE_CPU_CONTEXT_ACCESSOR_XMM (xmm1, 1);
+  GUM_DEFINE_CPU_CONTEXT_ACCESSOR_XMM (xmm2, 2);
+  GUM_DEFINE_CPU_CONTEXT_ACCESSOR_XMM (xmm3, 3);
+  GUM_DEFINE_CPU_CONTEXT_ACCESSOR_XMM (xmm4, 4);
+  GUM_DEFINE_CPU_CONTEXT_ACCESSOR_XMM (xmm5, 5);
+  GUM_DEFINE_CPU_CONTEXT_ACCESSOR_XMM (xmm6, 6);
+  GUM_DEFINE_CPU_CONTEXT_ACCESSOR_XMM (xmm7, 7);
+  GUM_DEFINE_CPU_CONTEXT_ACCESSOR_XMM (xmm8, 8);
+  GUM_DEFINE_CPU_CONTEXT_ACCESSOR_XMM (xmm9, 9);
+  GUM_DEFINE_CPU_CONTEXT_ACCESSOR_XMM (xmm10, 10);
+  GUM_DEFINE_CPU_CONTEXT_ACCESSOR_XMM (xmm11, 11);
+  GUM_DEFINE_CPU_CONTEXT_ACCESSOR_XMM (xmm12, 12);
+  GUM_DEFINE_CPU_CONTEXT_ACCESSOR_XMM (xmm13, 13);
+  GUM_DEFINE_CPU_CONTEXT_ACCESSOR_XMM (xmm14, 14);
+  GUM_DEFINE_CPU_CONTEXT_ACCESSOR_XMM (xmm15, 15);
 #elif defined (HAVE_ARM)
   GUM_DEFINE_CPU_CONTEXT_ACCESSOR_GPR (pc);
   GUM_DEFINE_CPU_CONTEXT_ACCESSOR_GPR (sp);
@@ -1115,9 +1147,11 @@ gum_v8_core_handle_crashed_js (GumExceptionDetails * details,
   if (gum_exceptor_has_scope (self->exceptor, thread_id))
     return FALSE;
 
-  if (self->current_owner == thread_id)
+  if (self->current_owner == thread_id &&
+      self->transaction_released_owner != thread_id)
   {
     gum_interceptor_end_transaction (self->script->interceptor.interceptor);
+    self->transaction_released_owner = thread_id;
     gum_v8_script_backend_mark_scope_mutex_trapped (self->backend);
   }
 
@@ -1130,7 +1164,7 @@ _gum_v8_core_realize (GumV8Core * self)
   auto isolate = self->isolate;
   auto context = isolate->GetCurrentContext ();
 
-  auto module = External::New (isolate, self);
+  auto module = External::New (isolate, self, kExternalPointerTypeTagDefault);
 
   auto global = context->Global ();
 
@@ -1155,7 +1189,7 @@ _gum_v8_core_realize (GumV8Core * self)
       (GDestroyNotify) gum_v8_native_callback_clear);
 
   self->native_resources = g_hash_table_new_full (NULL, NULL, NULL,
-      (GDestroyNotify) _gum_v8_native_resource_free);
+      (GDestroyNotify) _gum_v8_native_resource_dispose);
   self->kernel_resources = g_hash_table_new_full (NULL, NULL, NULL,
       (GDestroyNotify) _gum_v8_kernel_resource_free);
 
@@ -1185,6 +1219,8 @@ _gum_v8_core_realize (GumV8Core * self)
       native_pointer_value);
   self->handle_key = new Global<String> (isolate,
       _gum_v8_string_new_ascii (isolate, "handle"));
+  self->native_resource_key = new Global<Private> (isolate,
+      Private::New (isolate, _gum_v8_string_new_ascii (isolate, "resource")));
 
   self->abi_key = new Global<String> (isolate,
       _gum_v8_string_new_ascii (isolate, "abi"));
@@ -1347,8 +1383,10 @@ _gum_v8_core_dispose (GumV8Core * self)
   delete self->uint64_value;
   self->uint64_value = nullptr;
 
+  delete self->native_resource_key;
   delete self->handle_key;
   delete self->native_pointer_value;
+  self->native_resource_key = nullptr;
   self->handle_key = nullptr;
   self->native_pointer_value = nullptr;
 
@@ -1378,6 +1416,9 @@ _gum_v8_core_dispose (GumV8Core * self)
 void
 _gum_v8_core_finalize (GumV8Core * self)
 {
+  delete self->external_memory;
+  self->external_memory = nullptr;
+
   g_hash_table_unref (self->scheduled_callbacks);
   self->scheduled_callbacks = NULL;
 
@@ -1714,14 +1755,15 @@ GUMJS_DEFINE_FUNCTION (gumjs_wait_for_event)
     _gum_v8_throw_ascii_literal (isolate, "script is unloading");
 }
 
-static void
+static Intercepted
 gumjs_global_get (Local<Name> property,
                   const PropertyCallbackInfo<Value> & info)
 {
-  auto self = (GumV8Core *) info.Data ().As<External> ()->Value ();
+  auto self = (GumV8Core *) info.DataV2 ().As<External> ()->Value (
+      kExternalPointerTypeTagDefault);
 
   if (self->on_global_get == nullptr)
-    return;
+    return Intercepted::kNo;
 
   auto isolate = info.GetIsolate ();
   auto context = isolate->GetCurrentContext ();
@@ -1730,11 +1772,15 @@ gumjs_global_get (Local<Name> property,
   auto recv (Local<Object>::New (isolate, *self->global_receiver));
   Local<Value> argv[] = { property };
   Local<Value> result;
-  if (get->Call (context, recv, G_N_ELEMENTS (argv), argv).ToLocal (&result) &&
-      !result->IsUndefined ())
+  if (!get->Call (context, recv, G_N_ELEMENTS (argv), argv).ToLocal (&result)
+      || result->IsUndefined ())
   {
-    info.GetReturnValue ().Set (result);
+    return Intercepted::kNo;
   }
+
+  info.GetReturnValue ().Set (result);
+
+  return Intercepted::kYes;
 }
 
 GUMJS_DEFINE_GETTER (gumjs_frida_get_heap_size)
@@ -1753,7 +1799,7 @@ GUMJS_DEFINE_FUNCTION (gumjs_script_evaluate)
   auto source_str = String::NewFromUtf8 (isolate, source).ToLocalChecked ();
 
   auto resource_name = String::NewFromUtf8 (isolate, name).ToLocalChecked ();
-  ScriptOrigin origin (isolate, resource_name);
+  ScriptOrigin origin (resource_name);
 
   Local<Script> code;
   gchar * error_description = NULL;
@@ -2101,7 +2147,7 @@ GUMJS_DEFINE_CONSTRUCTOR (gumjs_int64_construct)
 #define GUM_DEFINE_INT64_OP_IMPL(name, op) \
     GUMJS_DEFINE_FUNCTION (gumjs_int64_##name) \
     { \
-      gint64 lhs = _gum_v8_int64_get_value (info.Holder ()); \
+      gint64 lhs = _gum_v8_int64_get_value (info.This ()); \
       \
       gint64 rhs; \
       if (!_gum_v8_args_parse (args, "q~", &rhs)) \
@@ -2123,7 +2169,7 @@ GUM_DEFINE_INT64_OP_IMPL (shl, <<)
 #define GUM_DEFINE_INT64_UNARY_OP_IMPL(name, op) \
     GUMJS_DEFINE_FUNCTION (gumjs_int64_##name) \
     { \
-      gint64 value = _gum_v8_int64_get_value (info.Holder ()); \
+      gint64 value = _gum_v8_int64_get_value (info.This ()); \
       \
       gint64 result = op value; \
       \
@@ -2134,7 +2180,7 @@ GUM_DEFINE_INT64_UNARY_OP_IMPL (not, ~)
 
 GUMJS_DEFINE_FUNCTION (gumjs_int64_compare)
 {
-  gint64 lhs = _gum_v8_int64_get_value (info.Holder ());
+  gint64 lhs = _gum_v8_int64_get_value (info.This ());
 
   gint64 rhs;
   if (!_gum_v8_args_parse (args, "q~", &rhs))
@@ -2148,7 +2194,7 @@ GUMJS_DEFINE_FUNCTION (gumjs_int64_compare)
 GUMJS_DEFINE_FUNCTION (gumjs_int64_to_number)
 {
   info.GetReturnValue ().Set (
-      (double) _gum_v8_int64_get_value (info.Holder ()));
+      (double) _gum_v8_int64_get_value (info.This ()));
 }
 
 GUMJS_DEFINE_FUNCTION (gumjs_int64_to_string)
@@ -2162,7 +2208,7 @@ GUMJS_DEFINE_FUNCTION (gumjs_int64_to_string)
     return;
   }
 
-  auto value = _gum_v8_int64_get_value (info.Holder ());
+  auto value = _gum_v8_int64_get_value (info.This ());
 
   gchar str[32];
   if (radix == 10)
@@ -2179,7 +2225,7 @@ GUMJS_DEFINE_FUNCTION (gumjs_int64_to_json)
 {
   gchar str[32];
   g_sprintf (str, "%" G_GINT64_FORMAT,
-      _gum_v8_int64_get_value (info.Holder ()));
+      _gum_v8_int64_get_value (info.This ()));
 
   info.GetReturnValue ().Set (_gum_v8_string_new_ascii (isolate, str));
 }
@@ -2187,7 +2233,7 @@ GUMJS_DEFINE_FUNCTION (gumjs_int64_to_json)
 GUMJS_DEFINE_FUNCTION (gumjs_int64_value_of)
 {
   info.GetReturnValue ().Set (
-      (double) _gum_v8_int64_get_value (info.Holder ()));
+      (double) _gum_v8_int64_get_value (info.This ()));
 }
 
 GUMJS_DEFINE_CONSTRUCTOR (gumjs_uint64_construct)
@@ -2209,7 +2255,7 @@ GUMJS_DEFINE_CONSTRUCTOR (gumjs_uint64_construct)
 #define GUM_DEFINE_UINT64_OP_IMPL(name, op) \
     GUMJS_DEFINE_FUNCTION (gumjs_uint64_##name) \
     { \
-      guint64 lhs = _gum_v8_uint64_get_value (info.Holder ()); \
+      guint64 lhs = _gum_v8_uint64_get_value (info.This ()); \
       \
       guint64 rhs; \
       if (!_gum_v8_args_parse (args, "Q~", &rhs)) \
@@ -2231,7 +2277,7 @@ GUM_DEFINE_UINT64_OP_IMPL (shl, <<)
 #define GUM_DEFINE_UINT64_UNARY_OP_IMPL(name, op) \
     GUMJS_DEFINE_FUNCTION (gumjs_uint64_##name) \
     { \
-      guint64 value = _gum_v8_uint64_get_value (info.Holder ()); \
+      guint64 value = _gum_v8_uint64_get_value (info.This ()); \
       \
       guint64 result = op value; \
       \
@@ -2242,7 +2288,7 @@ GUM_DEFINE_UINT64_UNARY_OP_IMPL (not, ~)
 
 GUMJS_DEFINE_FUNCTION (gumjs_uint64_compare)
 {
-  guint64 lhs = _gum_v8_uint64_get_value (info.Holder ());
+  guint64 lhs = _gum_v8_uint64_get_value (info.This ());
 
   guint64 rhs;
   if (!_gum_v8_args_parse (args, "Q~", &rhs))
@@ -2256,7 +2302,7 @@ GUMJS_DEFINE_FUNCTION (gumjs_uint64_compare)
 GUMJS_DEFINE_FUNCTION (gumjs_uint64_to_number)
 {
   info.GetReturnValue ().Set (
-      (double) _gum_v8_uint64_get_value (info.Holder ()));
+      (double) _gum_v8_uint64_get_value (info.This ()));
 }
 
 GUMJS_DEFINE_FUNCTION (gumjs_uint64_to_string)
@@ -2270,7 +2316,7 @@ GUMJS_DEFINE_FUNCTION (gumjs_uint64_to_string)
     return;
   }
 
-  auto value = _gum_v8_uint64_get_value (info.Holder ());
+  auto value = _gum_v8_uint64_get_value (info.This ());
 
   gchar str[32];
   if (radix == 10)
@@ -2285,7 +2331,7 @@ GUMJS_DEFINE_FUNCTION (gumjs_uint64_to_json)
 {
   gchar str[32];
   g_sprintf (str, "%" G_GUINT64_FORMAT,
-      _gum_v8_uint64_get_value (info.Holder ()));
+      _gum_v8_uint64_get_value (info.This ()));
 
   info.GetReturnValue ().Set (_gum_v8_string_new_ascii (isolate, str));
 }
@@ -2293,7 +2339,7 @@ GUMJS_DEFINE_FUNCTION (gumjs_uint64_to_json)
 GUMJS_DEFINE_FUNCTION (gumjs_uint64_value_of)
 {
   info.GetReturnValue ().Set (
-      (double) _gum_v8_uint64_get_value (info.Holder ()));
+      (double) _gum_v8_uint64_get_value (info.This ()));
 }
 
 GUMJS_DEFINE_CONSTRUCTOR (gumjs_native_pointer_construct)
@@ -2316,13 +2362,13 @@ GUMJS_DEFINE_CONSTRUCTOR (gumjs_native_pointer_construct)
 
 GUMJS_DEFINE_FUNCTION (gumjs_native_pointer_is_null)
 {
-  info.GetReturnValue ().Set (GUMJS_NATIVE_POINTER_VALUE (info.Holder ()) == 0);
+  info.GetReturnValue ().Set (GUMJS_NATIVE_POINTER_VALUE (info.This ()) == 0);
 }
 
 #define GUM_DEFINE_NATIVE_POINTER_BINARY_OP_IMPL(name, op) \
     GUMJS_DEFINE_FUNCTION (gumjs_native_pointer_##name) \
     { \
-      gpointer lhs_ptr = GUMJS_NATIVE_POINTER_VALUE (info.Holder ()); \
+      gpointer lhs_ptr = GUMJS_NATIVE_POINTER_VALUE (info.This ()); \
       \
       gpointer rhs_ptr; \
       if (!_gum_v8_args_parse (args, "p~", &rhs_ptr)) \
@@ -2348,7 +2394,7 @@ GUM_DEFINE_NATIVE_POINTER_BINARY_OP_IMPL (shl, <<)
     GUMJS_DEFINE_FUNCTION (gumjs_native_pointer_##name) \
     { \
       gsize v = \
-          GPOINTER_TO_SIZE (GUMJS_NATIVE_POINTER_VALUE (info.Holder ())); \
+          GPOINTER_TO_SIZE (GUMJS_NATIVE_POINTER_VALUE (info.This ())); \
       \
       gpointer result = GSIZE_TO_POINTER (op v); \
       \
@@ -2360,7 +2406,7 @@ GUM_DEFINE_NATIVE_POINTER_UNARY_OP_IMPL (not, ~)
 GUMJS_DEFINE_FUNCTION (gumjs_native_pointer_sign)
 {
 #ifdef HAVE_PTRAUTH
-  gpointer value = GUMJS_NATIVE_POINTER_VALUE (info.Holder ());
+  gpointer value = GUMJS_NATIVE_POINTER_VALUE (info.This ());
 
   gchar * key = NULL;
   gpointer data = NULL;
@@ -2396,7 +2442,7 @@ GUMJS_DEFINE_FUNCTION (gumjs_native_pointer_sign)
 GUMJS_DEFINE_FUNCTION (gumjs_native_pointer_strip)
 {
 #ifdef HAVE_PTRAUTH
-  gpointer value = GUMJS_NATIVE_POINTER_VALUE (info.Holder ());
+  gpointer value = GUMJS_NATIVE_POINTER_VALUE (info.This ());
 
   gchar * key = NULL;
   if (!_gum_v8_args_parse (args, "|s", &key))
@@ -2424,7 +2470,7 @@ GUMJS_DEFINE_FUNCTION (gumjs_native_pointer_strip)
 
   info.GetReturnValue ().Set (_gum_v8_native_pointer_new (value, core));
 #elif defined (HAVE_ANDROID) && defined (HAVE_ARM64)
-  gpointer value = GUMJS_NATIVE_POINTER_VALUE (info.Holder ());
+  gpointer value = GUMJS_NATIVE_POINTER_VALUE (info.This ());
 
   /* https://source.android.com/devices/tech/debug/tagged-pointers */
   gpointer value_without_top_byte = GSIZE_TO_POINTER (
@@ -2446,7 +2492,7 @@ GUMJS_DEFINE_FUNCTION (gumjs_native_pointer_strip)
 GUMJS_DEFINE_FUNCTION (gumjs_native_pointer_blend)
 {
 #ifdef HAVE_PTRAUTH
-  gpointer value = GUMJS_NATIVE_POINTER_VALUE (info.Holder ());
+  gpointer value = GUMJS_NATIVE_POINTER_VALUE (info.This ());
 
   guint small_integer;
   if (!_gum_v8_args_parse (args, "u", &small_integer))
@@ -2462,7 +2508,7 @@ GUMJS_DEFINE_FUNCTION (gumjs_native_pointer_blend)
 
 GUMJS_DEFINE_FUNCTION (gumjs_native_pointer_compare)
 {
-  gpointer lhs_ptr = GUMJS_NATIVE_POINTER_VALUE (info.Holder ());
+  gpointer lhs_ptr = GUMJS_NATIVE_POINTER_VALUE (info.This ());
 
   gpointer rhs_ptr;
   if (!_gum_v8_args_parse (args, "p~", &rhs_ptr))
@@ -2479,13 +2525,13 @@ GUMJS_DEFINE_FUNCTION (gumjs_native_pointer_compare)
 GUMJS_DEFINE_FUNCTION (gumjs_native_pointer_to_int32)
 {
   info.GetReturnValue ().Set ((int32_t) GPOINTER_TO_SIZE (
-      GUMJS_NATIVE_POINTER_VALUE (info.Holder ())));
+      GUMJS_NATIVE_POINTER_VALUE (info.This ())));
 }
 
 GUMJS_DEFINE_FUNCTION (gumjs_native_pointer_to_uint32)
 {
   info.GetReturnValue ().Set ((uint32_t) GPOINTER_TO_SIZE (
-      GUMJS_NATIVE_POINTER_VALUE (info.Holder ())));
+      GUMJS_NATIVE_POINTER_VALUE (info.This ())));
 }
 
 GUMJS_DEFINE_FUNCTION (gumjs_native_pointer_to_string)
@@ -2504,7 +2550,7 @@ GUMJS_DEFINE_FUNCTION (gumjs_native_pointer_to_string)
     return;
   }
 
-  gsize ptr = GPOINTER_TO_SIZE (GUMJS_NATIVE_POINTER_VALUE (info.Holder ()));
+  gsize ptr = GPOINTER_TO_SIZE (GUMJS_NATIVE_POINTER_VALUE (info.This ()));
 
   gchar str[32];
   if (radix == 10)
@@ -2524,7 +2570,7 @@ GUMJS_DEFINE_FUNCTION (gumjs_native_pointer_to_string)
 
 GUMJS_DEFINE_FUNCTION (gumjs_native_pointer_to_json)
 {
-  gsize ptr = GPOINTER_TO_SIZE (GUMJS_NATIVE_POINTER_VALUE (info.Holder ()));
+  gsize ptr = GPOINTER_TO_SIZE (GUMJS_NATIVE_POINTER_VALUE (info.This ()));
 
   gchar str[32];
   g_sprintf (str, "0x%" G_GSIZE_MODIFIER "x", ptr);
@@ -2537,7 +2583,7 @@ GUMJS_DEFINE_FUNCTION (gumjs_native_pointer_to_match_pattern)
   gchar result[24];
   gint src, dst;
   const gint num_bits = GLIB_SIZEOF_VOID_P * 8;
-  gsize ptr = GPOINTER_TO_SIZE (GUMJS_NATIVE_POINTER_VALUE (info.Holder ()));
+  gsize ptr = GPOINTER_TO_SIZE (GUMJS_NATIVE_POINTER_VALUE (info.This ()));
   const gchar nibble_to_char[] = {
       '0', '1', '2', '3', '4', '5', '6', '7', '8', '9',
       'a', 'b', 'c', 'd', 'e', 'f'
@@ -2567,8 +2613,9 @@ gumjs_native_pointer_handle_read (const FunctionCallbackInfo<Value> & info,
   auto core = args->core;
   auto isolate = core->isolate;
   auto exceptor = core->exceptor;
-  gpointer address = GUMJS_NATIVE_POINTER_VALUE (info.Holder ());
+  gpointer address = GUMJS_NATIVE_POINTER_VALUE (info.This ());
   gssize length = -1;
+  gssize offset = 0;
   GumExceptorScope scope;
   Local<Value> result;
   std::shared_ptr<BackingStore> store;
@@ -2576,19 +2623,25 @@ gumjs_native_pointer_handle_read (const FunctionCallbackInfo<Value> & info,
   switch (type)
   {
     case GUM_MEMORY_VALUE_BYTE_ARRAY:
-      if (!_gum_v8_args_parse (args, "Z", &length))
+      if (!_gum_v8_args_parse (args, "Z|z", &length, &offset))
         return;
       break;
     case GUM_MEMORY_VALUE_C_STRING:
     case GUM_MEMORY_VALUE_UTF8_STRING:
     case GUM_MEMORY_VALUE_UTF16_STRING:
     case GUM_MEMORY_VALUE_ANSI_STRING:
-      if (!_gum_v8_args_parse (args, "|z", &length))
+      if (!_gum_v8_args_parse (args, "|zz", &length, &offset))
         return;
       break;
     default:
+      if (!_gum_v8_args_parse (args, "|z", &offset))
+        return;
       break;
   }
+
+  address = (guint8 *) address + offset;
+
+  gum_suspend_tag_checks ();
 
   if (gum_exceptor_try (exceptor, &scope))
   {
@@ -2788,6 +2841,8 @@ gumjs_native_pointer_handle_read (const FunctionCallbackInfo<Value> & info,
     }
   }
 
+  gum_resume_tag_checks ();
+
   if (gum_exceptor_catch (exceptor, &scope))
   {
     _gum_v8_throw_native (&scope.exception, core);
@@ -2804,7 +2859,7 @@ gumjs_native_pointer_handle_write (const FunctionCallbackInfo<Value> & info,
                                    GumMemoryValueType type,
                                    const GumV8Args * args)
 {
-  gpointer address = GUMJS_NATIVE_POINTER_VALUE (info.Holder ());
+  gpointer address = GUMJS_NATIVE_POINTER_VALUE (info.This ());
   gpointer pointer = NULL;
   gssize s = 0;
   gsize u = 0;
@@ -2818,6 +2873,7 @@ gumjs_native_pointer_handle_write (const FunctionCallbackInfo<Value> & info,
 #ifdef HAVE_WINDOWS
   gchar * str_ansi = NULL;
 #endif
+  gssize offset = 0;
   auto core = args->core;
   auto exceptor = core->exceptor;
   GumExceptorScope scope;
@@ -2825,44 +2881,44 @@ gumjs_native_pointer_handle_write (const FunctionCallbackInfo<Value> & info,
   switch (type)
   {
     case GUM_MEMORY_VALUE_POINTER:
-      if (!_gum_v8_args_parse (args, "p", &pointer))
+      if (!_gum_v8_args_parse (args, "p|z", &pointer, &offset))
         return;
       break;
     case GUM_MEMORY_VALUE_S8:
     case GUM_MEMORY_VALUE_S16:
     case GUM_MEMORY_VALUE_S32:
-      if (!_gum_v8_args_parse (args, "z", &s))
+      if (!_gum_v8_args_parse (args, "z|z", &s, &offset))
         return;
       break;
     case GUM_MEMORY_VALUE_U8:
     case GUM_MEMORY_VALUE_U16:
     case GUM_MEMORY_VALUE_U32:
-      if (!_gum_v8_args_parse (args, "Z", &u))
+      if (!_gum_v8_args_parse (args, "Z|z", &u, &offset))
         return;
       break;
     case GUM_MEMORY_VALUE_S64:
     case GUM_MEMORY_VALUE_LONG:
-      if (!_gum_v8_args_parse (args, "q", &s64))
+      if (!_gum_v8_args_parse (args, "q|z", &s64, &offset))
         return;
       break;
     case GUM_MEMORY_VALUE_U64:
     case GUM_MEMORY_VALUE_ULONG:
-      if (!_gum_v8_args_parse (args, "Q", &u64))
+      if (!_gum_v8_args_parse (args, "Q|z", &u64, &offset))
         return;
       break;
     case GUM_MEMORY_VALUE_FLOAT:
     case GUM_MEMORY_VALUE_DOUBLE:
-      if (!_gum_v8_args_parse (args, "n", &number))
+      if (!_gum_v8_args_parse (args, "n|z", &number, &offset))
         return;
       break;
     case GUM_MEMORY_VALUE_BYTE_ARRAY:
-      if (!_gum_v8_args_parse (args, "B", &bytes))
+      if (!_gum_v8_args_parse (args, "B|z", &bytes, &offset))
         return;
       break;
     case GUM_MEMORY_VALUE_UTF8_STRING:
     case GUM_MEMORY_VALUE_UTF16_STRING:
     case GUM_MEMORY_VALUE_ANSI_STRING:
-      if (!_gum_v8_args_parse (args, "s", &str))
+      if (!_gum_v8_args_parse (args, "s|z", &str, &offset))
         return;
 
       str_length = g_utf8_strlen (str, -1);
@@ -2876,6 +2932,10 @@ gumjs_native_pointer_handle_write (const FunctionCallbackInfo<Value> & info,
     default:
       g_assert_not_reached ();
   }
+
+  address = (guint8 *) address + offset;
+
+  gum_suspend_tag_checks ();
 
   if (gum_exceptor_try (exceptor, &scope))
   {
@@ -2954,6 +3014,8 @@ gumjs_native_pointer_handle_write (const FunctionCallbackInfo<Value> & info,
     }
   }
 
+  gum_resume_tag_checks ();
+
   if (gum_exceptor_catch (exceptor, &scope))
   {
     _gum_v8_throw_native (&scope.exception, core);
@@ -2971,14 +3033,16 @@ gumjs_native_pointer_handle_write (const FunctionCallbackInfo<Value> & info,
 
 GUMJS_DEFINE_FUNCTION (gumjs_native_pointer_read_volatile)
 {
-  gpointer address = GUMJS_NATIVE_POINTER_VALUE (info.Holder ());
+  gpointer address = GUMJS_NATIVE_POINTER_VALUE (info.This ());
 
   gsize length;
-  if (!_gum_v8_args_parse (args, "z", &length))
+  gssize offset = 0;
+  if (!_gum_v8_args_parse (args, "z|z", &length, &offset))
     return;
 
   gsize n_bytes_read;
-  guint8 * data = gum_memory_read (address, length, &n_bytes_read);
+  guint8 * data = gum_memory_read ((guint8 *) address + offset, length,
+      &n_bytes_read);
   if (data == NULL)
   {
     _gum_v8_throw_ascii_literal (isolate, "memory read failed");
@@ -2994,17 +3058,24 @@ GUMJS_DEFINE_FUNCTION (gumjs_native_pointer_read_volatile)
 
 GUMJS_DEFINE_FUNCTION (gumjs_native_pointer_write_volatile)
 {
-  gpointer address = GUMJS_NATIVE_POINTER_VALUE (info.Holder ());
+  gpointer address = GUMJS_NATIVE_POINTER_VALUE (info.This ());
 
   GBytes * bytes;
-  if (!_gum_v8_args_parse (args, "B", &bytes))
+  gssize offset = 0;
+  if (!_gum_v8_args_parse (args, "B|z", &bytes, &offset))
     return;
 
   gsize size;
   auto data = g_bytes_get_data (bytes, &size);
 
-  if (!gum_memory_write (address, (const guint8 *) data, size))
+  if (!gum_memory_write ((guint8 *) address + offset, (const guint8 *) data,
+      size))
+  {
     _gum_v8_throw_ascii_literal (isolate, "memory write failed");
+    return;
+  }
+
+  info.GetReturnValue ().Set (info.This ());
 }
 
 GUMJS_DEFINE_FUNCTION (gumjs_array_buffer_wrap)
@@ -3063,7 +3134,8 @@ static void
 gumjs_native_function_invoke (const FunctionCallbackInfo<Value> & info)
 {
   auto self = (GumV8NativeFunction *)
-      info.Holder ()->GetAlignedPointerFromInternalField (1);
+      info.This ()->GetAlignedPointerFromInternalField (1,
+          kEmbedderDataTypeTagDefault);
 
   gum_v8_native_function_invoke (self, self->implementation, info, 0, nullptr);
 }
@@ -3203,11 +3275,12 @@ gumjs_native_function_get (const FunctionCallbackInfo<Value> & info,
 
   auto native_function = Local<FunctionTemplate>::New (isolate,
       *core->native_function);
-  auto holder = info.Holder ();
+  auto holder = info.This ();
   if (native_function->HasInstance (holder))
   {
     auto f =
-        (GumV8NativeFunction *) holder->GetAlignedPointerFromInternalField (1);
+        (GumV8NativeFunction *) holder->GetAlignedPointerFromInternalField (1,
+            kEmbedderDataTypeTagDefault);
 
     *func = f;
 
@@ -3231,7 +3304,8 @@ gumjs_native_function_get (const FunctionCallbackInfo<Value> & info,
     }
 
     auto f = (GumV8NativeFunction *)
-        receiver->GetAlignedPointerFromInternalField (1);
+        receiver->GetAlignedPointerFromInternalField (1,
+            kEmbedderDataTypeTagDefault);
     *func = f;
     *implementation = f->implementation;
   }
@@ -3300,7 +3374,7 @@ gumjs_native_function_init (Local<Object> wrapper,
   if (is_variadic)
     nargs_total--;
 
-  abi = FFI_DEFAULT_ABI;
+  abi = GUM_DEFAULT_FFI_ABI;
   if (!params->abi.IsEmpty ())
   {
     if (!gum_v8_ffi_abi_get (core, params->abi, &abi))
@@ -3342,7 +3416,8 @@ gumjs_native_function_init (Local<Object> wrapper,
 
   wrapper->SetInternalField (0, BigInt::NewFromUnsigned (isolate,
         GPOINTER_TO_SIZE (func->implementation)));
-  wrapper->SetAlignedPointerInInternalField (1, func);
+  wrapper->SetAlignedPointerInInternalField (1, func,
+      kEmbedderDataTypeTagDefault);
 
   func->wrapper = new Global<Object> (isolate, wrapper);
   func->wrapper->SetWeak (func, gum_v8_native_function_on_weak_notify,
@@ -3385,7 +3460,8 @@ gum_v8_native_function_invoke (GumV8NativeFunction * self,
                                uint32_t argc,
                                Local<Value> * argv)
 {
-  auto core = (GumV8Core *) info.Data ().As<External> ()->Value ();
+  auto core = (GumV8Core *) info.DataV2 ().As<External> ()->Value (
+      kExternalPointerTypeTagDefault);
   auto script_scope = core->current_scope;
   auto isolate = core->isolate;
   auto cif = &self->cif;
@@ -3405,8 +3481,8 @@ gum_v8_native_function_invoke (GumV8NativeFunction * self,
   auto atypes = cif->arg_types;
   gsize rsize = MAX (rtype->size, sizeof (gsize));
   gsize ralign = MAX (rtype->alignment, sizeof (gsize));
-  auto rvalue = (GumFFIRet *) g_alloca (rsize + ralign - 1);
-  rvalue = GUM_ALIGN_POINTER (GumFFIRet *, rvalue, ralign);
+  auto rvalue = g_alloca (rsize + ralign - 1);
+  rvalue = GUM_ALIGN_POINTER (gpointer, rvalue, ralign);
 
   void ** avalue;
   guint8 * avalues;
@@ -3556,7 +3632,8 @@ gum_v8_native_function_invoke (GumV8NativeFunction * self,
   }
 
   Local<Value> result;
-  if (!gum_v8_value_from_ffi_type (core, &result, rvalue, rtype))
+  if (!gum_v8_value_from_ffi_type (core, &result,
+      gum_ffi_ret_value (rtype, rvalue), rtype))
     return;
 
   if (return_shape == GUM_V8_RETURN_DETAILED)
@@ -3798,6 +3875,7 @@ GUMJS_DEFINE_CONSTRUCTOR (gumjs_native_callback_construct)
   callback = g_slice_new0 (GumV8NativeCallback);
   callback->ref_count = 1;
   callback->func = new Global<Function> (isolate, func_value);
+  callback->func->SetWeak ();
   callback->core = core;
 
   if (!gum_v8_ffi_type_get (core, rtype_value, &rtype, &callback->data))
@@ -3815,7 +3893,7 @@ GUMJS_DEFINE_CONSTRUCTOR (gumjs_native_callback_construct)
       goto error;
   }
 
-  abi = FFI_DEFAULT_ABI;
+  abi = GUM_DEFAULT_FFI_ABI;
   if (!abi_value.IsEmpty ())
   {
     if (!gum_v8_ffi_abi_get (core, abi_value, &abi))
@@ -3847,7 +3925,9 @@ GUMJS_DEFINE_CONSTRUCTOR (gumjs_native_callback_construct)
 
   wrapper->SetInternalField (0,
       BigInt::NewFromUnsigned (isolate, GPOINTER_TO_SIZE (func)));
-  wrapper->SetInternalField (1, External::New (isolate, callback));
+  wrapper->SetInternalField (1, External::New (isolate, callback,
+      kExternalPointerTypeTagDefault));
+  wrapper->SetInternalField (2, func_value);
 
   callback->wrapper = new Global<Object> (isolate, wrapper);
   callback->wrapper->SetWeak (callback,
@@ -3887,7 +3967,7 @@ gum_v8_native_callback_unref (GumV8NativeCallback * callback)
 
   gum_v8_native_callback_clear (callback);
 
-  ffi_closure_free (callback->closure);
+  g_clear_pointer (&callback->closure, ffi_closure_free);
 
   while (callback->data != NULL)
   {
@@ -3957,24 +4037,19 @@ gum_v8_native_callback_invoke (ffi_cif * cif,
   gum_v8_native_callback_ref (self);
 
   auto rtype = cif->rtype;
-  GumFFIArg tmp_value = { 0, };
-  auto retval = (GumFFIRet *) return_value;
+  auto tmp_value = (GumFFIArg *) g_alloca (rtype->size);
+  auto retval = gum_ffi_ret_value (rtype, return_value);
   if (rtype != &ffi_type_void)
-  {
-    /*
-     * Ensure:
-     * - high bits of values smaller than a pointer are cleared to zero
-     * - we return something predictable in case of a JS exception
-     */
-    retval->v_pointer = NULL;
-  }
+    memset (retval, 0, rtype->size);
 
   auto argv = g_newa (Local<Value>, cif->nargs);
   for (guint i = 0; i != cif->nargs; i++)
   {
+    auto type = cif->arg_types[i];
+    auto value = (GumFFIArg *) args[i];
+
     new (&argv[i]) Local<Value> ();
-    if (!gum_v8_value_from_ffi_type (self->core, &argv[i],
-        (GumFFIRet *) args[i], cif->arg_types[i]))
+    if (!gum_v8_value_from_ffi_type (self->core, &argv[i], value, type))
     {
       for (guint j = 0; j <= i; j++)
         argv[j].~Local<Value> ();
@@ -4033,13 +4108,10 @@ gum_v8_native_callback_invoke (ffi_cif * cif,
     gum_v8_callback_context_free (jcc);
   }
 
-  if (cif->rtype != &ffi_type_void)
+  if (cif->rtype != &ffi_type_void && have_result)
   {
-    if (have_result)
-    {
-      gum_v8_value_to_ffi_type (self->core, result, &tmp_value, cif->rtype);
-      gum_ffi_arg_to_ret (cif->rtype, &tmp_value, retval);
-    }
+    if (gum_v8_value_to_ffi_type (self->core, result, tmp_value, cif->rtype))
+      memcpy (retval, tmp_value, rtype->size);
   }
 
   for (guint i = 0; i != cif->nargs; i++)
@@ -4061,7 +4133,8 @@ gum_v8_callback_context_new_persistent (GumV8Core * core,
   auto callback_context_value = Local<Object>::New (isolate,
       *core->callback_context_value);
   auto wrapper = callback_context_value->Clone ();
-  wrapper->SetAlignedPointerInInternalField (0, jcc);
+  wrapper->SetAlignedPointerInInternalField (0, jcc,
+      kEmbedderDataTypeTagDefault);
 
   jcc->wrapper = new Global<Object> (isolate, wrapper);
   jcc->cpu_context = new Global<Object> (isolate,
@@ -4088,7 +4161,8 @@ GUMJS_DEFINE_CLASS_GETTER (gumjs_callback_context_get_return_address,
   {
     auto instance (Local<Object>::New (isolate, *self->cpu_context));
     auto cpu_context =
-        (GumCpuContext *) instance->GetAlignedPointerFromInternalField (0);
+        (GumCpuContext *) instance->GetAlignedPointerFromInternalField (0,
+            kEmbedderDataTypeTagDefault);
 
     auto backtracer = gum_backtracer_make_accurate ();
 
@@ -4149,9 +4223,11 @@ GUMJS_DEFINE_CONSTRUCTOR (gumjs_cpu_context_construct)
   if (!_gum_v8_args_parse (args, "|Xt", &cpu_context, &is_mutable))
     return;
 
-  wrapper->SetAlignedPointerInInternalField (0, cpu_context);
+  wrapper->SetAlignedPointerInInternalField (0, cpu_context,
+      kEmbedderDataTypeTagDefault);
   wrapper->SetInternalField (1, Boolean::New (isolate, !!is_mutable));
-  wrapper->SetAlignedPointerInInternalField (2, core);
+  wrapper->SetAlignedPointerInInternalField (2, core,
+      kEmbedderDataTypeTagDefault);
 }
 
 static void
@@ -4159,9 +4235,11 @@ gumjs_cpu_context_get_gpr (Local<Name> property,
                            const PropertyCallbackInfo<Value> & info)
 {
   auto wrapper = info.Holder ();
-  auto core = (GumV8Core *) wrapper->GetAlignedPointerFromInternalField (2);
-  auto cpu_context = (guint8 *) wrapper->GetAlignedPointerFromInternalField (0);
-  const gsize offset = info.Data ().As<Integer> ()->Value ();
+  auto core = (GumV8Core *) wrapper->GetAlignedPointerFromInternalField (2,
+      kEmbedderDataTypeTagDefault);
+  auto cpu_context = (guint8 *) wrapper->GetAlignedPointerFromInternalField (0,
+      kEmbedderDataTypeTagDefault);
+  const gsize offset = info.DataV2 ().As<Integer> ()->Value ();
 
   info.GetReturnValue ().Set (
       _gum_v8_native_pointer_new (*(gpointer *) (cpu_context + offset), core));
@@ -4170,14 +4248,16 @@ gumjs_cpu_context_get_gpr (Local<Name> property,
 static void
 gumjs_cpu_context_set_gpr (Local<Name> property,
                            Local<Value> value,
-                           const PropertyCallbackInfo<void> & info)
+                           const PropertyCallbackInfo<Boolean> & info)
 {
   auto isolate = info.GetIsolate ();
   auto wrapper = info.Holder ();
-  auto core = (GumV8Core *) wrapper->GetAlignedPointerFromInternalField (2);
-  auto cpu_context = (guint8 *) wrapper->GetAlignedPointerFromInternalField (0);
+  auto core = (GumV8Core *) wrapper->GetAlignedPointerFromInternalField (2,
+      kEmbedderDataTypeTagDefault);
+  auto cpu_context = (guint8 *) wrapper->GetAlignedPointerFromInternalField (0,
+      kEmbedderDataTypeTagDefault);
   bool is_mutable = wrapper->GetInternalField (1).As<Boolean> ()->Value ();
-  const gsize offset = info.Data ().As<Integer> ()->Value ();
+  const gsize offset = info.DataV2 ().As<Integer> ()->Value ();
 
   if (!is_mutable)
   {
@@ -4199,8 +4279,9 @@ gumjs_cpu_context_get_vector (Local<Name> property,
                               const PropertyCallbackInfo<Value> & info)
 {
   auto wrapper = info.Holder ();
-  auto cpu_context = (guint8 *) wrapper->GetAlignedPointerFromInternalField (0);
-  gsize spec = info.Data ().As<Integer> ()->Value ();
+  auto cpu_context = (guint8 *) wrapper->GetAlignedPointerFromInternalField (0,
+      kEmbedderDataTypeTagDefault);
+  gsize spec = info.DataV2 ().As<Integer> ()->Value ();
   const gsize offset = spec >> 8;
   const gsize size = spec & 0xff;
 
@@ -4214,14 +4295,16 @@ gumjs_cpu_context_get_vector (Local<Name> property,
 static void
 gumjs_cpu_context_set_vector (Local<Name> property,
                               Local<Value> value,
-                              const PropertyCallbackInfo<void> & info)
+                              const PropertyCallbackInfo<Boolean> & info)
 {
   auto isolate = info.GetIsolate ();
   auto wrapper = info.Holder ();
-  auto core = (GumV8Core *) wrapper->GetAlignedPointerFromInternalField (2);
-  auto cpu_context = (guint8 *) wrapper->GetAlignedPointerFromInternalField (0);
+  auto core = (GumV8Core *) wrapper->GetAlignedPointerFromInternalField (2,
+      kEmbedderDataTypeTagDefault);
+  auto cpu_context = (guint8 *) wrapper->GetAlignedPointerFromInternalField (0,
+      kEmbedderDataTypeTagDefault);
   bool is_mutable = wrapper->GetInternalField (1).As<Boolean> ()->Value ();
-  gsize spec = info.Data ().As<Integer> ()->Value ();
+  gsize spec = info.DataV2 ().As<Integer> ()->Value ();
   const gsize offset = spec >> 8;
   const gsize size = spec & 0xff;
 
@@ -4249,13 +4332,91 @@ gumjs_cpu_context_set_vector (Local<Name> property,
   g_bytes_unref (new_bytes);
 }
 
+#ifdef HAVE_I386
+
+static void
+gumjs_cpu_context_get_xmm (Local<Name> property,
+                           const PropertyCallbackInfo<Value> & info)
+{
+  auto wrapper = info.Holder ();
+  auto cpu_context =
+      (GumCpuContext *) wrapper->GetAlignedPointerFromInternalField (0,
+          kEmbedderDataTypeTagDefault);
+  guint index = info.DataV2 ().As<Integer> ()->Value ();
+
+  if (cpu_context->xmm == NULL)
+  {
+    info.GetReturnValue ().SetNull ();
+    return;
+  }
+
+  GumX86VectorReg * reg = &cpu_context->xmm[index];
+
+  auto result = ArrayBuffer::New (info.GetIsolate (), sizeof (reg->q));
+  auto store = result.As<ArrayBuffer> ()->GetBackingStore ();
+  memcpy (store->Data (), reg->q, sizeof (reg->q));
+
+  info.GetReturnValue ().Set (result);
+}
+
+static void
+gumjs_cpu_context_set_xmm (Local<Name> property,
+                           Local<Value> value,
+                           const PropertyCallbackInfo<Boolean> & info)
+{
+  auto isolate = info.GetIsolate ();
+  auto wrapper = info.Holder ();
+  auto core = (GumV8Core *) wrapper->GetAlignedPointerFromInternalField (2,
+      kEmbedderDataTypeTagDefault);
+  auto cpu_context =
+      (GumCpuContext *) wrapper->GetAlignedPointerFromInternalField (0,
+          kEmbedderDataTypeTagDefault);
+  bool is_mutable = wrapper->GetInternalField (1).As<Boolean> ()->Value ();
+  guint index = info.DataV2 ().As<Integer> ()->Value ();
+
+  if (!is_mutable)
+  {
+    _gum_v8_throw_ascii_literal (isolate, "invalid operation");
+    return;
+  }
+
+  if (cpu_context->xmm == NULL)
+  {
+    _gum_v8_throw_ascii_literal (isolate,
+        "vector registers are not available");
+    return;
+  }
+
+  GumX86VectorReg * reg = &cpu_context->xmm[index];
+
+  GBytes * new_bytes = _gum_v8_bytes_get (value, core);
+  if (new_bytes == NULL)
+    return;
+
+  gsize new_size;
+  gconstpointer new_data = g_bytes_get_data (new_bytes, &new_size);
+  if (new_size != sizeof (reg->q))
+  {
+    g_bytes_unref (new_bytes);
+    _gum_v8_throw_ascii_literal (isolate, "incorrect vector size");
+    return;
+  }
+
+  memcpy (reg->q, new_data, new_size);
+
+  g_bytes_unref (new_bytes);
+}
+
+#endif
+
 static void
 gumjs_cpu_context_get_double (Local<Name> property,
                               const PropertyCallbackInfo<Value> & info)
 {
   auto wrapper = info.Holder ();
-  auto cpu_context = (guint8 *) wrapper->GetAlignedPointerFromInternalField (0);
-  const gsize offset = info.Data ().As<Integer> ()->Value ();
+  auto cpu_context = (guint8 *) wrapper->GetAlignedPointerFromInternalField (0,
+      kEmbedderDataTypeTagDefault);
+  const gsize offset = info.DataV2 ().As<Integer> ()->Value ();
 
   info.GetReturnValue ().Set (
       Number::New (info.GetIsolate (), *(gdouble *) (cpu_context + offset)));
@@ -4264,13 +4425,14 @@ gumjs_cpu_context_get_double (Local<Name> property,
 static void
 gumjs_cpu_context_set_double (Local<Name> property,
                               Local<Value> value,
-                              const PropertyCallbackInfo<void> & info)
+                              const PropertyCallbackInfo<Boolean> & info)
 {
   auto isolate = info.GetIsolate ();
   auto wrapper = info.Holder ();
-  auto cpu_context = (guint8 *) wrapper->GetAlignedPointerFromInternalField (0);
+  auto cpu_context = (guint8 *) wrapper->GetAlignedPointerFromInternalField (0,
+      kEmbedderDataTypeTagDefault);
   bool is_mutable = wrapper->GetInternalField (1).As<Boolean> ()->Value ();
-  const gsize offset = info.Data ().As<Integer> ()->Value ();
+  const gsize offset = info.DataV2 ().As<Integer> ()->Value ();
 
   if (!is_mutable)
   {
@@ -4293,8 +4455,9 @@ gumjs_cpu_context_get_float (Local<Name> property,
                              const PropertyCallbackInfo<Value> & info)
 {
   auto wrapper = info.Holder ();
-  auto cpu_context = (guint8 *) wrapper->GetAlignedPointerFromInternalField (0);
-  const gsize offset = info.Data ().As<Integer> ()->Value ();
+  auto cpu_context = (guint8 *) wrapper->GetAlignedPointerFromInternalField (0,
+      kEmbedderDataTypeTagDefault);
+  const gsize offset = info.DataV2 ().As<Integer> ()->Value ();
 
   info.GetReturnValue ().Set (
       Number::New (info.GetIsolate (), *(gfloat *) (cpu_context + offset)));
@@ -4303,13 +4466,14 @@ gumjs_cpu_context_get_float (Local<Name> property,
 static void
 gumjs_cpu_context_set_float (Local<Name> property,
                              Local<Value> value,
-                             const PropertyCallbackInfo<void> & info)
+                             const PropertyCallbackInfo<Boolean> & info)
 {
   auto isolate = info.GetIsolate ();
   auto wrapper = info.Holder ();
-  auto cpu_context = (guint8 *) wrapper->GetAlignedPointerFromInternalField (0);
+  auto cpu_context = (guint8 *) wrapper->GetAlignedPointerFromInternalField (0,
+      kEmbedderDataTypeTagDefault);
   bool is_mutable = wrapper->GetInternalField (1).As<Boolean> ()->Value ();
-  const gsize offset = info.Data ().As<Integer> ()->Value ();
+  const gsize offset = info.DataV2 ().As<Integer> ()->Value ();
 
   if (!is_mutable)
   {
@@ -4332,8 +4496,9 @@ gumjs_cpu_context_get_flags (Local<Name> property,
                              const PropertyCallbackInfo<Value> & info)
 {
   auto wrapper = info.Holder ();
-  auto cpu_context = (guint8 *) wrapper->GetAlignedPointerFromInternalField (0);
-  const gsize offset = info.Data ().As<Integer> ()->Value ();
+  auto cpu_context = (guint8 *) wrapper->GetAlignedPointerFromInternalField (0,
+      kEmbedderDataTypeTagDefault);
+  const gsize offset = info.DataV2 ().As<Integer> ()->Value ();
 
   info.GetReturnValue ().Set (
       Integer::NewFromUnsigned (info.GetIsolate (),
@@ -4343,14 +4508,16 @@ gumjs_cpu_context_get_flags (Local<Name> property,
 static void
 gumjs_cpu_context_set_flags (Local<Name> property,
                              Local<Value> value,
-                             const PropertyCallbackInfo<void> & info)
+                             const PropertyCallbackInfo<Boolean> & info)
 {
   auto isolate = info.GetIsolate ();
   auto wrapper = info.Holder ();
-  auto cpu_context = (guint8 *) wrapper->GetAlignedPointerFromInternalField (0);
+  auto cpu_context = (guint8 *) wrapper->GetAlignedPointerFromInternalField (0,
+      kEmbedderDataTypeTagDefault);
   bool is_mutable = wrapper->GetInternalField (1).As<Boolean> ()->Value ();
-  auto core = (GumV8Core *) wrapper->GetAlignedPointerFromInternalField (2);
-  const gsize offset = info.Data ().As<Integer> ()->Value ();
+  auto core = (GumV8Core *) wrapper->GetAlignedPointerFromInternalField (2,
+      kEmbedderDataTypeTagDefault);
+  const gsize offset = info.DataV2 ().As<Integer> ()->Value ();
 
   if (!is_mutable)
   {
@@ -4392,7 +4559,8 @@ GUMJS_DEFINE_CONSTRUCTOR (gumjs_match_pattern_construct)
     return;
   }
 
-  wrapper->SetInternalField (0, External::New (isolate, pattern));
+  wrapper->SetInternalField (0, External::New (isolate, pattern,
+      kExternalPointerTypeTagDefault));
   gum_v8_match_pattern_new (wrapper, pattern, module);
 }
 
@@ -4462,7 +4630,8 @@ GUMJS_DEFINE_CONSTRUCTOR (gumjs_source_map_construct)
   }
 
   auto map = gum_v8_source_map_new (wrapper, handle, module);
-  wrapper->SetAlignedPointerInInternalField (0, map);
+  wrapper->SetAlignedPointerInInternalField (0, map,
+      kEmbedderDataTypeTagDefault);
 }
 
 GUMJS_DEFINE_CLASS_METHOD (gumjs_source_map_resolve, GumV8SourceMap)
@@ -4900,7 +5069,7 @@ error_unsupported_type:
 static gboolean
 gum_v8_value_from_ffi_type (GumV8Core * core,
                             Local<Value> * svalue,
-                            const GumFFIRet * value,
+                            const GumFFIArg * value,
                             const ffi_type * type)
 {
   auto isolate = core->isolate;
@@ -5015,7 +5184,7 @@ gum_v8_value_from_ffi_type (GumV8Core * core,
 
       offset = GUM_ALIGN_SIZE (offset, field_type->alignment);
 
-      auto field_value = (const GumFFIRet *) (field_values + offset);
+      auto field_value = (const GumFFIArg *) (field_values + offset);
       Local<Value> field_svalue;
       if (gum_v8_value_from_ffi_type (core, &field_svalue, field_value,
           field_type))

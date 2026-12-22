@@ -1,6 +1,6 @@
 /*
- * Copyright (C) 2008-2023 Ole André Vadla Ravnås <oleavr@nowsecure.com>
- * Copyright (C) 2023 Håvard Sørbø <havard@hsorbo.no>
+ * Copyright (C) 2008-2026 Ole André Vadla Ravnås <oleavr@nowsecure.com>
+ * Copyright (C) 2023-2026 Håvard Sørbø <havard@hsorbo.no>
  * Copyright (C) 2024 Yannis Juglaret <yjuglaret@mozilla.com>
  *
  * Licence: wxWindows Library Licence, Version 3.1
@@ -9,8 +9,13 @@
 #ifndef __GUMDEFS_H__
 #define __GUMDEFS_H__
 
+#include <capstone.h>
 #include <glib.h>
 #include <gum/gumenumtypes.h>
+
+#if CS_API_MAJOR >= 6
+# define CS_ARCH_ARM64 CS_ARCH_AARCH64
+#endif
 
 #if !defined (GUM_STATIC) && defined (G_OS_WIN32)
 #  ifdef GUM_EXPORTS
@@ -49,6 +54,8 @@ typedef struct _GumArgument GumArgument;
 typedef guint GumBranchHint;
 typedef struct _GumIA32CpuContext GumIA32CpuContext;
 typedef struct _GumX64CpuContext GumX64CpuContext;
+typedef guint GumX86Reg;
+typedef union _GumX86VectorReg GumX86VectorReg;
 typedef struct _GumArmCpuContext GumArmCpuContext;
 typedef union _GumArmVectorReg GumArmVectorReg;
 typedef struct _GumArm64CpuContext GumArm64CpuContext;
@@ -64,7 +71,15 @@ typedef guint GumRelocationScenario;
  * GUM_DEFAULT_CS_MODE: (skip)
  */
 # define GUM_DEFAULT_CS_MODE CS_MODE_32
+# define GUM_CPU_CONTEXT_HAS_OUT_OF_LINE_VECTORS 1
+# define GUM_X86_XMM_REG_COUNT 8
+# define GUM_FXSAVE_OFFSET_XMM 160
 typedef GumIA32CpuContext GumCpuContext;
+# if defined (GUM_GIR_COMPILATION)
+  typedef guint GumCpuReg;
+# else
+  typedef x86_reg GumCpuReg;
+# endif
 #elif defined (_M_X64) || defined (__x86_64__)
 # define GUM_NATIVE_CPU GUM_CPU_AMD64
 # define GUM_DEFAULT_CS_ARCH CS_ARCH_X86
@@ -73,7 +88,15 @@ typedef GumIA32CpuContext GumCpuContext;
  * GUM_DEFAULT_CS_MODE: (skip)
  */
 # define GUM_DEFAULT_CS_MODE CS_MODE_64
+# define GUM_CPU_CONTEXT_HAS_OUT_OF_LINE_VECTORS 1
+# define GUM_X86_XMM_REG_COUNT 16
+# define GUM_FXSAVE_OFFSET_XMM 160
 typedef GumX64CpuContext GumCpuContext;
+# if defined (GUM_GIR_COMPILATION)
+  typedef guint GumCpuReg;
+# else
+  typedef x86_reg GumCpuReg;
+# endif
 #elif defined (_M_ARM) || defined (__arm__)
 # define GUM_NATIVE_CPU GUM_CPU_ARM
 # define GUM_DEFAULT_CS_ARCH CS_ARCH_ARM
@@ -85,6 +108,11 @@ typedef GumX64CpuContext GumCpuContext;
     ((cs_mode) (CS_MODE_ARM | CS_MODE_V8 | GUM_DEFAULT_CS_ENDIAN))
 # define GUM_PSR_T_BIT 0x20
 typedef GumArmCpuContext GumCpuContext;
+# if defined (GUM_GIR_COMPILATION)
+  typedef guint GumCpuReg;
+# else
+  typedef arm_reg GumCpuReg;
+# endif
 #elif defined (_M_ARM64) || defined (__aarch64__)
 # define GUM_NATIVE_CPU GUM_CPU_ARM64
 # define GUM_DEFAULT_CS_ARCH CS_ARCH_ARM64
@@ -94,6 +122,11 @@ typedef GumArmCpuContext GumCpuContext;
  */
 # define GUM_DEFAULT_CS_MODE GUM_DEFAULT_CS_ENDIAN
 typedef GumArm64CpuContext GumCpuContext;
+# if defined (GUM_GIR_COMPILATION)
+  typedef guint GumCpuReg;
+# else
+  typedef arm64_reg GumCpuReg;
+# endif
 #elif defined (__mips__)
 # define GUM_NATIVE_CPU GUM_CPU_MIPS
 # define GUM_DEFAULT_CS_ARCH CS_ARCH_MIPS
@@ -112,6 +145,11 @@ typedef GumArm64CpuContext GumCpuContext;
     (CS_MODE_MIPS64 | GUM_DEFAULT_CS_ENDIAN))
 # endif
 typedef GumMipsCpuContext GumCpuContext;
+# if defined (GUM_GIR_COMPILATION)
+  typedef guint GumCpuReg;
+# else
+  typedef mips_reg GumCpuReg;
+# endif
 #else
 # error Unsupported architecture.
 #endif
@@ -140,14 +178,26 @@ typedef GumMipsCpuContext GumCpuContext;
 # define GUM_NATIVE_ABI_IS_UNIX    1
 #endif
 
+#ifdef GUM_TARGET_ABI_WINDOWS
+# define GUM_TARGET_ABI            GUM_ABI_WINDOWS
+# define GUM_TARGET_ABI_IS_WINDOWS 1
+# define GUM_TARGET_ABI_IS_UNIX    0
+#else
+# define GUM_TARGET_ABI            GUM_NATIVE_ABI
+# define GUM_TARGET_ABI_IS_WINDOWS GUM_NATIVE_ABI_IS_WINDOWS
+# define GUM_TARGET_ABI_IS_UNIX    GUM_NATIVE_ABI_IS_UNIX
+#endif
+
 enum _GumOS
 {
+  GUM_OS_NONE,
   GUM_OS_WINDOWS,
   GUM_OS_MACOS,
   GUM_OS_LINUX,
   GUM_OS_IOS,
   GUM_OS_WATCHOS,
   GUM_OS_TVOS,
+  GUM_OS_XROS,
   GUM_OS_ANDROID,
   GUM_OS_FREEBSD,
   GUM_OS_QNX
@@ -177,12 +227,16 @@ typedef enum {
 enum _GumCpuFeatures
 {
   GUM_CPU_AVX2            = 1 << 0,
-  GUM_CPU_CET_SS          = 1 << 1,
-  GUM_CPU_THUMB_INTERWORK = 1 << 2,
-  GUM_CPU_VFP2            = 1 << 3,
-  GUM_CPU_VFP3            = 1 << 4,
-  GUM_CPU_VFPD32          = 1 << 5,
-  GUM_CPU_PTRAUTH         = 1 << 6,
+  GUM_CPU_AVX512          = 1 << 1,
+  GUM_CPU_CET_SS          = 1 << 2,
+  GUM_CPU_CET_IBT         = 1 << 3,
+  GUM_CPU_THUMB_INTERWORK = 1 << 4,
+  GUM_CPU_VFP2            = 1 << 5,
+  GUM_CPU_VFP3            = 1 << 6,
+  GUM_CPU_VFPD32          = 1 << 7,
+  GUM_CPU_PTRAUTH         = 1 << 8,
+  GUM_CPU_MTE             = 1 << 9,
+  GUM_CPU_THUMB2          = 1 << 10,
 };
 
 typedef enum {
@@ -220,6 +274,13 @@ enum _GumBranchHint
   GUM_UNLIKELY
 };
 
+union _GumX86VectorReg
+{
+  guint8 q[16];
+  gdouble d[2];
+  gfloat s[4];
+};
+
 struct _GumIA32CpuContext
 {
   guint32 eip;
@@ -232,6 +293,8 @@ struct _GumIA32CpuContext
   guint32 edx;
   guint32 ecx;
   guint32 eax;
+
+  GumX86VectorReg * xmm;
 };
 
 struct _GumX64CpuContext
@@ -255,6 +318,8 @@ struct _GumX64CpuContext
   guint64 rdx;
   guint64 rcx;
   guint64 rax;
+
+  GumX86VectorReg * xmm;
 };
 
 union _GumArmVectorReg
@@ -303,7 +368,11 @@ struct _GumArm64CpuContext
   guint64 fp;
   guint64 lr;
 
+#ifndef G_OS_NONE
+  /* Bare-metal threads can be entered with a near-exhausted kernel stack, so
+   * there the trampolines stay integer-only and skip the vector registers. */
   GumArm64VectorReg v[32];
+#endif
 };
 
 struct _GumMipsCpuContext
@@ -366,6 +435,13 @@ enum _GumRelocationScenario
   GUM_SCENARIO_OFFLINE,
   GUM_SCENARIO_ONLINE
 };
+
+typedef enum {
+  GUM_RELOCATION_DEFAULT,
+  GUM_RELOCATION_CHECKED,
+  GUM_RELOCATION_UNCHECKED,
+  GUM_RELOCATION_FORCED,
+} GumRelocationPolicy;
 
 #ifndef __arm__
 # if GLIB_SIZEOF_VOID_P == 8
@@ -474,6 +550,8 @@ enum _GumRelocationScenario
         ~((gsize) (b - 1)))))
 #define GUM_ALIGN_SIZE(s, b) \
     ((((gsize) s) + ((gsize) (b - 1))) & ~((gsize) (b - 1)))
+#define GUM_ALIGN_UINT64(s, b) \
+    ((((guint64) s) + ((guint64) (b - 1))) & ~((guint64) (b - 1)))
 
 #define GUM_FUNCPTR_TO_POINTER(f) (GSIZE_TO_POINTER (f))
 #define GUM_POINTER_TO_FUNCPTR(t, p) ((t) GPOINTER_TO_SIZE (p))
@@ -559,6 +637,12 @@ GUM_API void gum_cpu_context_replace_nth_argument (GumCpuContext * self,
 GUM_API gpointer gum_cpu_context_get_return_value (GumCpuContext * self);
 GUM_API void gum_cpu_context_replace_return_value (GumCpuContext * self,
     gpointer value);
+
+#define GUM_TYPE_CPU_CONTEXT (gum_cpu_context_get_type ())
+GUM_API GType gum_cpu_context_get_type (void) G_GNUC_CONST;
+GUM_API GumCpuContext * gum_cpu_context_copy (
+    const GumCpuContext * cpu_context);
+GUM_API void gum_cpu_context_free (GumCpuContext * cpu_context);
 
 GUM_API GType gum_address_get_type (void) G_GNUC_CONST;
 

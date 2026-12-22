@@ -1,5 +1,7 @@
 /*
- * Copyright (C) 2010-2025 Ole André Vadla Ravnås <oleavr@nowsecure.com>
+ * Copyright (C) 2010-2026 Ole André Vadla Ravnås <oleavr@nowsecure.com>
+ * Copyright (C) 2025 Francesco Tamagni <mrmacete@protonmail.ch>
+ * Copyright (C) 2026 Kaz Wolfe <root@kazwolfe.io>
  *
  * Licence: wxWindows Library Licence, Version 3.1
  */
@@ -7,6 +9,7 @@
 #include "guminterceptor-priv.h"
 
 #include "gumarmreader.h"
+#include "gumarmreg.h"
 #include "gumarmrelocator.h"
 #include "gumarmwriter.h"
 #include "gumlibc.h"
@@ -21,8 +24,11 @@
 #define GUM_INTERCEPTOR_ARM_FULL_REDIRECT_SIZE   (4 + 4)
 #define GUM_INTERCEPTOR_ARM_TINY_REDIRECT_SIZE   (4)
 #define GUM_INTERCEPTOR_THUMB_FULL_REDIRECT_SIZE (8)
+#define GUM_INTERCEPTOR_THUMB1_FULL_REDIRECT_SIZE (12)
 #define GUM_INTERCEPTOR_THUMB_LINK_REDIRECT_SIZE (6)
 #define GUM_INTERCEPTOR_THUMB_TINY_REDIRECT_SIZE (4)
+
+#define GUM_THUMB1_BL_MAX_DISTANCE 0x003ffffe
 
 #define FUNCTION_CONTEXT_ADDRESS_IS_THUMB(ctx) ( \
     (GPOINTER_TO_SIZE (ctx->function_address) & 0x1) == 0x1)
@@ -59,19 +65,33 @@ struct _GumArmFunctionContextData
 {
   guint full_redirect_size;
   guint redirect_code_size;
+  guint available_space;
 };
 
 G_STATIC_ASSERT (sizeof (GumArmFunctionContextData)
     <= sizeof (GumFunctionContextBackendData));
 
+static guint gum_interceptor_backend_compute_thumb_full_redirect_size (
+    GumInterceptorBackend * self, gpointer function_address);
+static gboolean gum_interceptor_backend_has_thumb2 (
+    GumInterceptorBackend * self);
 static gboolean gum_interceptor_backend_emit_arm_trampolines (
     GumInterceptorBackend * self, GumFunctionContext * ctx,
     gpointer function_address);
 static gboolean gum_interceptor_backend_emit_thumb_trampolines (
     GumInterceptorBackend * self, GumFunctionContext * ctx,
     gpointer function_address);
+static void gum_emit_thumb_lr_translation (GumThumbWriter * tw,
+    arm_reg dst_reg);
+static void gum_emit_thumb_lr_translation_in_arm_state (GumThumbWriter * tw,
+    const arm_reg * saved_regs, guint n_saved_regs, arm_reg nzcvq_reg,
+    arm_reg dst_reg);
+static gboolean gum_interceptor_backend_write_arm_custom_redirect (
+    GumInterceptorBackend * self, GumFunctionContext * ctx, gpointer target);
+static gboolean gum_interceptor_backend_write_thumb_custom_redirect (
+    GumInterceptorBackend * self, GumFunctionContext * ctx, gpointer target);
 
-static void gum_interceptor_backend_create_thunks (
+static gboolean gum_interceptor_backend_create_thunks (
     GumInterceptorBackend * self);
 static void gum_interceptor_backend_destroy_thunks (
     GumInterceptorBackend * self);
@@ -105,9 +125,20 @@ _gum_interceptor_backend_create (GRecMutex * mutex,
   gum_thumb_relocator_init (&backend->thumb_relocator, NULL,
       &backend->thumb_writer);
 
-  gum_interceptor_backend_create_thunks (backend);
+  if (!gum_interceptor_backend_create_thunks (backend))
+    goto thunk_allocation_failed;
 
   return backend;
+
+thunk_allocation_failed:
+  {
+    gum_thumb_relocator_clear (&backend->thumb_relocator);
+    gum_thumb_writer_clear (&backend->thumb_writer);
+    gum_arm_relocator_clear (&backend->arm_relocator);
+    gum_arm_writer_clear (&backend->arm_writer);
+    g_slice_free (GumInterceptorBackend, backend);
+    return NULL;
+  }
 }
 
 void
@@ -133,24 +164,77 @@ _gum_interceptor_backend_claim_grafted_trampoline (GumInterceptorBackend * self,
 
 static gboolean
 gum_interceptor_backend_prepare_trampoline (GumInterceptorBackend * self,
-                                            GumFunctionContext * ctx)
+                                            GumFunctionContext * ctx,
+                                            gboolean force,
+                                            GumInstrumentationError * error)
 {
   GumArmFunctionContextData * data = GUM_FCDATA (ctx);
   gpointer function_address;
   gboolean is_thumb;
+  GumRelocationScenario scenario;
   guint redirect_limit;
 
   function_address = _gum_interceptor_backend_get_function_address (ctx);
   is_thumb = FUNCTION_CONTEXT_ADDRESS_IS_THUMB (ctx);
+  scenario = (ctx->scenario == GUM_INTERCEPTOR_SCENARIO_OFFLINE)
+      ? GUM_SCENARIO_OFFLINE
+      : GUM_SCENARIO_ONLINE;
+
+  if (ctx->write_redirect != NULL)
+  {
+    guint scan_bytes;
+
+    scan_bytes = (ctx->redirect_space_hint != 0)
+        ? ctx->redirect_space_hint
+        : GUM_INTERCEPTOR_MAX_REDIRECT_SIZE;
+    if (is_thumb)
+    {
+      data->full_redirect_size =
+          gum_interceptor_backend_compute_thumb_full_redirect_size (self,
+            function_address);
+      gum_thumb_relocator_can_relocate (function_address, scan_bytes, scenario,
+          &data->available_space);
+    }
+    else
+    {
+      data->full_redirect_size = GUM_INTERCEPTOR_ARM_FULL_REDIRECT_SIZE;
+      gum_arm_relocator_can_relocate (function_address, scan_bytes,
+          &data->available_space);
+    }
+    if (ctx->redirect_space_hint != 0 &&
+        data->available_space > ctx->redirect_space_hint)
+      data->available_space = ctx->redirect_space_hint;
+    if (data->available_space == 0)
+    {
+      *error = GUM_INSTRUMENTATION_ERROR_INVALID_INSTRUCTION;
+      return FALSE;
+    }
+
+    data->redirect_code_size = data->full_redirect_size;
+    ctx->trampoline_slice = gum_code_allocator_alloc_slice (self->allocator);
+    if (ctx->trampoline_slice == NULL)
+      goto policy_violation;
+    ctx->redirect_code = g_malloc (data->available_space);
+
+    return TRUE;
+  }
 
   if (is_thumb)
   {
-    data->full_redirect_size = GUM_INTERCEPTOR_THUMB_FULL_REDIRECT_SIZE;
-    if ((GPOINTER_TO_SIZE (function_address) & 3) != 0)
-      data->full_redirect_size += 2;
+    data->full_redirect_size =
+        gum_interceptor_backend_compute_thumb_full_redirect_size (self,
+          function_address);
 
-    if (gum_thumb_relocator_can_relocate (function_address,
-        data->full_redirect_size, GUM_SCENARIO_ONLINE, &redirect_limit))
+    gum_thumb_relocator_can_relocate (function_address,
+        data->full_redirect_size, scenario, &redirect_limit);
+    if (ctx->redirect_space_hint != 0)
+      redirect_limit = MIN (redirect_limit, ctx->redirect_space_hint);
+
+    if (redirect_limit >= data->full_redirect_size)
+    {
+      data->redirect_code_size = data->full_redirect_size;
+    }
+    else if (force)
     {
       data->redirect_code_size = data->full_redirect_size;
     }
@@ -158,44 +242,105 @@ gum_interceptor_backend_prepare_trampoline (GumInterceptorBackend * self,
     {
       if (redirect_limit >= GUM_INTERCEPTOR_THUMB_LINK_REDIRECT_SIZE)
         data->redirect_code_size = GUM_INTERCEPTOR_THUMB_LINK_REDIRECT_SIZE;
-      else if (redirect_limit >= GUM_INTERCEPTOR_THUMB_TINY_REDIRECT_SIZE)
+      else if (redirect_limit >= GUM_INTERCEPTOR_THUMB_TINY_REDIRECT_SIZE &&
+          gum_interceptor_backend_has_thumb2 (self))
         data->redirect_code_size = GUM_INTERCEPTOR_THUMB_TINY_REDIRECT_SIZE;
       else
+      {
+        *error = (redirect_limit == 0)
+            ? GUM_INSTRUMENTATION_ERROR_INVALID_INSTRUCTION
+            : GUM_INSTRUMENTATION_ERROR_WRONG_SIGNATURE;
         return FALSE;
+      }
     }
   }
   else
   {
     data->full_redirect_size = GUM_INTERCEPTOR_ARM_FULL_REDIRECT_SIZE;
 
-    if (gum_arm_relocator_can_relocate (function_address,
-        data->full_redirect_size, &redirect_limit))
+    gum_arm_relocator_can_relocate (function_address,
+        data->full_redirect_size, &redirect_limit);
+    if (ctx->redirect_space_hint != 0)
+      redirect_limit = MIN (redirect_limit, ctx->redirect_space_hint);
+
+    if (redirect_limit >= data->full_redirect_size)
+    {
+      data->redirect_code_size = data->full_redirect_size;
+    }
+    else if (force)
     {
       data->redirect_code_size = data->full_redirect_size;
     }
     else
     {
+      GumAddressSpec spec;
+
       if (redirect_limit >= GUM_INTERCEPTOR_ARM_TINY_REDIRECT_SIZE)
         data->redirect_code_size = GUM_INTERCEPTOR_ARM_TINY_REDIRECT_SIZE;
       else
+      {
+        *error = (redirect_limit == 0)
+            ? GUM_INSTRUMENTATION_ERROR_INVALID_INSTRUCTION
+            : GUM_INSTRUMENTATION_ERROR_WRONG_SIGNATURE;
         return FALSE;
+      }
+
+      spec.near_address = function_address + 8;
+      spec.max_distance = GUM_ARM_B_MAX_DISTANCE;
+      ctx->trampoline_slice = gum_code_allocator_try_alloc_slice_near (
+          self->allocator, &spec, 0);
+      if (ctx->trampoline_slice != NULL)
+        return TRUE;
     }
   }
 
   ctx->trampoline_slice = gum_code_allocator_alloc_slice (self->allocator);
+  if (ctx->trampoline_slice == NULL)
+    goto policy_violation;
+
   return TRUE;
+
+policy_violation:
+  {
+    *error = GUM_INSTRUMENTATION_ERROR_POLICY_VIOLATION;
+    return FALSE;
+  }
+}
+
+static guint
+gum_interceptor_backend_compute_thumb_full_redirect_size (
+    GumInterceptorBackend * self,
+    gpointer function_address)
+{
+  guint size;
+
+  size = gum_interceptor_backend_has_thumb2 (self)
+      ? GUM_INTERCEPTOR_THUMB_FULL_REDIRECT_SIZE
+      : GUM_INTERCEPTOR_THUMB1_FULL_REDIRECT_SIZE;
+  if ((GPOINTER_TO_SIZE (function_address) & 3) != 0)
+    size += 2;
+
+  return size;
+}
+
+static gboolean
+gum_interceptor_backend_has_thumb2 (GumInterceptorBackend * self)
+{
+  return (self->thumb_writer.cpu_features & GUM_CPU_THUMB2) != 0;
 }
 
 gboolean
 _gum_interceptor_backend_create_trampoline (GumInterceptorBackend * self,
-                                            GumFunctionContext * ctx)
+                                            GumFunctionContext * ctx,
+                                            gboolean force,
+                                            GumInstrumentationError * error)
 {
   gpointer func;
   gboolean success;
 
   func = _gum_interceptor_backend_get_function_address (ctx);
 
-  if (!gum_interceptor_backend_prepare_trampoline (self, ctx))
+  if (!gum_interceptor_backend_prepare_trampoline (self, ctx, force, error))
     return FALSE;
 
   if (FUNCTION_CONTEXT_ADDRESS_IS_THUMB (ctx))
@@ -203,8 +348,12 @@ _gum_interceptor_backend_create_trampoline (GumInterceptorBackend * self,
   else
     success = gum_interceptor_backend_emit_arm_trampolines (self, ctx, func);
   if (!success)
+  {
+    *error = GUM_INSTRUMENTATION_ERROR_WRONG_SIGNATURE;
     return FALSE;
+  }
 
+  ctx->overwritten_prologue = g_malloc (ctx->overwritten_prologue_len);
   gum_memcpy (ctx->overwritten_prologue, func, ctx->overwritten_prologue_len);
 
   return TRUE;
@@ -222,6 +371,7 @@ gum_interceptor_backend_emit_arm_trampolines (GumInterceptorBackend * self,
   guint reloc_bytes;
 
   gum_arm_writer_reset (aw, ctx->trampoline_slice->data);
+  aw->pc = GUM_ADDRESS (ctx->trampoline_slice->pc);
 
   if (ctx->type == GUM_INTERCEPTOR_TYPE_FAST)
   {
@@ -229,11 +379,34 @@ gum_interceptor_backend_emit_arm_trampolines (GumInterceptorBackend * self,
   }
   else
   {
-    ctx->on_enter_trampoline = gum_arm_writer_cur (aw);
+    ctx->on_enter_trampoline =
+        ctx->trampoline_slice->pc + gum_arm_writer_offset (aw);
     deflector_target = ctx->on_enter_trampoline;
   }
 
-  if (data->redirect_code_size != data->full_redirect_size)
+  if (ctx->write_redirect != NULL &&
+      !gum_interceptor_backend_write_arm_custom_redirect (self, ctx,
+        deflector_target))
+  {
+    gum_code_slice_unref (ctx->trampoline_slice);
+    ctx->trampoline_slice = NULL;
+    return FALSE;
+  }
+
+  if (ctx->write_redirect == NULL &&
+      data->redirect_code_size != data->full_redirect_size &&
+      gum_arm_writer_can_branch_directly_between (aw,
+        GUM_ADDRESS (function_address),
+        GUM_ADDRESS (ctx->trampoline_slice->pc)))
+  {
+    if (ctx->type == GUM_INTERCEPTOR_TYPE_FAST)
+    {
+      gum_arm_writer_put_ldr_reg_address (aw, ARM_REG_PC,
+          GUM_ADDRESS (ctx->replacement_function));
+    }
+  }
+  else if (ctx->write_redirect == NULL &&
+      data->redirect_code_size != data->full_redirect_size)
   {
     GumAddressSpec caller;
     gpointer return_address;
@@ -263,7 +436,8 @@ gum_interceptor_backend_emit_arm_trampolines (GumInterceptorBackend * self,
     gum_arm_writer_put_ldr_reg_address (aw, ARM_REG_PC,
         GUM_ADDRESS (self->enter_thunk_arm));
 
-    ctx->on_leave_trampoline = gum_arm_writer_cur (aw);
+    ctx->on_leave_trampoline =
+        ctx->trampoline_slice->pc + gum_arm_writer_offset (aw);
 
     gum_emit_arm_push_cpu_context_high_part (aw);
     gum_arm_writer_put_ldr_reg_address (aw, ARM_REG_R6, GUM_ADDRESS (ctx));
@@ -274,9 +448,9 @@ gum_interceptor_backend_emit_arm_trampolines (GumInterceptorBackend * self,
     g_assert (gum_arm_writer_offset (aw) <= ctx->trampoline_slice->size);
   }
 
-  ctx->on_invoke_trampoline = gum_arm_writer_cur (aw);
+  ctx->on_invoke_trampoline =
+      ctx->trampoline_slice->pc + gum_arm_writer_offset (aw);
 
-  gum_arm_writer_reset (aw, ctx->on_invoke_trampoline);
   gum_arm_relocator_reset (ar, function_address, aw);
 
   do
@@ -319,6 +493,7 @@ gum_interceptor_backend_emit_thumb_trampolines (GumInterceptorBackend * self,
   gboolean is_eligible_for_lr_rewriting;
 
   gum_thumb_writer_reset (tw, ctx->trampoline_slice->data);
+  tw->pc = GUM_ADDRESS (ctx->trampoline_slice->pc);
 
   if (ctx->type == GUM_INTERCEPTOR_TYPE_FAST)
   {
@@ -326,18 +501,31 @@ gum_interceptor_backend_emit_thumb_trampolines (GumInterceptorBackend * self,
   }
   else
   {
-    ctx->on_enter_trampoline = gum_thumb_writer_cur (tw) + 1;
+    ctx->on_enter_trampoline =
+        (guint8 *) ctx->trampoline_slice->pc + gum_thumb_writer_offset (tw) + 1;
     deflector_target = ctx->on_enter_trampoline;
   }
 
-  if (data->redirect_code_size != data->full_redirect_size)
+  if (ctx->write_redirect != NULL &&
+      !gum_interceptor_backend_write_thumb_custom_redirect (self, ctx,
+        deflector_target))
+  {
+    gum_code_slice_unref (ctx->trampoline_slice);
+    ctx->trampoline_slice = NULL;
+    return FALSE;
+  }
+
+  if (ctx->write_redirect == NULL &&
+      data->redirect_code_size != data->full_redirect_size)
   {
     GumAddressSpec caller;
     gpointer return_address;
     gboolean dedicated;
 
     caller.near_address = function_address + data->redirect_code_size;
-    caller.max_distance = GUM_THUMB_B_MAX_DISTANCE;
+    caller.max_distance = gum_interceptor_backend_has_thumb2 (self)
+        ? GUM_THUMB_B_MAX_DISTANCE
+        : GUM_THUMB1_BL_MAX_DISTANCE;
 
     return_address = function_address + data->redirect_code_size + 1;
 
@@ -365,7 +553,8 @@ gum_interceptor_backend_emit_thumb_trampolines (GumInterceptorBackend * self,
     gum_thumb_writer_put_ldr_reg_address (tw, ARM_REG_PC,
         GUM_ADDRESS (self->enter_thunk_thumb));
 
-    ctx->on_leave_trampoline = gum_thumb_writer_cur (tw) + 1;
+    ctx->on_leave_trampoline =
+        (guint8 *) ctx->trampoline_slice->pc + gum_thumb_writer_offset (tw) + 1;
 
     gum_emit_thumb_push_cpu_context_high_part (tw);
     gum_thumb_writer_put_ldr_reg_address (tw, ARM_REG_R6, GUM_ADDRESS (ctx));
@@ -376,7 +565,8 @@ gum_interceptor_backend_emit_thumb_trampolines (GumInterceptorBackend * self,
     g_assert (gum_thumb_writer_offset (tw) <= ctx->trampoline_slice->size);
   }
 
-  ctx->on_invoke_trampoline = gum_thumb_writer_cur (tw) + 1;
+  ctx->on_invoke_trampoline =
+      (guint8 *) ctx->trampoline_slice->pc + gum_thumb_writer_offset (tw) + 1;
 
   gum_thumb_relocator_reset (tr, function_address, tw);
 
@@ -439,52 +629,13 @@ gum_interceptor_backend_emit_thumb_trampolines (GumInterceptorBackend * self,
 
   if (is_eligible_for_lr_rewriting)
   {
-    const cs_insn * insn;
-
     while ((insn = gum_thumb_relocator_peek_next_write_insn (tr)) != NULL)
     {
       if (insn->id == ARM_INS_MOV &&
           insn->detail->arm.operands[1].reg == ARM_REG_LR)
       {
-        arm_reg dst_reg = insn->detail->arm.operands[0].reg;
-        const arm_reg clobbered_regs[] = {
-          ARM_REG_R0, ARM_REG_R1, ARM_REG_R2, ARM_REG_R3,
-          ARM_REG_R4, ARM_REG_R5, ARM_REG_R6, ARM_REG_R7,
-          ARM_REG_R9, ARM_REG_R12, ARM_REG_LR,
-        };
-        GArray * saved_regs;
-        guint i;
-        arm_reg nzcvq_reg;
-
-        saved_regs = g_array_sized_new (FALSE, FALSE, sizeof (arm_reg),
-            G_N_ELEMENTS (clobbered_regs));
-        for (i = 0; i != G_N_ELEMENTS (clobbered_regs); i++)
-        {
-          arm_reg reg = clobbered_regs[i];
-          if (reg != dst_reg)
-            g_array_append_val (saved_regs, reg);
-        }
-
-        nzcvq_reg = ARM_REG_R4;
-        if (nzcvq_reg == dst_reg)
-          nzcvq_reg = ARM_REG_R5;
-
-        gum_thumb_writer_put_push_regs_array (tw, saved_regs->len,
-            (const arm_reg *) saved_regs->data);
-        gum_thumb_writer_put_mrs_reg_reg (tw, nzcvq_reg,
-            ARM_SYSREG_APSR_NZCVQ);
-
-        gum_thumb_writer_put_call_address_with_arguments (tw,
-            GUM_ADDRESS (_gum_interceptor_translate_top_return_address), 1,
-            GUM_ARG_REGISTER, ARM_REG_LR);
-        gum_thumb_writer_put_mov_reg_reg (tw, dst_reg, ARM_REG_R0);
-
-        gum_thumb_writer_put_msr_reg_reg (tw, ARM_SYSREG_APSR_NZCVQ,
-            nzcvq_reg);
-        gum_thumb_writer_put_pop_regs_array (tw, saved_regs->len,
-            (const arm_reg *) saved_regs->data);
-
-        g_array_free (saved_regs, TRUE);
+        gum_emit_thumb_lr_translation (tw,
+            insn->detail->arm.operands[0].reg);
 
         gum_thumb_relocator_skip_one (tr);
       }
@@ -516,12 +667,8 @@ gum_interceptor_backend_emit_thumb_trampolines (GumInterceptorBackend * self,
 
   if (is_branch_back_needed)
   {
-    gum_thumb_writer_put_push_regs (tw, 2, ARM_REG_R0, ARM_REG_R1);
-    gum_thumb_writer_put_ldr_reg_address (tw, ARM_REG_R0,
+    gum_thumb_writer_put_branch_address (tw,
         GUM_ADDRESS (function_address + reloc_bytes + 1));
-    gum_thumb_writer_put_str_reg_reg_offset (tw, ARM_REG_R0,
-        ARM_REG_SP, 4);
-    gum_thumb_writer_put_pop_regs (tw, 2, ARM_REG_R0, ARM_REG_PC);
   }
 
   gum_thumb_writer_flush (tw);
@@ -530,6 +677,157 @@ gum_interceptor_backend_emit_thumb_trampolines (GumInterceptorBackend * self,
   ctx->overwritten_prologue_len = reloc_bytes;
 
   return TRUE;
+}
+
+static void
+gum_emit_thumb_lr_translation (GumThumbWriter * tw,
+                               arm_reg dst_reg)
+{
+  const arm_reg clobbered_regs[] = {
+    ARM_REG_R0, ARM_REG_R1, ARM_REG_R2, ARM_REG_R3,
+    ARM_REG_R4, ARM_REG_R5, ARM_REG_R6, ARM_REG_R7,
+    ARM_REG_R9, ARM_REG_R12, ARM_REG_LR,
+  };
+  arm_reg saved_regs[G_N_ELEMENTS (clobbered_regs)];
+  guint n_saved_regs, i;
+  arm_reg nzcvq_reg;
+
+  n_saved_regs = 0;
+  for (i = 0; i != G_N_ELEMENTS (clobbered_regs); i++)
+  {
+    arm_reg reg = clobbered_regs[i];
+    if (reg != dst_reg)
+      saved_regs[n_saved_regs++] = reg;
+  }
+
+  nzcvq_reg = ARM_REG_R4;
+  if (nzcvq_reg == dst_reg)
+    nzcvq_reg = ARM_REG_R5;
+
+  if ((tw->cpu_features & GUM_CPU_THUMB2) == 0)
+  {
+    gum_emit_thumb_lr_translation_in_arm_state (tw, saved_regs, n_saved_regs,
+        nzcvq_reg, dst_reg);
+    return;
+  }
+
+  gum_thumb_writer_put_push_regs_array (tw, n_saved_regs, saved_regs);
+  gum_thumb_writer_put_mrs_reg_reg (tw, nzcvq_reg, ARM_SYSREG_APSR_NZCVQ);
+
+  gum_thumb_writer_put_call_address_with_arguments (tw,
+      GUM_ADDRESS (_gum_interceptor_translate_top_return_address), 1,
+      GUM_ARG_REGISTER, ARM_REG_LR);
+  gum_thumb_writer_put_mov_reg_reg (tw, dst_reg, ARM_REG_R0);
+
+  gum_thumb_writer_put_msr_reg_reg (tw, ARM_SYSREG_APSR_NZCVQ, nzcvq_reg);
+  gum_thumb_writer_put_pop_regs_array (tw, n_saved_regs, saved_regs);
+}
+
+static void
+gum_emit_thumb_lr_translation_in_arm_state (GumThumbWriter * tw,
+                                            const arm_reg * saved_regs,
+                                            guint n_saved_regs,
+                                            arm_reg nzcvq_reg,
+                                            arm_reg dst_reg)
+{
+  GumArmWriter aw;
+  guint16 saved_mask;
+  guint i;
+
+  saved_mask = 0;
+  for (i = 0; i != n_saved_regs; i++)
+  {
+    GumArmRegInfo ri;
+
+    gum_arm_reg_describe (saved_regs[i], &ri);
+    saved_mask |= 1 << ri.index;
+  }
+
+  gum_thumb_writer_commit_literals (tw);
+  gum_thumb_writer_put_arm_veneer_entry (tw);
+
+  gum_arm_writer_init (&aw, tw->code);
+  aw.cpu_features = tw->cpu_features;
+  aw.pc = tw->pc;
+
+  gum_arm_writer_put_instruction (&aw,
+      0xe92d0000 | saved_mask); /* push {saved_regs} */
+  gum_arm_writer_put_mov_reg_cpsr (&aw, nzcvq_reg);
+
+  gum_arm_writer_put_call_address_with_arguments (&aw,
+      GUM_ADDRESS (_gum_interceptor_translate_top_return_address), 1,
+      GUM_ARG_REGISTER, ARM_REG_LR);
+  gum_arm_writer_put_mov_reg_reg (&aw, dst_reg, ARM_REG_R0);
+
+  gum_arm_writer_put_mov_cpsr_reg (&aw, nzcvq_reg);
+  gum_arm_writer_put_ldmia_reg_mask_wb (&aw, ARM_REG_SP, saved_mask);
+
+  gum_arm_writer_commit_literals (&aw);
+  gum_arm_writer_put_ldr_reg_address (&aw, ARM_REG_PC, (aw.pc + 8) | 1);
+  gum_arm_writer_flush (&aw);
+
+  gum_thumb_writer_skip (tw, gum_arm_writer_offset (&aw));
+  gum_arm_writer_clear (&aw);
+}
+
+static gboolean
+gum_interceptor_backend_write_arm_custom_redirect (
+    GumInterceptorBackend * self,
+    GumFunctionContext * ctx,
+    gpointer target)
+{
+  GumArmFunctionContextData * data = GUM_FCDATA (ctx);
+  GumRedirectWriteResult result;
+  GumArmWriter rw;
+  GumRedirectWriteDetails details;
+
+  gum_arm_writer_init (&rw, ctx->redirect_code);
+  rw.pc = GUM_ADDRESS (_gum_interceptor_backend_get_function_address (ctx));
+
+  details.writer = &rw;
+  details.target = target;
+  details.scratch_register = ctx->scratch_register;
+  details.capacity = data->available_space;
+
+  result = ctx->write_redirect (&details, ctx->write_redirect_data);
+
+  gum_arm_writer_flush (&rw);
+  data->redirect_code_size = gum_arm_writer_offset (&rw);
+  gum_arm_writer_clear (&rw);
+
+  g_assert (data->redirect_code_size <= data->available_space);
+
+  return result == GUM_REDIRECT_WRITTEN;
+}
+
+static gboolean
+gum_interceptor_backend_write_thumb_custom_redirect (
+    GumInterceptorBackend * self,
+    GumFunctionContext * ctx,
+    gpointer target)
+{
+  GumArmFunctionContextData * data = GUM_FCDATA (ctx);
+  GumRedirectWriteResult result;
+  GumThumbWriter rw;
+  GumRedirectWriteDetails details;
+
+  gum_thumb_writer_init (&rw, ctx->redirect_code);
+  rw.pc = GUM_ADDRESS (_gum_interceptor_backend_get_function_address (ctx));
+
+  details.writer = &rw;
+  details.target = target;
+  details.scratch_register = ctx->scratch_register;
+  details.capacity = data->available_space;
+
+  result = ctx->write_redirect (&details, ctx->write_redirect_data);
+
+  gum_thumb_writer_flush (&rw);
+  data->redirect_code_size = gum_thumb_writer_offset (&rw);
+  gum_thumb_writer_clear (&rw);
+
+  g_assert (data->redirect_code_size <= data->available_space);
+
+  return result == GUM_REDIRECT_WRITTEN;
 }
 
 void
@@ -560,12 +858,17 @@ _gum_interceptor_backend_activate_trampoline (GumInterceptorBackend * self,
     gum_thumb_writer_reset (tw, prologue);
     tw->pc = function_address;
 
-    if (ctx->trampoline_deflector != NULL)
+    if (ctx->write_redirect != NULL)
+    {
+      gum_thumb_writer_put_bytes (tw, ctx->redirect_code,
+          data->redirect_code_size);
+    }
+    else if (ctx->trampoline_deflector != NULL)
     {
       if (data->redirect_code_size == GUM_INTERCEPTOR_THUMB_LINK_REDIRECT_SIZE)
       {
         gum_emit_thumb_push_cpu_context_high_part (tw);
-        gum_thumb_writer_put_bl_imm (tw,
+        gum_thumb_writer_put_branch_link_address (tw,
             GUM_ADDRESS (ctx->trampoline_deflector->trampoline));
       }
       else
@@ -597,12 +900,22 @@ _gum_interceptor_backend_activate_trampoline (GumInterceptorBackend * self,
     gum_arm_writer_reset (aw, prologue);
     aw->pc = function_address;
 
-    if (ctx->trampoline_deflector != NULL)
+    if (ctx->write_redirect != NULL)
+    {
+      gum_arm_writer_put_bytes (aw, ctx->redirect_code,
+          data->redirect_code_size);
+    }
+    else if (ctx->trampoline_deflector != NULL)
     {
       g_assert (data->redirect_code_size ==
           GUM_INTERCEPTOR_ARM_TINY_REDIRECT_SIZE);
       gum_arm_writer_put_b_imm (aw,
           GUM_ADDRESS (ctx->trampoline_deflector->trampoline));
+    }
+    else if (data->redirect_code_size ==
+        GUM_INTERCEPTOR_ARM_TINY_REDIRECT_SIZE)
+    {
+      gum_arm_writer_put_b_imm (aw, GUM_ADDRESS (ctx->trampoline_slice->pc));
     }
     else if (ctx->type == GUM_INTERCEPTOR_TYPE_FAST)
     {
@@ -665,35 +978,60 @@ _gum_interceptor_backend_detect_hook_size (gconstpointer code,
   return 0;
 }
 
-static void
+static gboolean
 gum_interceptor_backend_create_thunks (GumInterceptorBackend * self)
 {
   GumArmWriter * aw = &self->arm_writer;
   GumThumbWriter * tw = &self->thumb_writer;
 
   self->arm_thunks = gum_code_allocator_alloc_slice (self->allocator);
+  if (self->arm_thunks == NULL)
+    goto allocation_failed;
   gum_arm_writer_reset (aw, self->arm_thunks->data);
+  aw->pc = GUM_ADDRESS (self->arm_thunks->pc);
 
-  self->enter_thunk_arm = gum_arm_writer_cur (aw);
+  self->enter_thunk_arm = self->arm_thunks->pc + gum_arm_writer_offset (aw);
   gum_emit_arm_enter_thunk (aw);
 
-  self->leave_thunk_arm = gum_arm_writer_cur (aw);
+  self->leave_thunk_arm = self->arm_thunks->pc + gum_arm_writer_offset (aw);
   gum_emit_arm_leave_thunk (aw);
 
   gum_arm_writer_flush (aw);
   g_assert (gum_arm_writer_offset (aw) <= self->arm_thunks->size);
 
-  self->thumb_thunks = gum_code_allocator_alloc_slice (self->allocator);
-  gum_thumb_writer_reset (tw, self->thumb_thunks->data);
+  if (!gum_interceptor_backend_has_thumb2 (self))
+  {
+    self->thumb_thunks = NULL;
+    self->enter_thunk_thumb = self->enter_thunk_arm;
+    self->leave_thunk_thumb = self->leave_thunk_arm;
 
-  self->enter_thunk_thumb = gum_thumb_writer_cur (tw) + 1;
+    return TRUE;
+  }
+
+  self->thumb_thunks = gum_code_allocator_alloc_slice (self->allocator);
+  if (self->thumb_thunks == NULL)
+    goto allocation_failed;
+  gum_thumb_writer_reset (tw, self->thumb_thunks->data);
+  tw->pc = GUM_ADDRESS (self->thumb_thunks->pc);
+
+  self->enter_thunk_thumb =
+      self->thumb_thunks->pc + gum_thumb_writer_offset (tw) + 1;
   gum_emit_thumb_enter_thunk (tw);
 
-  self->leave_thunk_thumb = gum_thumb_writer_cur (tw) + 1;
+  self->leave_thunk_thumb =
+      self->thumb_thunks->pc + gum_thumb_writer_offset (tw) + 1;
   gum_emit_thumb_leave_thunk (tw);
 
   gum_thumb_writer_flush (tw);
   g_assert (gum_thumb_writer_offset (tw) <= self->thumb_thunks->size);
+
+  return TRUE;
+
+allocation_failed:
+  {
+    g_clear_pointer (&self->arm_thunks, gum_code_slice_unref);
+    return FALSE;
+  }
 }
 
 static void

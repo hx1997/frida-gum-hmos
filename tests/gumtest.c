@@ -1,5 +1,6 @@
 /*
- * Copyright (C) 2008-2025 Ole André Vadla Ravnås <oleavr@nowsecure.com>
+ * Copyright (C) 2008-2026 Ole André Vadla Ravnås <oleavr@nowsecure.com>
+ * Copyright (C) 2026 Håvard Sørbø <havard@hsorbo.no>
  *
  * Licence: wxWindows Library Licence, Version 3.1
  */
@@ -36,10 +37,19 @@
 # include <dlfcn.h>
 #endif
 
+#ifdef HAVE_QNX
+# include <stdlib.h>
+# include <sys/neutrino.h>
+# include <sys/syspage.h>
+#endif
+
 #ifdef HAVE_IOS
 # include <unistd.h>
 #endif
 
+#ifdef HAVE_QNX
+static void gum_test_pin_to_first_cpu (void);
+#endif
 static guint get_number_of_tests_in_suite (GTestSuite * suite);
 
 gint
@@ -60,6 +70,10 @@ main (gint argc, gchar * argv[])
   GTimer * timer;
   guint num_tests;
   gdouble t;
+
+#ifdef HAVE_QNX
+  gum_test_pin_to_first_cpu ();
+#endif
 
 #if defined (HAVE_WINDOWS) && DEBUG_HEAP_LEAKS
   {
@@ -113,6 +127,7 @@ main (gint argc, gchar * argv[])
   g_setenv ("G_SLICE", "always-malloc", TRUE);
 #endif
   g_setenv ("G_DEBUG", "fatal-warnings:fatal-criticals", TRUE);
+  g_setenv ("SWIFT_BACKTRACE", "enable=no", TRUE);
 #ifdef HAVE_FRIDA_GLIB
   glib_init ();
 # ifdef HAVE_GUMJS
@@ -178,29 +193,60 @@ main (gint argc, gchar * argv[])
   /* Core */
   TESTLIST_REGISTER (testutil);
   TESTLIST_REGISTER (tls);
+  TESTLIST_REGISTER (cfg);
   TESTLIST_REGISTER (cloak);
   TESTLIST_REGISTER (memory);
+  TESTLIST_REGISTER (process_memory);
   TESTLIST_REGISTER (process);
   TESTLIST_REGISTER (thread_registry);
   TESTLIST_REGISTER (module_registry);
+  TESTLIST_REGISTER (pe_module);
+  TESTLIST_REGISTER (macho_module);
 #if !defined (HAVE_QNX) && !(defined (HAVE_ANDROID) && defined (HAVE_ARM64))
   TESTLIST_REGISTER (symbolutil);
 #endif
   TESTLIST_REGISTER (x86writer);
   if (cs_support (CS_ARCH_X86))
     TESTLIST_REGISTER (x86relocator);
+#ifdef HAVE_I386
+  TESTLIST_REGISTER (x86reader);
+#endif
   TESTLIST_REGISTER (armwriter);
   if (cs_support (CS_ARCH_ARM))
     TESTLIST_REGISTER (armrelocator);
+#ifdef HAVE_ARM
+  TESTLIST_REGISTER (armreader);
+#endif
   TESTLIST_REGISTER (thumbwriter);
   if (cs_support (CS_ARCH_ARM))
     TESTLIST_REGISTER (thumbrelocator);
+#ifdef HAVE_ARM
+  TESTLIST_REGISTER (thumbreader);
+#endif
   TESTLIST_REGISTER (arm64writer);
   if (cs_support (CS_ARCH_ARM64))
     TESTLIST_REGISTER (arm64relocator);
+#ifdef HAVE_ARM64
+  TESTLIST_REGISTER (arm64reader);
+#endif
   TESTLIST_REGISTER (interceptor);
+#if defined (HAVE_CFABRIC) || defined (HAVE_TINYCC)
+  TESTLIST_REGISTER_WITH_DATA (cmodule,
+      GUINT_TO_POINTER (GUM_CMODULE_TOOLCHAIN_INTERNAL));
+#endif
+#if defined (HAVE_WINDOWS) || defined (HAVE_DARWIN) || defined (HAVE_LINUX)
+  TESTLIST_REGISTER_WITH_DATA (cmodule,
+      GUINT_TO_POINTER (GUM_CMODULE_TOOLCHAIN_EXTERNAL));
+  TESTLIST_REGISTER (mapper);
+#endif
 #ifdef HAVE_DARWIN
+  TESTLIST_REGISTER (exceptor_darwin);
   TESTLIST_REGISTER (interceptor_darwin);
+  TESTLIST_REGISTER (unwind_broker);
+  TESTLIST_REGISTER (macho_mapper);
+#endif
+#if defined (HAVE_LINUX) && defined (HAVE_ARM64)
+  TESTLIST_REGISTER (unwind_broker);
 #endif
 #ifdef HAVE_ANDROID
   TESTLIST_REGISTER (interceptor_android);
@@ -217,10 +263,11 @@ main (gint argc, gchar * argv[])
 
   if (gum_stalker_is_supported ())
   {
-    gum_stalker_activate_experimental_unwind_support ();
-
 #if defined (HAVE_I386) || defined (HAVE_ARM) || defined (HAVE_ARM64)
     TESTLIST_REGISTER (stalker);
+#endif
+#if defined (HAVE_I386) || defined (HAVE_ARM) || defined (HAVE_ARM64)
+    TESTLIST_REGISTER (stalker_cache);
 #endif
 #ifdef HAVE_MACOS
     TESTLIST_REGISTER (stalker_macos);
@@ -292,9 +339,12 @@ main (gint argc, gchar * argv[])
   }
 #endif
 
-#if defined (HAVE_GUMPP) && defined (HAVE_WINDOWS)
+#ifdef HAVE_GUMPP
   /* Gum++ */
+# ifdef HAVE_WINDOWS
   TESTLIST_REGISTER (gumpp_backtracer);
+# endif
+  TESTLIST_REGISTER (gumpp_interceptor);
 #endif
 
 #ifdef _MSC_VER
@@ -353,6 +403,31 @@ main (gint argc, gchar * argv[])
 
   return result;
 }
+
+#ifdef HAVE_QNX
+
+static void
+gum_test_pin_to_first_cpu (void)
+{
+  guint num_elements;
+  gint * data;
+  guint * runmask, * inherit_mask;
+
+  num_elements = RMSK_SIZE (_syspage_ptr->num_cpu);
+
+  data = calloc (1 + (2 * num_elements), sizeof (gint));
+  data[0] = num_elements;
+  runmask = (guint *) (data + 1);
+  inherit_mask = runmask + num_elements;
+  RMSK_SET (0, runmask);
+  RMSK_SET (0, inherit_mask);
+
+  ThreadCtl (_NTO_TCTL_RUNMASK_GET_AND_SET_INHERIT, data);
+
+  free (data);
+}
+
+#endif
 
 /* HACK */
 struct GTestSuite

@@ -1,5 +1,8 @@
 /*
- * Copyright (C) 2010-2024 Ole André Vadla Ravnås <oleavr@nowsecure.com>
+ * Copyright (C) 2010-2026 Ole André Vadla Ravnås <oleavr@nowsecure.com>
+ * Copyright (C) 2025-2026 Francesco Tamagni <mrmacete@protonmail.ch>
+ * Copyright (C) 2026 Paul de Terrasson de Montleau <devnoname120@gmail.com>
+ * Copyright (C) 2026 Jiska Classen <jclassen@seemoo.tu-darmstadt.de>
  *
  * Licence: wxWindows Library Licence, Version 3.1
  */
@@ -7,8 +10,10 @@
 #include "gummemory.h"
 
 #include "gum/gumdarwin.h"
+#include "gumdarwin-priv.h"
 #include "gummemory-priv.h"
 
+#include <dlfcn.h>
 #include <errno.h>
 #include <unistd.h>
 #include <libkern/OSCacheControl.h>
@@ -16,10 +21,27 @@
 #include <sys/mman.h>
 #include <sys/sysctl.h>
 
+#define GUM_PAGE_BLOCK_BYTES_CAPACITY 8
+
 typedef gboolean (* GumFoundFreeRangeFunc) (const GumMemoryRange * range,
     gpointer user_data);
+typedef kern_return_t (* GumMachProtectFunc) (vm_map_t task,
+    mach_vm_address_t address, mach_vm_size_t size, boolean_t set_maximum,
+    vm_prot_t new_protection);
 
+typedef struct _GumJailbreakMemoryHooks GumJailbreakMemoryHooks;
 typedef struct _GumAllocNearContext GumAllocNearContext;
+
+/* Process-local ABI, shared with Dopamine's memory_hooks.h. */
+struct _GumJailbreakMemoryHooks
+{
+  guint32 version;
+  guint32 size;
+  kern_return_t (* patch_code) (void * address, const void * data,
+      size_t size);
+  kern_return_t (* protect) (mach_port_t task, mach_vm_address_t address,
+      mach_vm_size_t size, boolean_t set_maximum, vm_prot_t protection);
+};
 
 struct _GumAllocNearContext
 {
@@ -32,6 +54,23 @@ struct _GumAllocNearContext
   gpointer result;
 };
 
+extern kern_return_t mach_vm_page_info (vm_map_read_t target_task,
+    mach_vm_address_t address, vm_page_info_flavor_t flavor,
+    vm_page_info_t info, mach_msg_type_number_t * infoCnt);
+
+#ifdef HAVE_JAILBREAK
+static gboolean gum_jailbreak_protect (gpointer address, gsize size,
+    GumPageProtection prot, gpointer user_data);
+static gboolean gum_jailbreak_patch_code (gpointer address,
+    gconstpointer data, gsize size, gpointer user_data);
+#endif
+static gboolean gum_probe_writable_alias (void);
+static kern_return_t gum_mach_vm_protect (vm_map_t target_task,
+    mach_vm_address_t address, mach_vm_size_t size, boolean_t set_maximum,
+    vm_prot_t new_protection);
+static kern_return_t gum_protect_with_copy_fallback (GumMachProtectFunc protect,
+    vm_map_t task, mach_vm_address_t address, mach_vm_size_t size,
+    vm_prot_t prot);
 static gpointer gum_allocate_page_aligned (gpointer address, gsize size,
     gint prot);
 static gboolean gum_try_alloc_in_range_if_near_enough (
@@ -39,11 +78,60 @@ static gboolean gum_try_alloc_in_range_if_near_enough (
 static gboolean gum_try_suggest_allocation_base (const GumMemoryRange * range,
     const GumAllocNearContext * ctx, gpointer * allocation_base);
 static gint gum_page_protection_to_bsd (GumPageProtection prot);
+static gboolean gum_page_is_freshly_allocated (gpointer page, gsize size);
 
 void
 _gum_memory_backend_init (void)
 {
+#ifdef HAVE_JAILBREAK
+  const GumJailbreakMemoryHooks * (* query) (guint32 version);
+  const GumJailbreakMemoryHooks * jb_hooks;
+  GumMemoryHooks hooks = { NULL, };
+
+  query = dlsym (RTLD_DEFAULT, "jb_get_memory_hooks");
+  if (query == NULL)
+    return;
+
+  jb_hooks = query (1);
+  if (jb_hooks == NULL || jb_hooks->version != 1 ||
+      jb_hooks->size < sizeof (*jb_hooks) ||
+      jb_hooks->patch_code == NULL || jb_hooks->protect == NULL)
+    return;
+
+  hooks.protect = gum_jailbreak_protect;
+  hooks.patch_code = gum_jailbreak_patch_code;
+  hooks.user_data = (gpointer) jb_hooks;
+  gum_memory_set_hooks (&hooks);
+#endif
 }
+
+#ifdef HAVE_JAILBREAK
+
+static gboolean
+gum_jailbreak_protect (gpointer address,
+                       gsize size,
+                       GumPageProtection prot,
+                       gpointer user_data)
+{
+  const GumJailbreakMemoryHooks * jb_hooks = user_data;
+
+  return gum_protect_with_copy_fallback (jb_hooks->protect, mach_task_self (),
+      GPOINTER_TO_SIZE (address), size, gum_page_protection_to_mach (prot)) ==
+      KERN_SUCCESS;
+}
+
+static gboolean
+gum_jailbreak_patch_code (gpointer address,
+                          gconstpointer data,
+                          gsize size,
+                          gpointer user_data)
+{
+  const GumJailbreakMemoryHooks * jb_hooks = user_data;
+
+  return jb_hooks->patch_code (address, data, size) == KERN_SUCCESS;
+}
+
+#endif
 
 void
 _gum_memory_backend_deinit (void)
@@ -70,7 +158,7 @@ gum_darwin_query_ptrauth_support (mach_port_t task,
     return TRUE;
   }
 
-  if (!gum_darwin_query_all_image_infos (task, &infos))
+  if (!gum_darwin_query_all_image_infos (task, &infos, NULL))
     return FALSE;
 
   actual_ptr = infos.notification_address;
@@ -254,11 +342,12 @@ gum_memory_is_readable (gconstpointer address,
 }
 
 gboolean
-gum_memory_query_protection (gconstpointer address,
-                             GumPageProtection * prot)
+gum_memory_query_region (gconstpointer address,
+                         GumMemoryRange * range,
+                         GumPageProtection * prot)
 {
-  return gum_darwin_query_protection (mach_task_self (), GUM_ADDRESS (address),
-      prot);
+  return gum_darwin_query_region (mach_task_self (), GUM_ADDRESS (address),
+      range, prot);
 }
 
 guint8 *
@@ -268,6 +357,17 @@ gum_memory_read (gconstpointer address,
 {
   return gum_darwin_read (mach_task_self (), GUM_ADDRESS (address), len,
       n_bytes_read);
+}
+
+gboolean
+_gum_memory_read_page_into (gconstpointer address,
+                            gsize len,
+                            guint8 * buffer)
+{
+  mach_vm_size_t n_bytes_read;
+
+  return mach_vm_read_overwrite (mach_task_self (), GUM_ADDRESS (address), len,
+      GUM_ADDRESS (buffer), &n_bytes_read) == KERN_SUCCESS;
 }
 
 gboolean
@@ -358,6 +458,118 @@ gum_darwin_write (mach_port_t task,
   return (kr == KERN_SUCCESS);
 }
 
+gboolean
+gum_memory_can_remap_writable (void)
+{
+  if (_gum_memory_is_protection_hooked ())
+    return FALSE;
+
+  return gum_darwin_is_debugger_mapping_enforced ();
+}
+
+gboolean
+gum_memory_can_alias_writable (void)
+{
+  static gsize cached_result = 0;
+
+  if (_gum_memory_is_protection_hooked ())
+    return FALSE;
+
+  if (g_once_init_enter (&cached_result))
+    g_once_init_leave (&cached_result, gum_probe_writable_alias () + 1);
+
+  return cached_result - 1;
+}
+
+static gboolean
+gum_probe_writable_alias (void)
+{
+  gboolean aliased;
+  mach_port_t task;
+  guint page_size;
+  mach_vm_address_t page;
+  guint32 * alias;
+  const guint32 magic = 1337;
+
+  task = mach_task_self ();
+  page_size = gum_query_page_size ();
+
+  page = 0;
+  mach_vm_allocate (task, &page, page_size, VM_FLAGS_ANYWHERE);
+
+  aliased = FALSE;
+
+  if (gum_try_mprotect (GSIZE_TO_POINTER (page), page_size, GUM_PAGE_RX))
+  {
+    alias = gum_memory_try_remap_writable_pages (GSIZE_TO_POINTER (page), 1);
+    if (alias != NULL)
+    {
+      *alias = magic;
+      aliased = *((const guint32 *) GSIZE_TO_POINTER (page)) == magic;
+
+      gum_memory_dispose_writable_pages (alias, 1);
+    }
+  }
+
+  mach_vm_deallocate (task, page, page_size);
+
+  return aliased;
+}
+
+gpointer
+gum_memory_try_remap_writable_pages (gpointer first_page,
+                                     guint n_pages)
+{
+  mach_port_t task;
+  gsize size;
+  vm_address_t writable_address;
+  vm_prot_t cur_prot, max_prot;
+  GumMemoryRange range;
+
+  task = mach_task_self ();
+  size = n_pages * gum_query_page_size ();
+
+  writable_address = 0;
+  /* TODO: Implement shim. */
+  if (vm_remap (task, &writable_address, size, 0, VM_FLAGS_ANYWHERE, task,
+      GPOINTER_TO_SIZE (first_page), FALSE, &cur_prot, &max_prot,
+      VM_INHERIT_NONE) != 0)
+  {
+    return NULL;
+  }
+
+  if (gum_protect_with_copy_fallback (gum_mach_vm_protect, task,
+      writable_address, size, VM_PROT_READ | VM_PROT_WRITE) != KERN_SUCCESS)
+  {
+    mach_vm_deallocate (task, writable_address, size);
+    return NULL;
+  }
+
+  range.base_address = writable_address;
+  range.size = size;
+  gum_cloak_add_range (&range);
+
+  return GSIZE_TO_POINTER (writable_address);
+}
+
+void
+gum_memory_dispose_writable_pages (gpointer first_page,
+                                   guint n_pages)
+{
+  mach_port_t task;
+  gsize size;
+  GumMemoryRange range;
+
+  task = mach_task_self ();
+  size = n_pages * gum_query_page_size ();
+
+  range.base_address = GUM_ADDRESS (first_page);
+  range.size = size;
+  gum_cloak_remove_range (&range);
+
+  mach_vm_deallocate (task, GPOINTER_TO_SIZE (first_page), size);
+}
+
 static kern_return_t
 gum_mach_vm_protect (vm_map_t target_task,
                      mach_vm_address_t address,
@@ -433,6 +645,23 @@ gum_mach_vm_protect (vm_map_t target_task,
 #endif
 }
 
+static kern_return_t
+gum_protect_with_copy_fallback (GumMachProtectFunc protect,
+                                vm_map_t task,
+                                mach_vm_address_t address,
+                                mach_vm_size_t size,
+                                vm_prot_t prot)
+{
+  kern_return_t kr;
+
+  kr = protect (task, address, size, FALSE, prot);
+
+  if (kr != KERN_SUCCESS && (prot & VM_PROT_WRITE) != 0)
+    kr = protect (task, address, size, FALSE, prot | VM_PROT_COPY);
+
+  return kr;
+}
+
 gboolean
 gum_try_mprotect (gpointer address,
                   gsize size,
@@ -451,10 +680,14 @@ gum_try_mprotect (gpointer address,
       GPOINTER_TO_SIZE (address) & ~(page_size - 1));
   aligned_size =
       (1 + ((address + size - 1 - aligned_address) / page_size)) * page_size;
+
+  if (_gum_memory_is_protection_hooked ())
+    return _gum_memory_protect_via_hooks (aligned_address, aligned_size, prot);
+
   mach_prot = gum_page_protection_to_mach (prot);
 
-  kr = gum_mach_vm_protect (mach_task_self (),
-      GPOINTER_TO_SIZE (aligned_address), aligned_size, FALSE, mach_prot);
+  kr = gum_protect_with_copy_fallback (gum_mach_vm_protect, mach_task_self (),
+      GPOINTER_TO_SIZE (aligned_address), aligned_size, mach_prot);
 
   return kr == KERN_SUCCESS;
 }
@@ -468,66 +701,6 @@ gum_clear_cache (gpointer address,
 }
 
 gpointer
-gum_try_alloc_n_pages (guint n_pages,
-                       GumPageProtection prot)
-{
-  return gum_try_alloc_n_pages_near (n_pages, prot, NULL);
-}
-
-gpointer
-gum_try_alloc_n_pages_near (guint n_pages,
-                            GumPageProtection prot,
-                            const GumAddressSpec * spec)
-{
-  guint8 * base;
-  gsize page_size, size;
-
-  page_size = gum_query_page_size ();
-  size = (1 + n_pages) * page_size;
-
-  base = gum_memory_allocate_near (spec, size, page_size, prot);
-  if (base == NULL)
-    return NULL;
-
-  if ((prot & GUM_PAGE_WRITE) == 0)
-    gum_mprotect (base, page_size, GUM_PAGE_RW);
-
-  *((gsize *) base) = size;
-
-  gum_mprotect (base, page_size, GUM_PAGE_READ);
-
-  return base + page_size;
-}
-
-void
-gum_query_page_allocation_range (gconstpointer mem,
-                                 guint size,
-                                 GumMemoryRange * range)
-{
-  gsize page_size = gum_query_page_size ();
-
-  range->base_address = GUM_ADDRESS (mem - page_size);
-  range->size = size + page_size;
-}
-
-void
-gum_free_pages (gpointer mem)
-{
-  gsize page_size;
-  mach_vm_address_t address;
-  mach_vm_size_t size;
-  G_GNUC_UNUSED kern_return_t kr;
-
-  page_size = gum_query_page_size ();
-
-  address = GPOINTER_TO_SIZE (mem) - page_size;
-  size = *((gsize *) address);
-
-  kr = mach_vm_deallocate (mach_task_self (), address, size);
-  g_assert (kr == KERN_SUCCESS);
-}
-
-gpointer
 gum_memory_allocate (gpointer address,
                      gsize size,
                      gsize alignment,
@@ -535,6 +708,9 @@ gum_memory_allocate (gpointer address,
 {
   gsize page_size, allocation_size;
   guint8 * base, * aligned_base;
+
+  if (_gum_memory_is_allocation_hooked (prot))
+    return _gum_memory_allocate_via_hooks (NULL, size, alignment, prot);
 
   address = GUM_ALIGN_POINTER (gpointer, address, alignment);
 
@@ -594,6 +770,21 @@ gum_allocate_page_aligned (gpointer address,
   }
 #endif
 
+#if HAVE_DARWIN
+  {
+    gboolean need_blessing;
+
+    need_blessing = prot == (PROT_READ | PROT_EXEC) &&
+        gum_memory_can_remap_writable ();
+    if (need_blessing &&
+        !_gum_darwin_bless_code_pages (result, size / gum_query_page_size ()))
+    {
+      gum_memory_free (address, size);
+      return NULL;
+    }
+  }
+#endif
+
   return result;
 }
 
@@ -605,6 +796,10 @@ gum_memory_allocate_near (const GumAddressSpec * spec,
 {
   gpointer suggested_base, received_base;
   GumAllocNearContext ctx;
+
+  if (_gum_memory_is_allocation_hooked (prot))
+    return _gum_memory_allocate_via_hooks (spec, size, alignment,
+        prot);
 
   suggested_base = (spec != NULL) ? spec->near_address : NULL;
 
@@ -682,6 +877,13 @@ gum_try_suggest_allocation_base (const GumMemoryRange * range,
   return TRUE;
 }
 
+gpointer
+gum_memory_allocate_bookkeeping (gsize size,
+                                 gsize alignment)
+{
+  return gum_memory_allocate (NULL, size, alignment, GUM_PAGE_RW);
+}
+
 gboolean
 gum_memory_free (gpointer address,
                  gsize size)
@@ -757,7 +959,7 @@ gum_page_protection_to_mach (GumPageProtection prot)
   if ((prot & GUM_PAGE_READ) != 0)
     mach_prot |= VM_PROT_READ;
   if ((prot & GUM_PAGE_WRITE) != 0)
-    mach_prot |= VM_PROT_WRITE | VM_PROT_COPY;
+    mach_prot |= VM_PROT_WRITE;
   if ((prot & GUM_PAGE_EXECUTE) != 0)
     mach_prot |= VM_PROT_EXECUTE;
 
@@ -777,4 +979,233 @@ gum_page_protection_to_bsd (GumPageProtection prot)
     posix_prot |= PROT_EXEC;
 
   return posix_prot;
+}
+
+static gboolean
+gum_memory_is_codesign_out_of_the_way (gpointer page)
+{
+  gboolean result;
+  mach_port_t task;
+  struct vm_page_info_basic page_info;
+  mach_msg_type_number_t count = VM_PAGE_INFO_BASIC_COUNT;
+  gsize size;
+  vm_address_t writable_address;
+  vm_prot_t cur_prot, max_prot;
+
+  size = gum_query_page_size ();
+
+  if (gum_page_is_freshly_allocated (page, size))
+    return FALSE;
+
+  task = mach_task_self ();
+
+  /* TODO: Implement shim. */
+  mach_vm_page_info (task, GPOINTER_TO_SIZE (page), VM_PAGE_INFO_BASIC,
+      (int *) &page_info, &count);
+
+  if ((page_info.disposition &
+      (VM_PAGE_QUERY_PAGE_CS_VALIDATED |
+      VM_PAGE_QUERY_PAGE_CS_TAINTED |
+      VM_PAGE_QUERY_PAGE_CS_NX)) != 0)
+  {
+    return FALSE;
+  }
+
+  writable_address = 0;
+  if (vm_remap (task, &writable_address, size, 0, VM_FLAGS_ANYWHERE, task,
+      GPOINTER_TO_SIZE (page), FALSE, &cur_prot, &max_prot,
+      VM_INHERIT_NONE) != 0)
+  {
+    return FALSE;
+  }
+
+  result = gum_mach_vm_protect (task, writable_address, size, FALSE,
+      VM_PROT_READ | VM_PROT_WRITE) == KERN_SUCCESS;
+
+  mach_vm_deallocate (task, writable_address, size);
+
+  return result;
+}
+
+static gboolean
+gum_page_is_freshly_allocated (gpointer page,
+                               gsize size)
+{
+  guint8 vec = 0;
+
+  /* TODO: Implement shim. */
+  if (mincore (page, size, (char *) &vec) != 0)
+    return FALSE;
+
+  return (vec & MINCORE_ANONYMOUS) &&
+      ((vec & (MINCORE_INCORE | MINCORE_REFERENCED |
+          MINCORE_MODIFIED | MINCORE_PAGED_OUT)) == 0);
+}
+
+gboolean
+_gum_darwin_bless_code_pages (gpointer base,
+                              gsize n_pages)
+{
+  GumPagePlanBuilder plan;
+  gboolean success;
+
+  if (!gum_darwin_is_debugger_mapping_enforced ())
+    return TRUE;
+
+  _gum_page_plan_builder_init (&plan);
+  _gum_page_plan_builder_add_pages (&plan, base, n_pages);
+  success = _gum_page_plan_builder_post (&plan);
+  _gum_page_plan_builder_free (&plan);
+
+  return success;
+}
+
+void
+_gum_page_plan_builder_init (GumPagePlanBuilder * self)
+{
+  self->page_blocks = g_array_new (FALSE, FALSE, sizeof (GumPageBlock));
+}
+
+void
+_gum_page_plan_builder_free (GumPagePlanBuilder * self)
+{
+  guint i;
+
+  if (self == NULL)
+    return;
+
+  for (i = 0; i != self->page_blocks->len; i++)
+  {
+    GumPageBlock * block = &g_array_index (self->page_blocks, GumPageBlock, i);
+
+    g_byte_array_unref (block->bytes);
+  }
+
+  g_array_unref (self->page_blocks);
+}
+
+void
+_gum_page_plan_builder_add_page (GumPagePlanBuilder * self,
+                                 gpointer target_page)
+{
+  _gum_page_plan_builder_add_pages (self, target_page, 1);
+}
+
+void
+_gum_page_plan_builder_add_pages (GumPagePlanBuilder * self,
+                                  gpointer base,
+                                  gsize n_pages)
+{
+  GArray * blocks = self->page_blocks;
+  gsize page_size;
+  gpointer end, page;
+
+  page_size = gum_query_page_size ();
+
+  end = base + n_pages * page_size;
+  for (page = base; page != end; page += page_size)
+  {
+    GumPageBlock * current;
+    guint8 byte;
+
+    if (gum_memory_is_codesign_out_of_the_way (page))
+      continue;
+
+    current = (blocks->len != 0)
+        ? &g_array_index (blocks, GumPageBlock, blocks->len - 1)
+        : NULL;
+
+    if (current == NULL || current->end != page)
+    {
+      GumPageBlock b;
+
+      b.start = page;
+      b.end = page;
+      b.bytes = g_byte_array_sized_new (GUM_PAGE_BLOCK_BYTES_CAPACITY);
+
+      g_array_append_val (blocks, b);
+
+      current = &g_array_index (blocks, GumPageBlock, blocks->len - 1);
+    }
+
+    current->end = page + page_size;
+
+    if ((current->bytes->len % 2) == 0)
+      byte = *(((guint8 *) page) + page_size - 1);
+    else
+      byte = *(guint8 *) page;
+    g_byte_array_append (current->bytes, &byte, sizeof (byte));
+  }
+
+  g_assert (blocks->len == 0 ||
+      g_array_index (blocks, GumPageBlock, blocks->len - 1).bytes->len != 0);
+}
+
+gboolean
+_gum_page_plan_builder_post (GumPagePlanBuilder * self)
+{
+  GArray * blocks = self->page_blocks;
+  guint32 n_blocks;
+  GByteArray * buffer;
+  guint32 i;
+  gsize raw_result;
+
+  /*
+   * Plan packet structure:
+   *
+   * (guint32) n_blocks
+   *    (guint64) start
+   *    (guint32) n_pages
+   *      (guint8) byte
+   *      ...
+   *    ...
+   */
+
+  n_blocks = blocks->len;
+  if (n_blocks == 0)
+    return TRUE;
+
+  buffer = g_byte_array_sized_new (4 +
+      (n_blocks * (8 + 4 + GUM_PAGE_BLOCK_BYTES_CAPACITY)));
+
+  g_byte_array_append (buffer, (guint8 *) &n_blocks, sizeof (n_blocks));
+
+  for (i = 0; i != n_blocks; i++)
+  {
+    GumPageBlock * block;
+    guint32 n_pages;
+
+    block = &g_array_index (blocks, GumPageBlock, i);
+
+    g_byte_array_append (buffer, (guint8 *) &block->start,
+        sizeof (block->start));
+
+    n_pages = block->bytes->len;
+    g_byte_array_append (buffer, (guint8 *) &n_pages, sizeof (n_pages));
+
+    g_byte_array_append (buffer, block->bytes->data, block->bytes->len);
+  }
+
+#ifdef HAVE_ARM64
+  asm volatile (
+      "mov x0, #0\n\t"
+      "mov x1, #1337\n\t"
+      "mov x2, #1337\n\t"
+      "mov x3, #3\n\t"
+      "mov x4, %1\n\t"
+      "mov x5, %2\n\t"
+      "brk #1337\n\t"
+      "mov %0, x0\n\t"
+      : "=r" (raw_result)
+      : "r" ((gsize) buffer->len),
+        "r" (GPOINTER_TO_SIZE (buffer->data))
+      : "x0", "x1", "x2", "x3", "x4", "x5"
+  );
+#else
+  g_abort ();
+#endif
+
+  g_byte_array_unref (buffer);
+
+  return raw_result == 0x1337;
 }

@@ -1,7 +1,7 @@
 /*
  * Copyright (C) 2017-2025 Ole André Vadla Ravnås <oleavr@nowsecure.com>
  * Copyright (C) 2023 Francesco Tamagni <mrmacete@protonmail.ch>
- * Copyright (C) 2024 Håvard Sørbø <havard@hsorbo.no>
+ * Copyright (C) 2024-2026 Håvard Sørbø <havard@hsorbo.no>
  *
  * Licence: wxWindows Library Licence, Version 3.1
  */
@@ -19,6 +19,20 @@ G_GNUC_INTERNAL gboolean _gum_process_collect_main_module (GumModule * module,
     gpointer user_data);
 G_GNUC_INTERNAL void _gum_process_enumerate_ranges (GumPageProtection prot,
     GumFoundRangeFunc func, gpointer user_data);
+
+#ifdef HAVE_WINDOWS
+G_GNUC_INTERNAL gboolean _gum_windows_is_win7_wow64 (void);
+G_GNUC_INTERNAL gboolean _gum_windows_is_process_terminating (void);
+# if defined (HAVE_I386) && GLIB_SIZEOF_VOID_P == 4
+G_GNUC_INTERNAL gboolean _gum_windows_follows_wow64_transition_call (
+    const guint8 * pc);
+# endif
+#endif
+
+#ifdef HAVE_DARWIN
+G_GNUC_INTERNAL gboolean _gum_darwin_find_function_range_from_function_starts (
+    gconstpointer address, GumMemoryRange * range);
+#endif
 
 #if defined (HAVE_I386)
 G_GNUC_INTERNAL void _gum_x86_set_breakpoint (gsize * dr7, gsize * dr0,

@@ -1,5 +1,5 @@
 /*
- * Copyright (C) 2019-2020 Ole André Vadla Ravnås <oleavr@nowsecure.com>
+ * Copyright (C) 2019-2026 Ole André Vadla Ravnås <oleavr@nowsecure.com>
  *
  * Licence: wxWindows Library Licence, Version 3.1
  */
@@ -9,10 +9,22 @@
 TESTLIST_BEGIN (interceptor_arm64)
   TESTENTRY (attach_to_thunk_reading_lr)
   TESTENTRY (attach_to_function_reading_lr)
+  TESTENTRY (attach_with_custom_scratch_register)
+  TESTENTRY (attach_rejects_scratch_register_used_by_prologue)
+  TESTENTRY (attach_to_undecodable_address_fails)
+  TESTENTRY (attach_to_stub_should_resolve_to_target)
+  TESTENTRY (attach_to_plt_entry_should_resolve_to_target)
+  TESTENTRY (attach_to_unbound_plt_entry_should_leave_resolver_alone)
 TESTLIST_END ()
+
+#define TEST_BTI_C 0xd503245f
+#define TEST_STP_X16_X30_SP_PRE_DEC_16 0xa9bf7bf0
 
 typedef struct _GumEmitLrThunkContext GumEmitLrThunkContext;
 typedef struct _GumEmitLrFuncContext GumEmitLrFuncContext;
+typedef struct _GumEmitConstFuncContext GumEmitConstFuncContext;
+typedef struct _GumEmitStubContext GumEmitStubContext;
+typedef enum _GumStubKind GumStubKind;
 
 struct _GumEmitLrThunkContext
 {
@@ -30,17 +42,46 @@ struct _GumEmitLrFuncContext
   gsize caller_lr;
 };
 
+struct _GumEmitConstFuncContext
+{
+  gpointer code;
+  gsize (* run) (void);
+  gboolean clobber_x7;
+};
+
+enum _GumStubKind
+{
+  GUM_STUB_MACH_O,
+  GUM_STUB_PLT_ENTRY,
+  GUM_STUB_UNBOUND_PLT_ENTRY,
+};
+
+struct _GumEmitStubContext
+{
+  gpointer code;
+  GumStubKind kind;
+  gsize (* stub) (void);
+  gsize (* target) (void);
+  gconstpointer plt_header;
+  gsize plt_header_size;
+};
+
 static void gum_emit_lr_thunk (gpointer mem, gpointer user_data);
 static void gum_emit_lr_func (gpointer mem, gpointer user_data);
+static void gum_emit_const_func (gpointer mem, gpointer user_data);
+static void test_attach_to_stub_resolves_to_target (
+    InterceptorFixture * fixture, GumStubKind kind);
+static void gum_emit_stub (gpointer mem, gpointer user_data);
 
 TESTCASE (attach_to_thunk_reading_lr)
 {
   const gsize code_size_in_pages = 1;
-  gsize code_size;
+  gsize page_size, code_size;
   GumEmitLrThunkContext ctx;
 
-  code_size = code_size_in_pages * gum_query_page_size ();
-  ctx.code = gum_alloc_n_pages (code_size_in_pages, GUM_PAGE_RW);
+  page_size = gum_query_page_size ();
+  code_size = code_size_in_pages * page_size;
+  ctx.code = gum_memory_allocate (NULL, code_size, page_size, GUM_PAGE_RW);
   ctx.run = NULL;
   ctx.thunk = NULL;
   ctx.expected_lr = 0;
@@ -54,7 +95,7 @@ TESTCASE (attach_to_thunk_reading_lr)
   g_assert_cmpstr (fixture->result->str, ==, "><");
 
   interceptor_fixture_detach (fixture, 0);
-  gum_free_pages (ctx.code);
+  gum_memory_free (ctx.code, code_size);
 }
 
 static void
@@ -91,11 +132,12 @@ gum_emit_lr_thunk (gpointer mem,
 TESTCASE (attach_to_function_reading_lr)
 {
   const gsize code_size_in_pages = 1;
-  gsize code_size;
+  gsize page_size, code_size;
   GumEmitLrFuncContext ctx;
 
-  code_size = code_size_in_pages * gum_query_page_size ();
-  ctx.code = gum_alloc_n_pages (code_size_in_pages, GUM_PAGE_RW);
+  page_size = gum_query_page_size ();
+  code_size = code_size_in_pages * page_size;
+  ctx.code = gum_memory_allocate (NULL, code_size, page_size, GUM_PAGE_RW);
   ctx.run = NULL;
   ctx.func = NULL;
   ctx.caller_lr = 0;
@@ -109,7 +151,7 @@ TESTCASE (attach_to_function_reading_lr)
   g_assert_cmpstr (fixture->result->str, ==, "><");
 
   interceptor_fixture_detach (fixture, 0);
-  gum_free_pages (ctx.code);
+  gum_memory_free (ctx.code, code_size);
 }
 
 static void
@@ -138,6 +180,253 @@ gum_emit_lr_func (gpointer mem,
   gum_arm64_writer_put_mov_reg_reg (&aw, ARM64_REG_X0, ARM64_REG_LR);
   gum_arm64_writer_put_pop_reg_reg (&aw, ARM64_REG_X19, ARM64_REG_X20);
   gum_arm64_writer_put_ret (&aw);
+
+  gum_arm64_writer_clear (&aw);
+}
+
+TESTCASE (attach_with_custom_scratch_register)
+{
+  const gsize code_size_in_pages = 1;
+  gsize page_size, code_size;
+  GumEmitConstFuncContext ctx;
+  Arm64ListenerContext * lc;
+  GumAttachOptions options = { 0, };
+
+  page_size = gum_query_page_size ();
+  code_size = code_size_in_pages * page_size;
+  ctx.code = gum_memory_allocate (NULL, code_size, page_size, GUM_PAGE_RW);
+  ctx.run = NULL;
+  ctx.clobber_x7 = FALSE;
+
+  gum_memory_patch_code (ctx.code, code_size, gum_emit_const_func, &ctx);
+
+  g_assert_cmphex (ctx.run (), ==, 1337);
+
+  lc = g_slice_new0 (Arm64ListenerContext);
+  lc->listener = test_callback_listener_new ();
+  lc->listener->on_enter =
+      (TestCallbackListenerFunc) arm64_listener_context_on_enter;
+  lc->listener->on_leave =
+      (TestCallbackListenerFunc) arm64_listener_context_on_leave;
+  lc->listener->user_data = lc;
+  lc->fixture = fixture;
+  lc->enter_char = '>';
+  lc->leave_char = '<';
+
+  options.instrumentation.scratch_register = ARM64_REG_X7;
+  g_assert_cmpint (gum_interceptor_attach (fixture->interceptor, ctx.run,
+      GUM_INVOCATION_LISTENER (lc->listener), &options), ==, GUM_ATTACH_OK);
+
+  g_assert_cmphex (ctx.run (), ==, 1337);
+  g_assert_cmpstr (fixture->result->str, ==, "><");
+
+  gum_interceptor_detach (fixture->interceptor,
+      GUM_INVOCATION_LISTENER (lc->listener));
+  arm64_listener_context_free (lc);
+  gum_memory_free (ctx.code, code_size);
+}
+
+TESTCASE (attach_rejects_scratch_register_used_by_prologue)
+{
+  const gsize code_size_in_pages = 1;
+  gsize page_size, code_size;
+  GumEmitConstFuncContext ctx;
+  TestCallbackListener * listener;
+  GumAttachOptions options = { 0, };
+
+  page_size = gum_query_page_size ();
+  code_size = code_size_in_pages * page_size;
+  ctx.code = gum_memory_allocate (NULL, code_size, page_size, GUM_PAGE_RW);
+  ctx.run = NULL;
+  ctx.clobber_x7 = TRUE;
+
+  gum_memory_patch_code (ctx.code, code_size, gum_emit_const_func, &ctx);
+
+  listener = test_callback_listener_new ();
+
+  options.instrumentation.scratch_register = ARM64_REG_X7;
+  g_assert_cmpint (gum_interceptor_attach (fixture->interceptor, ctx.run,
+      GUM_INVOCATION_LISTENER (listener), &options), ==,
+      GUM_ATTACH_WRONG_SIGNATURE);
+
+  g_object_unref (listener);
+  gum_memory_free (ctx.code, code_size);
+}
+
+static void
+gum_emit_const_func (gpointer mem,
+                     gpointer user_data)
+{
+  GumEmitConstFuncContext * ctx = user_data;
+  GumArm64Writer aw;
+
+  gum_arm64_writer_init (&aw, mem);
+  aw.pc = GUM_ADDRESS (ctx->code);
+
+  ctx->run = gum_sign_code_pointer (GSIZE_TO_POINTER (aw.pc));
+  if (ctx->clobber_x7)
+    gum_arm64_writer_put_mov_reg_reg (&aw, ARM64_REG_X7, ARM64_REG_X7);
+  gum_arm64_writer_put_ldr_reg_u64 (&aw, ARM64_REG_X0, 1337);
+  gum_arm64_writer_put_nop (&aw);
+  gum_arm64_writer_put_nop (&aw);
+  gum_arm64_writer_put_nop (&aw);
+  gum_arm64_writer_put_ret (&aw);
+
+  gum_arm64_writer_clear (&aw);
+}
+
+TESTCASE (attach_to_undecodable_address_fails)
+{
+  gsize page_size, code_size;
+  guint8 * code;
+  TestCallbackListener * listener;
+
+  page_size = gum_query_page_size ();
+  code_size = page_size;
+  code = gum_memory_allocate (NULL, code_size, page_size, GUM_PAGE_RW);
+  /* 0xfffffdf8 is not a valid A64 instruction. */
+  *((guint32 *) code) = GUINT32_TO_LE (0xfffffdf8);
+  *((guint32 *) (code + 4)) = GUINT32_TO_LE (0xd65f03c0); /* ret */
+  gum_mprotect (code, code_size, GUM_PAGE_RX);
+
+  listener = test_callback_listener_new ();
+
+  g_assert_cmpint (gum_interceptor_attach (fixture->interceptor, code,
+      GUM_INVOCATION_LISTENER (listener), NULL), ==,
+      GUM_ATTACH_INVALID_INSTRUCTION);
+
+  g_object_unref (listener);
+  gum_memory_free (code, code_size);
+}
+
+TESTCASE (attach_to_stub_should_resolve_to_target)
+{
+  test_attach_to_stub_resolves_to_target (fixture, GUM_STUB_MACH_O);
+}
+
+TESTCASE (attach_to_plt_entry_should_resolve_to_target)
+{
+  test_attach_to_stub_resolves_to_target (fixture, GUM_STUB_PLT_ENTRY);
+}
+
+TESTCASE (attach_to_unbound_plt_entry_should_leave_resolver_alone)
+{
+  gsize page_size;
+  GumEmitStubContext ctx;
+  gpointer original_plt_header;
+
+  page_size = gum_query_page_size ();
+  ctx.code = gum_memory_allocate (NULL, page_size, page_size, GUM_PAGE_RW);
+  ctx.kind = GUM_STUB_UNBOUND_PLT_ENTRY;
+  ctx.stub = NULL;
+  ctx.target = NULL;
+  ctx.plt_header = NULL;
+  ctx.plt_header_size = 0;
+
+  gum_memory_patch_code (ctx.code, page_size, gum_emit_stub, &ctx);
+
+  g_assert_cmphex (ctx.stub (), ==, 1337);
+  original_plt_header = g_memdup2 (ctx.plt_header, ctx.plt_header_size);
+
+  interceptor_fixture_attach (fixture, 0, ctx.stub, '>', '<');
+  g_assert_cmphex (ctx.stub (), ==, 1337);
+  g_assert_cmpstr (fixture->result->str, ==, "><");
+  g_assert_cmpint (memcmp (ctx.plt_header, original_plt_header,
+      ctx.plt_header_size), ==, 0);
+
+  interceptor_fixture_detach (fixture, 0);
+  g_free (original_plt_header);
+  gum_memory_free (ctx.code, page_size);
+}
+
+static void
+test_attach_to_stub_resolves_to_target (InterceptorFixture * fixture,
+                                        GumStubKind kind)
+{
+  gsize page_size;
+  GumEmitStubContext ctx;
+
+  page_size = gum_query_page_size ();
+  ctx.code = gum_memory_allocate (NULL, page_size, page_size, GUM_PAGE_RW);
+  ctx.kind = kind;
+  ctx.stub = NULL;
+  ctx.target = NULL;
+  ctx.plt_header = NULL;
+  ctx.plt_header_size = 0;
+
+  gum_memory_patch_code (ctx.code, page_size, gum_emit_stub, &ctx);
+
+  g_assert_cmphex (ctx.stub (), ==, 1337);
+
+  interceptor_fixture_attach (fixture, 0, ctx.stub, '>', '<');
+  g_assert_cmphex (ctx.target (), ==, 1337);
+  g_assert_cmpstr (fixture->result->str, ==, "><");
+
+  interceptor_fixture_detach (fixture, 0);
+  gum_memory_free (ctx.code, page_size);
+}
+
+static void
+gum_emit_stub (gpointer mem,
+               gpointer user_data)
+{
+  GumEmitStubContext * ctx = user_data;
+  GumArm64Writer aw;
+  GumAddress slot, slot_page;
+  guint slot_offset;
+  gconstpointer slot_value;
+
+  gum_arm64_writer_init (&aw, mem);
+  aw.pc = GUM_ADDRESS (ctx->code);
+
+  ctx->target = gum_sign_code_pointer (GSIZE_TO_POINTER (aw.pc));
+  gum_arm64_writer_put_ldr_reg_u64 (&aw, ARM64_REG_X0, 1337);
+  gum_arm64_writer_put_nop (&aw);
+  gum_arm64_writer_put_nop (&aw);
+  gum_arm64_writer_put_nop (&aw);
+  gum_arm64_writer_put_ret (&aw);
+  gum_arm64_writer_flush (&aw);
+
+  slot_value = ctx->target;
+  if (ctx->kind == GUM_STUB_UNBOUND_PLT_ENTRY)
+  {
+    ctx->plt_header = GSIZE_TO_POINTER (aw.pc);
+    slot_value = gum_sign_code_pointer (GSIZE_TO_POINTER (aw.pc));
+    gum_arm64_writer_put_instruction (&aw, TEST_STP_X16_X30_SP_PRE_DEC_16);
+    gum_arm64_writer_put_pop_reg_reg (&aw, ARM64_REG_X16, ARM64_REG_LR);
+    gum_arm64_writer_put_b_imm (&aw, GUM_ADDRESS (ctx->code));
+    ctx->plt_header_size = aw.pc - GUM_ADDRESS (ctx->plt_header);
+  }
+
+  if (aw.pc % sizeof (GumAddress) != 0)
+    gum_arm64_writer_put_nop (&aw);
+
+  slot = aw.pc;
+  *((GumAddress *) aw.code) = GUM_ADDRESS (slot_value);
+  gum_arm64_writer_skip (&aw, sizeof (GumAddress));
+  slot_page = slot & ~G_GUINT64_CONSTANT (0xfff);
+  slot_offset = slot & 0xfff;
+
+  ctx->stub = gum_sign_code_pointer (GSIZE_TO_POINTER (aw.pc));
+  switch (ctx->kind)
+  {
+    case GUM_STUB_MACH_O:
+      gum_arm64_writer_put_adrp_reg_address (&aw, ARM64_REG_X16, slot_page);
+      gum_arm64_writer_put_ldr_reg_reg_offset (&aw, ARM64_REG_X16,
+          ARM64_REG_X16, slot_offset);
+      gum_arm64_writer_put_br_reg (&aw, ARM64_REG_X16);
+      break;
+    case GUM_STUB_PLT_ENTRY:
+    case GUM_STUB_UNBOUND_PLT_ENTRY:
+      gum_arm64_writer_put_instruction (&aw, TEST_BTI_C);
+      gum_arm64_writer_put_adrp_reg_address (&aw, ARM64_REG_X16, slot_page);
+      gum_arm64_writer_put_ldr_reg_reg_offset (&aw, ARM64_REG_X17,
+          ARM64_REG_X16, slot_offset);
+      gum_arm64_writer_put_add_reg_reg_imm (&aw, ARM64_REG_X16,
+          ARM64_REG_X16, slot_offset);
+      gum_arm64_writer_put_br_reg (&aw, ARM64_REG_X17);
+      break;
+  }
 
   gum_arm64_writer_clear (&aw);
 }

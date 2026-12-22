@@ -1,8 +1,12 @@
 /*
- * Copyright (C) 2008-2025 Ole André Vadla Ravnås <oleavr@nowsecure.com>
+ * Copyright (C) 2008-2026 Ole André Vadla Ravnås <oleavr@nowsecure.com>
  * Copyright (C) 2008 Christian Berentsen <jc.berentsen@gmail.com>
  * Copyright (C) 2015 Asger Hautop Drewsen <asgerdrewsen@gmail.com>
  * Copyright (C) 2023 Grant Douglas <me@hexplo.it>
+ * Copyright (C) 2025 William Tan <1284324+Ninja3047@users.noreply.github.com>
+ * Copyright (C) 2026 Håvard Sørbø <havard@hsorbo.no>
+ * Copyright (C) 2026 T Shivanesh Kumar <tshivaneshk@users.noreply.github.com>
+ * Copyright (C) 2026 lianping <503407184@qq.com>
  *
  * Licence: wxWindows Library Licence, Version 3.1
  */
@@ -13,6 +17,7 @@
 
 #ifndef HAVE_WINDOWS
 #include <dlfcn.h>
+#include <pthread.h>
 #else
 #include <windows.h>
 #endif
@@ -22,9 +27,30 @@
 #if defined (HAVE_LINUX) && defined (HAVE_SYS_AUXV_H)
 # include <sys/auxv.h>
 #endif
+#if defined (HAVE_LINUX) || defined (HAVE_FREEBSD)
+# include <unistd.h>
+#endif
+#if defined (HAVE_LINUX) || defined (HAVE_FREEBSD)
+# include <link.h>
+#endif
+#ifdef HAVE_LINUX
+# include <sys/prctl.h>
+# include <sys/ptrace.h>
+# include <sys/wait.h>
+#endif
 
 #if defined (HAVE_LINUX)
 # include "gum/gumlinux.h"
+#endif
+
+#ifdef HAVE_WINDOWS
+# define IMPORT_SLOT_TEST_SYMBOL "VirtualAlloc"
+#else
+# define IMPORT_SLOT_TEST_SYMBOL "malloc"
+#endif
+
+#if defined (HAVE_LINUX) && !defined (PR_SET_PTRACER)
+# define PR_SET_PTRACER 0x59616d61
 #endif
 
 #define TESTCASE(NAME) \
@@ -33,17 +59,33 @@
     TESTENTRY_SIMPLE ("Core/Process", test_process, NAME)
 
 TESTLIST_BEGIN (process)
+  TESTENTRY (find_thread_by_id)
+  TESTENTRY (find_thread_by_id_includes_cloaked)
   TESTENTRY (process_threads)
   TESTENTRY (process_threads_exclude_cloaked)
   TESTENTRY (process_threads_should_include_name)
+  TESTENTRY (main_module_is_the_executable)
   TESTENTRY (process_modules)
   TESTENTRY (process_ranges)
   TESTENTRY (process_ranges_exclude_cloaked)
   TESTENTRY (thread_ranges_can_be_enumerated)
+#ifdef HAVE_FRIDA_GLIB
+  TESTENTRY (internal_thread_leaves_no_stack_contents_behind)
+#ifndef HAVE_WINDOWS
+  TESTENTRY (adopted_thread_can_be_finalized)
+#endif
+#endif
+#if defined (HAVE_LINUX) || defined (HAVE_FREEBSD)
+  TESTENTRY (modified_thread_should_keep_result_of_system_call)
+#endif
+#if defined (HAVE_LINUX) || defined (HAVE_FREEBSD)
+  TESTENTRY (thread_holding_loader_lock_can_be_modified)
+#endif
   TESTENTRY (module_can_be_loaded)
   TESTENTRY (module_imports)
   TESTENTRY (module_import_slot_should_contain_correct_value)
   TESTENTRY (module_exports)
+  TESTENTRY (module_exports_with_prefix)
   TESTENTRY (module_symbols)
   TESTENTRY (module_ranges_can_be_enumerated)
   TESTENTRY (module_sections_can_be_enumerated)
@@ -53,24 +95,36 @@ TESTLIST_BEGIN (process)
 #ifndef HAVE_ASAN
   TESTENTRY (module_export_matches_system_lookup)
 #endif
+#if defined (HAVE_LINUX) && defined (__GLIBC__)
+  TESTENTRY (module_exports_exclude_hidden_versions)
+  TESTENTRY (elf_module_soname_is_exposed)
+#endif
 #ifdef HAVE_WINDOWS
   TESTENTRY (get_set_system_error)
   TESTENTRY (get_current_thread_id)
+  TESTENTRY (windows_modules_are_in_load_order)
+  TESTENTRY (windows_module_version_is_exposed)
 #endif
 #ifdef HAVE_DARWIN
   TESTENTRY (darwin_enumerate_modules)
   TESTENTRY (darwin_enumerate_modules_should_include_core_foundation)
   TESTENTRY (darwin_enumerate_ranges)
+  TESTENTRY (darwin_enumerate_ranges_with_many_anonymous_regions)
   TESTENTRY (darwin_module_exports)
   TESTENTRY (darwin_module_exports_should_support_dyld)
   TESTENTRY (darwin_libsystem_exports_should_contain_chkstk)
   TESTENTRY (darwin_module_resolver_should_resolve_chkstk)
+  TESTENTRY (darwin_libsystem_should_resolve_nested_reexports)
+  TESTENTRY (darwin_function_range_starts_at_each_text_symbol)
 #endif
 #if defined (HAVE_WINDOWS) || defined (HAVE_DARWIN)
   TESTENTRY (process_malloc_ranges)
 #endif
 #if defined (HAVE_LINUX) && !defined (HAVE_ANDROID)
   TESTENTRY (linux_process_modules)
+#endif
+#ifdef HAVE_LINUX
+  TESTENTRY (linux_process_threads_include_traced)
 #endif
 #if defined (HAVE_LINUX) && defined (HAVE_SYS_AUXV_H)
   TESTENTRY (linux_get_cpu_from_auxv_null_32bit)
@@ -84,6 +138,13 @@ typedef struct _TestForEachContext TestForEachContext;
 typedef struct _TestThreadContext TestThreadContext;
 typedef struct _TestRangeContext TestRangeContext;
 typedef struct _TestThreadSyncData TestThreadSyncData;
+typedef struct _TestStackLeakProbe TestStackLeakProbe;
+#if defined (HAVE_LINUX) || defined (HAVE_FREEBSD)
+typedef struct _TestBlockedReader TestBlockedReader;
+#endif
+#if defined (HAVE_LINUX) || defined (HAVE_FREEBSD)
+typedef struct _TestLoaderLockHolder TestLoaderLockHolder;
+#endif
 
 struct _TestForEachContext
 {
@@ -114,9 +175,50 @@ struct _TestThreadSyncData
   volatile gboolean * volatile done;
 };
 
+struct _TestStackLeakProbe
+{
+  guint8 marker[64];
+  guint8 * marker_address;
+  gboolean thread_was_cloaked;
+};
+
+#if defined (HAVE_LINUX) || defined (HAVE_FREEBSD)
+struct _TestBlockedReader
+{
+  gint fds[2];
+  volatile GumThreadId thread_id;
+  gssize result;
+};
+#endif
+
+#if defined (HAVE_LINUX) || defined (HAVE_FREEBSD)
+struct _TestLoaderLockHolder
+{
+  volatile GumThreadId thread_id;
+  volatile gint inside;
+  volatile gint modified;
+  volatile gint released;
+};
+#endif
+
 #ifdef HAVE_DARWIN
 
+typedef struct _TestDarwinRangesContext TestDarwinRangesContext;
 typedef struct _ExportSearch ExportSearch;
+typedef struct _TestFunctionRangeCheck TestFunctionRangeCheck;
+
+struct _TestDarwinRangesContext
+{
+  GumMemoryRange range;
+  GumAddress first_file;
+  GumAddress second_file;
+  GumAddress empty_start;
+  gchar * paths[2];
+  guint ranges;
+  guint files;
+  guint lookups;
+  guint empty_lookups;
+};
 
 struct _ExportSearch
 {
@@ -125,26 +227,65 @@ struct _ExportSearch
   GumAddress result;
 };
 
+struct _TestFunctionRangeCheck
+{
+  GumAddress image_base;
+  guint num_functions;
+};
+
 #endif
 
 static gboolean check_thread_enumeration_testable (void);
 
 static gpointer probe_thread (gpointer data);
 static void inspect_thread_ranges (void);
+static gpointer leave_marker_on_stack (gpointer data);
+#ifndef HAVE_WINDOWS
+static gpointer check_thread_is_cloaked (gpointer data);
+static void * adopt_into_glib (void * data);
+#endif
+#if defined (HAVE_LINUX) || defined (HAVE_FREEBSD)
+static gpointer read_one_byte (gpointer data);
+static void complete_read_meanwhile (GumThreadId thread_id,
+    GumCpuContext * cpu_context, gpointer user_data);
+#endif
+#if defined (HAVE_LINUX) || defined (HAVE_FREEBSD)
+static gpointer hold_loader_lock (gpointer data);
+static int wait_inside_loader (struct dl_phdr_info * info, size_t size,
+    void * data);
+static gpointer modify_loader_lock_holder (gpointer data);
+static void note_modification (GumThreadId thread_id,
+    GumCpuContext * cpu_context, gpointer user_data);
+#endif
 
-static gboolean store_import_slot_of_malloc_if_available (
+static gboolean store_import_details_if_test_symbol (
     const GumImportDetails * details, gpointer user_data);
 
 #ifndef HAVE_WINDOWS
 static gboolean store_export_address_if_tricky_module_export (
     const GumExportDetails * details, gpointer user_data);
 #endif
+#if defined (HAVE_LINUX) && defined (__GLIBC__)
+static gboolean check_export_name_is_unique (const GumExportDetails * details,
+    gpointer user_data);
+#endif
 
 #ifdef HAVE_DARWIN
 static gboolean assign_true_if_core_foundation (GumModule * module,
     gpointer user_data);
+static gint open_temp_file_of_size (gsize size, gchar ** path);
+static void map_file_at (guint8 * address, gsize size, gint prot, gint fd,
+    gsize offset);
+static void count_darwin_path_lookup (GumInvocationContext * context,
+    gpointer user_data);
+static gboolean check_darwin_range (const GumRangeDetails * details,
+    gpointer user_data);
+static void check_darwin_file_range (const GumRangeDetails * details,
+    const gchar * path, gsize size);
 static gboolean process_potential_export_search_result (
     const GumExportDetails * details, gpointer user_data);
+static gboolean check_function_range_starts_at_symbol (
+    const GumSymbolDetails * details, gpointer user_data);
 #endif
 
 static GThread * create_sleeping_dummy_thread_sync (const gchar * name,
@@ -158,6 +299,8 @@ G_GNUC_UNUSED static gboolean thread_collect_if_matching_id (
     const GumThreadDetails * details, gpointer user_data);
 static gboolean module_found_cb (GumModule * module, gpointer user_data);
 static gboolean import_found_cb (const GumImportDetails * details,
+    gpointer user_data);
+static gboolean collect_export (const GumExportDetails * details,
     gpointer user_data);
 static gboolean export_found_cb (const GumExportDetails * details,
     gpointer user_data);
@@ -179,6 +322,57 @@ static gboolean section_found_cb (const GumSectionDetails * details,
     gpointer user_data);
 static gboolean dep_found_cb (const GumDependencyDetails * details,
     gpointer user_data);
+
+TESTCASE (find_thread_by_id)
+{
+  volatile gboolean done = FALSE;
+  GThread * thread;
+  GumThreadId thread_id;
+  GumThreadDetails * details;
+
+  if (!check_thread_enumeration_testable ())
+    return;
+
+  thread = create_sleeping_dummy_thread_sync ("find-by-id", &done, &thread_id);
+
+  details = gum_process_find_thread_by_id (thread_id, GUM_THREAD_FLAGS_ALL);
+  g_assert_nonnull (details);
+  g_assert_cmpuint (details->id, ==, thread_id);
+  g_assert_true ((details->flags & GUM_THREAD_FLAGS_CPU_CONTEXT) != 0);
+  gum_thread_details_free (details);
+
+  details = gum_process_find_thread_by_id (G_MAXSIZE, GUM_THREAD_FLAGS_ALL);
+  g_assert_null (details);
+
+  done = TRUE;
+  g_thread_join (thread);
+}
+
+TESTCASE (find_thread_by_id_includes_cloaked)
+{
+  volatile gboolean done = FALSE;
+  GThread * thread;
+  GumThreadId thread_id;
+  GumThreadDetails * details;
+
+  if (!check_thread_enumeration_testable ())
+    return;
+
+  thread = create_sleeping_dummy_thread_sync ("find-cloaked", &done,
+      &thread_id);
+
+  gum_cloak_add_thread (thread_id);
+
+  details = gum_process_find_thread_by_id (thread_id, GUM_THREAD_FLAGS_ALL);
+  g_assert_nonnull (details);
+  g_assert_cmpuint (details->id, ==, thread_id);
+  gum_thread_details_free (details);
+
+  gum_cloak_remove_thread (thread_id);
+
+  done = TRUE;
+  g_thread_join (thread);
+}
 
 TESTCASE (process_threads)
 {
@@ -262,6 +456,95 @@ TESTCASE (process_threads_should_include_name)
 #endif
 }
 
+#ifdef HAVE_LINUX
+
+TESTCASE (linux_process_threads_include_traced)
+{
+  volatile gboolean done = FALSE;
+  GThread * thread;
+  GumThreadId thread_id;
+  int to_tracer[2], from_tracer[2];
+  pid_t tracer;
+  int tracer_status;
+  gchar ack;
+  TestThreadContext ctx;
+  GumThreadDetails * details;
+
+  if (!check_thread_enumeration_testable ())
+    return;
+
+  thread = create_sleeping_dummy_thread_sync ("traced", &done, &thread_id);
+
+  g_assert_cmpint (pipe (to_tracer), ==, 0);
+  g_assert_cmpint (pipe (from_tracer), ==, 0);
+
+  tracer = fork ();
+  g_assert_cmpint (tracer, >=, 0);
+
+  if (tracer == 0)
+  {
+    pid_t tid = thread_id;
+    gboolean attached;
+    int status;
+
+    close (to_tracer[1]);
+    close (from_tracer[0]);
+
+    if (read (to_tracer[0], &ack, 1) != 1)
+      _exit (1);
+
+    attached = ptrace (PTRACE_ATTACH, tid, NULL, NULL) == 0 &&
+        waitpid (tid, &status, __WALL) == tid;
+
+    ack = attached ? 'y' : 'n';
+    if (write (from_tracer[1], &ack, 1) != 1)
+      _exit (1);
+
+    if (attached && read (to_tracer[0], &ack, 1) == 0)
+      ptrace (PTRACE_DETACH, tid, NULL, NULL);
+
+    _exit (0);
+  }
+
+  close (to_tracer[0]);
+  close (from_tracer[1]);
+
+  prctl (PR_SET_PTRACER, tracer);
+
+  ack = 'g';
+  g_assert_cmpint (write (to_tracer[1], &ack, 1), ==, 1);
+  g_assert_cmpint (read (from_tracer[0], &ack, 1), ==, 1);
+
+  if (ack == 'y')
+  {
+    ctx.needle = thread_id;
+    ctx.found = FALSE;
+    gum_process_enumerate_threads (thread_check_cb, &ctx, GUM_THREAD_FLAGS_ALL);
+    g_assert_true (ctx.found);
+
+    details = gum_process_find_thread_by_id (thread_id, GUM_THREAD_FLAGS_ALL);
+    g_assert_nonnull (details);
+    g_assert_true ((details->flags & GUM_THREAD_FLAGS_CPU_CONTEXT) == 0);
+    g_assert_cmpuint (details->state, ==, GUM_THREAD_STOPPED);
+    gum_thread_details_free (details);
+  }
+  else
+  {
+    g_print ("<skipping, unable to ptrace() the thread> ");
+  }
+
+  close (to_tracer[1]);
+  close (from_tracer[0]);
+  g_assert_cmpint (waitpid (tracer, &tracer_status, 0), ==, tracer);
+  g_assert_true (WIFEXITED (tracer_status));
+  g_assert_cmpint (WEXITSTATUS (tracer_status), ==, 0);
+
+  done = TRUE;
+  g_thread_join (thread);
+}
+
+#endif
+
 static gboolean
 check_thread_enumeration_testable (void)
 {
@@ -288,6 +571,16 @@ check_thread_enumeration_testable (void)
   }
 
   return TRUE;
+}
+
+TESTCASE (main_module_is_the_executable)
+{
+  GumModule * module;
+
+  module = gum_process_get_main_module ();
+
+  g_assert_true (g_str_has_prefix (gum_module_get_name (module),
+      "gum-tests"));
 }
 
 TESTCASE (process_modules)
@@ -627,6 +920,237 @@ inspect_thread_ranges (void)
   }
 }
 
+#ifdef HAVE_FRIDA_GLIB
+
+TESTCASE (internal_thread_leaves_no_stack_contents_behind)
+{
+  TestStackLeakProbe probe;
+  guint i;
+  guint8 * contents;
+  gsize n_bytes_read;
+
+  for (i = 0; i != sizeof (probe.marker); i++)
+    probe.marker[i] = 0xa5 ^ i;
+  probe.marker_address = NULL;
+
+  g_thread_join (g_thread_new ("leaky-thread", leave_marker_on_stack, &probe));
+
+  if (!probe.thread_was_cloaked)
+  {
+    g_print ("<skipping, thread callbacks not installed> ");
+    return;
+  }
+
+  contents = gum_memory_read (probe.marker_address, sizeof (probe.marker),
+      &n_bytes_read);
+  if (contents == NULL)
+  {
+    g_print ("<skipping, stack unmapped on exit> ");
+    return;
+  }
+
+  g_assert_cmpint (memcmp (contents, probe.marker, sizeof (probe.marker)),
+      !=, 0);
+
+  g_free (contents);
+}
+
+#endif
+
+static gpointer
+leave_marker_on_stack (gpointer data)
+{
+  TestStackLeakProbe * probe = data;
+  guint8 scratch[64 * 1024];
+
+  probe->thread_was_cloaked =
+      gum_cloak_has_thread (gum_process_get_current_thread_id ());
+
+  memcpy (scratch, probe->marker, sizeof (probe->marker));
+  g_atomic_pointer_set (&probe->marker_address, scratch);
+
+  return NULL;
+}
+
+#if defined (HAVE_FRIDA_GLIB) && !defined (HAVE_WINDOWS)
+
+TESTCASE (adopted_thread_can_be_finalized)
+{
+  gboolean callbacks_installed = FALSE;
+  pthread_t thread;
+  gboolean adopted = FALSE;
+
+  g_thread_join (g_thread_new ("probe", check_thread_is_cloaked,
+      &callbacks_installed));
+  if (!callbacks_installed)
+  {
+    g_print ("<skipping, thread callbacks not installed> ");
+    return;
+  }
+
+  g_assert_cmpint (pthread_create (&thread, NULL, adopt_into_glib, &adopted),
+      ==, 0);
+  g_assert_cmpint (pthread_join (thread, NULL), ==, 0);
+
+  g_assert_true (adopted);
+}
+
+static gpointer
+check_thread_is_cloaked (gpointer data)
+{
+  gboolean * cloaked = data;
+
+  *cloaked = gum_cloak_has_thread (gum_process_get_current_thread_id ());
+
+  return NULL;
+}
+
+static void *
+adopt_into_glib (void * data)
+{
+  gboolean * adopted = data;
+
+  *adopted = g_thread_self () != NULL;
+
+  return NULL;
+}
+
+#endif
+
+#if defined (HAVE_LINUX) || defined (HAVE_FREEBSD)
+
+TESTCASE (modified_thread_should_keep_result_of_system_call)
+{
+  TestBlockedReader reader;
+  GThread * thread;
+
+  g_assert_cmpint (pipe (reader.fds), ==, 0);
+  reader.thread_id = 0;
+  reader.result = -1;
+
+  thread = g_thread_new ("process-test-reader", read_one_byte, &reader);
+  while (reader.thread_id == 0)
+    g_thread_yield ();
+  test_util_await_thread_parked (reader.thread_id);
+
+  g_assert_true (gum_process_modify_thread (reader.thread_id,
+      complete_read_meanwhile, &reader, GUM_MODIFY_THREAD_FLAGS_NONE));
+
+  g_thread_join (thread);
+  g_assert_cmpint (reader.result, ==, 1);
+
+  close (reader.fds[0]);
+  close (reader.fds[1]);
+}
+
+static gpointer
+read_one_byte (gpointer data)
+{
+  TestBlockedReader * reader = data;
+  guint8 byte;
+
+  reader->thread_id = gum_process_get_current_thread_id ();
+  reader->result = read (reader->fds[0], &byte, sizeof (byte));
+
+  return NULL;
+}
+
+static void
+complete_read_meanwhile (GumThreadId thread_id,
+                         GumCpuContext * cpu_context,
+                         gpointer user_data)
+{
+  TestBlockedReader * reader = user_data;
+
+  g_assert_cmpint (write (reader->fds[1], "x", 1), ==, 1);
+  g_usleep (G_USEC_PER_SEC / 10);
+}
+
+#endif
+
+#if defined (HAVE_LINUX) || defined (HAVE_FREEBSD)
+
+#define LOADER_LOCK_DEADLINE_SECONDS 10
+
+TESTCASE (thread_holding_loader_lock_can_be_modified)
+{
+  TestLoaderLockHolder holder = { 0, };
+  GThread * holder_thread, * modifier_thread;
+  gint64 deadline;
+  gboolean modified_while_held;
+
+  holder_thread = g_thread_new ("process-test-loader-lock", hold_loader_lock,
+      &holder);
+  while (!g_atomic_int_get (&holder.inside))
+    g_thread_yield ();
+
+  modifier_thread = g_thread_new ("process-test-modifier",
+      modify_loader_lock_holder, &holder);
+
+  deadline = g_get_monotonic_time () +
+      LOADER_LOCK_DEADLINE_SECONDS * G_USEC_PER_SEC;
+  while (!g_atomic_int_get (&holder.modified) &&
+      g_get_monotonic_time () < deadline)
+  {
+    g_usleep (G_USEC_PER_SEC / 100);
+  }
+  modified_while_held = g_atomic_int_get (&holder.modified);
+
+  g_atomic_int_set (&holder.released, TRUE);
+  g_thread_join (modifier_thread);
+  g_thread_join (holder_thread);
+
+  g_assert_true (modified_while_held);
+}
+
+static gpointer
+hold_loader_lock (gpointer data)
+{
+  TestLoaderLockHolder * holder = data;
+
+  holder->thread_id = gum_process_get_current_thread_id ();
+  dl_iterate_phdr (wait_inside_loader, holder);
+
+  return NULL;
+}
+
+static int
+wait_inside_loader (struct dl_phdr_info * info,
+                    size_t size,
+                    void * data)
+{
+  TestLoaderLockHolder * holder = data;
+
+  g_atomic_int_set (&holder->inside, TRUE);
+  while (!g_atomic_int_get (&holder->released))
+    g_usleep (G_USEC_PER_SEC / 1000);
+
+  return 1;
+}
+
+static gpointer
+modify_loader_lock_holder (gpointer data)
+{
+  TestLoaderLockHolder * holder = data;
+
+  g_assert_true (gum_process_modify_thread (holder->thread_id,
+      note_modification, holder, GUM_MODIFY_THREAD_FLAGS_NONE));
+
+  return NULL;
+}
+
+static void
+note_modification (GumThreadId thread_id,
+                   GumCpuContext * cpu_context,
+                   gpointer user_data)
+{
+  TestLoaderLockHolder * holder = user_data;
+
+  g_atomic_int_set (&holder->modified, TRUE);
+}
+
+#endif
+
 #if defined (HAVE_WINDOWS) || defined (HAVE_DARWIN)
 
 #define TEST_STACK_BUFFER_SIZE 50
@@ -734,43 +1258,57 @@ TESTCASE (module_imports)
 TESTCASE (module_import_slot_should_contain_correct_value)
 {
   GumModule * module;
+  GumImportDetails import;
+  gboolean unsupported_on_this_os;
   gpointer * slot;
   gsize actual_value, expected_value;
-  gboolean unsupported_on_this_os;
+  GumModule * provider;
 
   module = gum_process_find_module_by_name (GUM_TESTS_MODULE_NAME);
   g_assert_nonnull (module);
 
-  slot = NULL;
-  gum_module_enumerate_imports (module,
-      store_import_slot_of_malloc_if_available, &slot);
+  import.slot = 0;
+  gum_module_enumerate_imports (module, store_import_details_if_test_symbol,
+      &import);
 
   g_clear_object (&module);
 
-  unsupported_on_this_os = slot == NULL;
+  unsupported_on_this_os = import.slot == 0;
   if (unsupported_on_this_os)
   {
     g_print ("<skipping, not yet supported on this OS> ");
     return;
   }
 
+  slot = GSIZE_TO_POINTER (import.slot);
   actual_value = gum_strip_code_address (GPOINTER_TO_SIZE (*slot));
+
+#ifdef HAVE_WINDOWS
+  provider = gum_process_find_module_by_name ("kernel32.dll");
+#else
+  provider = g_object_ref (gum_process_get_libc_module ());
+#endif
   expected_value = gum_strip_code_address (gum_module_find_export_by_name (
-        gum_process_get_libc_module (), "malloc"));
+        provider, IMPORT_SLOT_TEST_SYMBOL));
+  g_object_unref (provider);
 
   g_assert_cmphex (actual_value, ==, expected_value);
+#if defined (HAVE_WINDOWS) || defined (HAVE_DARWIN)
+  g_assert_cmphex (gum_strip_code_address (import.address), ==,
+      expected_value);
+#endif
 }
 
 static gboolean
-store_import_slot_of_malloc_if_available (const GumImportDetails * details,
-                                          gpointer user_data)
+store_import_details_if_test_symbol (const GumImportDetails * details,
+                                     gpointer user_data)
 {
-  gpointer ** result = user_data;
+  GumImportDetails * import = user_data;
 
-  if (strcmp (details->name, "malloc") != 0)
+  if (strcmp (details->name, IMPORT_SLOT_TEST_SYMBOL) != 0)
     return TRUE;
 
-  *result = GSIZE_TO_POINTER (details->slot);
+  *import = *details;
   return FALSE;
 }
 
@@ -792,6 +1330,53 @@ TESTCASE (module_exports)
   gum_module_enumerate_exports (module, export_found_cb, &ctx);
   g_assert_cmpuint (ctx.number_of_calls, ==, 1);
 
+  g_object_unref (module);
+}
+
+TESTCASE (module_exports_with_prefix)
+{
+  GumModule * module;
+  GHashTable * all, * with_prefix;
+  GHashTableIter iter;
+  const gchar * name;
+  GumAddress * address;
+  gchar * prefix;
+  guint expected = 0;
+
+  module = gum_process_find_module_by_name (SYSTEM_MODULE_NAME);
+  g_assert_nonnull (module);
+
+  all = g_hash_table_new_full (g_str_hash, g_str_equal, g_free, g_free);
+  gum_module_enumerate_exports (module, collect_export, all);
+  g_assert_cmpuint (g_hash_table_size (all), >, 1);
+
+  g_hash_table_iter_init (&iter, all);
+  g_hash_table_iter_next (&iter, (gpointer *) &name, NULL);
+  prefix = g_strndup (name, 2);
+
+  with_prefix = g_hash_table_new_full (g_str_hash, g_str_equal, g_free, g_free);
+  gum_module_enumerate_exports_with_prefix (module, prefix, collect_export,
+      with_prefix);
+
+  g_hash_table_iter_init (&iter, all);
+  while (g_hash_table_iter_next (&iter, (gpointer *) &name,
+      (gpointer *) &address))
+  {
+    GumAddress * found;
+
+    if (!g_str_has_prefix (name, prefix))
+      continue;
+    expected++;
+
+    found = g_hash_table_lookup (with_prefix, name);
+    g_assert_nonnull (found);
+    g_assert_cmphex (*found, ==, *address);
+  }
+  g_assert_cmpuint (g_hash_table_size (with_prefix), ==, expected);
+
+  g_hash_table_unref (with_prefix);
+  g_free (prefix);
+  g_hash_table_unref (all);
   g_object_unref (module);
 }
 
@@ -905,6 +1490,11 @@ TESTCASE (module_export_can_be_found)
   g_assert_true (gum_module_find_export_by_name (module,
       SYSTEM_MODULE_EXPORT) != 0);
 
+#if defined (HAVE_WINDOWS) && GLIB_SIZEOF_VOID_P == 8
+  g_assert_true (gum_module_find_export_by_name (module,
+      "KiUserInvertedFunctionTable") != 0);
+#endif
+
   g_object_unref (module);
 }
 
@@ -957,7 +1547,52 @@ store_export_address_if_tricky_module_export (const GumExportDetails * details,
 
 #endif
 
+#if defined (HAVE_LINUX) && defined (__GLIBC__)
+
+TESTCASE (module_exports_exclude_hidden_versions)
+{
+  GumModule * libc;
+  GHashTable * names;
+
+  libc = gum_process_get_libc_module ();
+  names = g_hash_table_new (g_str_hash, g_str_equal);
+
+  gum_module_enumerate_exports (libc, check_export_name_is_unique, names);
+  g_assert_cmpuint (g_hash_table_size (names), >, 0);
+
+  g_hash_table_unref (names);
+}
+
+TESTCASE (elf_module_soname_is_exposed)
+{
+  GumElfModule * libc;
+
+  libc = gum_elf_module_new_from_file (
+      gum_module_get_path (gum_process_get_libc_module ()), NULL);
+  g_assert_nonnull (libc);
+
+  g_assert_cmpstr (gum_elf_module_get_soname (libc), ==, "libc.so.6");
+
+  g_object_unref (libc);
+}
+
+static gboolean
+check_export_name_is_unique (const GumExportDetails * details,
+                             gpointer user_data)
+{
+  GHashTable * names = user_data;
+
+  g_assert_true (g_hash_table_add (names, (gpointer) details->name));
+
+  return TRUE;
+}
+
+#endif
+
 #ifdef HAVE_WINDOWS
+
+static gboolean store_lowercase_module_name (GumModule * module,
+    gpointer user_data);
 
 TESTCASE (get_current_thread_id)
 {
@@ -973,12 +1608,61 @@ TESTCASE (get_set_system_error)
   g_assert_cmpint (gum_thread_get_system_error (), ==, (gint) 0x89ABCDEF);
 }
 
+TESTCASE (windows_modules_are_in_load_order)
+{
+  GPtrArray * names;
+  guint ntdll_index, kernel32_index;
+
+  names = g_ptr_array_new_with_free_func (g_free);
+  gum_process_enumerate_modules (store_lowercase_module_name, names);
+
+  g_assert_true (g_str_has_prefix (g_ptr_array_index (names, 0),
+      "gum-tests"));
+  g_assert_true (g_ptr_array_find_with_equal_func (names, "ntdll.dll",
+      g_str_equal, &ntdll_index));
+  g_assert_true (g_ptr_array_find_with_equal_func (names, "kernel32.dll",
+      g_str_equal, &kernel32_index));
+  g_assert_cmpuint (ntdll_index, <, kernel32_index);
+
+  g_ptr_array_unref (names);
+}
+
+static gboolean
+store_lowercase_module_name (GumModule * module,
+                             gpointer user_data)
+{
+  GPtrArray * names = user_data;
+
+  g_ptr_array_add (names, g_ascii_strdown (gum_module_get_name (module), -1));
+
+  return TRUE;
+}
+
+TESTCASE (windows_module_version_is_exposed)
+{
+  GumModule * module;
+  guint major, minor, build, revision;
+  gchar trailer;
+
+  module = gum_process_find_module_by_name (SYSTEM_MODULE_NAME);
+
+  g_assert_cmpint (sscanf (gum_module_get_version (module), "%u.%u.%u.%u%c",
+      &major, &minor, &build, &revision, &trailer), ==, 4);
+  g_assert_cmpuint (major, >=, 6);
+
+  g_object_unref (module);
+}
+
 #endif
 
 #ifdef HAVE_DARWIN
 
+#include "gum/backend-darwin/gumdarwin-priv.h"
 #include "gum/gumdarwin.h"
+
+#include <unistd.h>
 #include <mach/mach.h>
+#include <sys/mman.h>
 
 static mach_port_t
 gum_test_get_target_task (void)
@@ -1042,6 +1726,78 @@ TESTCASE (darwin_enumerate_ranges)
   ctx.value_to_return = FALSE;
   gum_darwin_enumerate_ranges (task, GUM_PAGE_RX, range_found_cb, &ctx);
   g_assert_cmpuint (ctx.number_of_calls, ==, 1);
+}
+
+TESTCASE (darwin_enumerate_ranges_with_many_anonymous_regions)
+{
+  const gsize page_size = vm_kernel_page_size;
+  const guint page_count = 1024;
+  const gsize size = page_count * page_size;
+  guint8 * allocation, * first_file, * second_file;
+  TestDarwinRangesContext ctx = { 0, };
+  guint i;
+  gint fd;
+  GumInterceptor * interceptor;
+  GumInvocationListener * listener;
+
+  allocation = mmap (NULL, size, PROT_READ | PROT_WRITE,
+      MAP_PRIVATE | MAP_ANON | MAP_NORESERVE, -1, 0);
+  g_assert_true (allocation != MAP_FAILED);
+  first_file = allocation + size / 2 - 2 * page_size;
+  second_file = allocation + size - 3 * page_size;
+
+  ctx.range.base_address = GUM_ADDRESS (allocation);
+  ctx.range.size = size;
+  ctx.first_file = GUM_ADDRESS (first_file);
+  ctx.second_file = GUM_ADDRESS (second_file);
+  ctx.empty_start = GUM_ADDRESS (allocation + size / 2);
+
+  for (i = page_count / 2; i != page_count; i += 2)
+  {
+    g_assert_cmpint (mprotect (allocation + i * page_size, page_size,
+        PROT_READ), ==, 0);
+  }
+
+  for (i = 0; i != page_count / 2 - 2; i += 2)
+  {
+    allocation[i * page_size] = 0x42;
+    g_assert_cmpint (mprotect (allocation + i * page_size, page_size,
+        PROT_READ), ==, 0);
+  }
+
+  fd = open_temp_file_of_size (3 * page_size, &ctx.paths[0]);
+  map_file_at (first_file, page_size, PROT_READ | PROT_WRITE, fd, page_size);
+  map_file_at (first_file + page_size, page_size, PROT_READ, fd, page_size);
+  close (fd);
+
+  fd = open_temp_file_of_size (3 * page_size, &ctx.paths[1]);
+  map_file_at (second_file, 3 * page_size, PROT_READ, fd, page_size);
+  close (fd);
+
+  interceptor = gum_interceptor_obtain ();
+  listener = gum_make_call_listener (count_darwin_path_lookup, NULL, &ctx,
+      NULL);
+  g_assert_cmpint (gum_interceptor_attach (interceptor,
+      dlsym (RTLD_DEFAULT, "__proc_info"), listener, NULL), ==, GUM_ATTACH_OK);
+
+  gum_darwin_enumerate_ranges (mach_task_self (), GUM_PAGE_NO_ACCESS,
+      check_darwin_range, &ctx);
+
+  gum_interceptor_detach (interceptor, listener);
+  g_object_unref (listener);
+  g_object_unref (interceptor);
+
+  g_assert_cmpint (munmap (allocation, size), ==, 0);
+  for (i = 0; i != G_N_ELEMENTS (ctx.paths); i++)
+  {
+    unlink (ctx.paths[i]);
+    g_free (ctx.paths[i]);
+  }
+
+  g_assert_cmpuint (ctx.ranges, >, 256);
+  g_assert_cmpuint (ctx.files, ==, 3);
+  g_assert_cmpuint (ctx.empty_lookups, ==, 0);
+  g_assert_cmpuint (ctx.lookups, <=, 6);
 }
 
 TESTCASE (darwin_module_exports)
@@ -1133,7 +1889,7 @@ TESTCASE (darwin_module_resolver_should_resolve_chkstk)
 {
   mach_port_t task;
   GumDarwinModuleResolver * resolver;
-  GumDarwinModule * libsystem;
+  GumMachoModule * libsystem;
   GumExportDetails chkstk;
 
   task = gum_test_get_target_task ();
@@ -1141,7 +1897,7 @@ TESTCASE (darwin_module_resolver_should_resolve_chkstk)
   resolver = gum_darwin_module_resolver_new (task, NULL);
   g_assert_nonnull (resolver);
 
-  libsystem = gum_darwin_module_resolver_find_module_by_name (resolver,
+  libsystem = gum_darwin_module_resolver_find_macho_module_by_name (resolver,
       "/usr/lib/libSystem.B.dylib");
   g_assert_nonnull (libsystem);
 
@@ -1150,6 +1906,43 @@ TESTCASE (darwin_module_resolver_should_resolve_chkstk)
 
   g_object_unref (libsystem);
   g_object_unref (resolver);
+}
+
+TESTCASE (darwin_libsystem_should_resolve_nested_reexports)
+{
+  const gchar * names[] = {
+    "pthread_exit",
+    "pthread_from_mach_thread_np",
+    "pthread_setname_np",
+    "_exit",
+  };
+  GumModule * libsystem;
+  guint i;
+
+  libsystem = gum_process_get_libc_module ();
+
+  for (i = 0; i != G_N_ELEMENTS (names); i++)
+  {
+    g_assert_cmphex (gum_module_find_export_by_name (libsystem, names[i]), !=,
+        0);
+  }
+}
+
+TESTCASE (darwin_function_range_starts_at_each_text_symbol)
+{
+  GumModule * module;
+  TestFunctionRangeCheck check;
+
+  module = gum_process_find_module_by_name (GUM_TESTS_MODULE_NAME);
+  g_assert_nonnull (module);
+
+  check.image_base = gum_module_get_range (module)->base_address;
+  check.num_functions = 0;
+  gum_module_enumerate_symbols (module, check_function_range_starts_at_symbol,
+      &check);
+  g_assert_cmpuint (check.num_functions, >, 1);
+
+  g_object_unref (module);
 }
 
 static gboolean
@@ -1167,6 +1960,101 @@ assign_true_if_core_foundation (GumModule * module,
   return TRUE;
 }
 
+static gint
+open_temp_file_of_size (gsize size,
+                        gchar ** path)
+{
+  gint fd;
+
+  fd = g_file_open_tmp ("gum-ranges-XXXXXX", path, NULL);
+  g_assert_cmpint (fd, !=, -1);
+  g_assert_cmpint (ftruncate (fd, size), ==, 0);
+
+  return fd;
+}
+
+static void
+map_file_at (guint8 * address,
+             gsize size,
+             gint prot,
+             gint fd,
+             gsize offset)
+{
+  g_assert_true (mmap (address, size, prot, MAP_PRIVATE | MAP_FIXED, fd,
+      offset) == address);
+}
+
+static void
+count_darwin_path_lookup (GumInvocationContext * context,
+                          gpointer user_data)
+{
+  TestDarwinRangesContext * ctx = user_data;
+  gint flavor;
+  GumAddress address;
+
+  flavor = GPOINTER_TO_INT (gum_invocation_context_get_nth_argument (context,
+      2));
+  if (flavor != PROC_PIDREGIONPATHINFO && flavor != PROC_PIDREGIONPATHINFO2)
+    return;
+
+  address = GUM_ADDRESS (gum_invocation_context_get_nth_argument (context, 3));
+
+  if (GUM_MEMORY_RANGE_INCLUDES (&ctx->range, address))
+    ctx->lookups++;
+
+  if (address >= ctx->empty_start && address < ctx->second_file)
+    ctx->empty_lookups++;
+}
+
+static gboolean
+check_darwin_range (const GumRangeDetails * details,
+                    gpointer user_data)
+{
+  TestDarwinRangesContext * ctx = user_data;
+  const gsize page_size = vm_kernel_page_size;
+  GumAddress address = details->range->base_address;
+
+  if (!GUM_MEMORY_RANGE_INCLUDES (&ctx->range, address))
+    return TRUE;
+
+  ctx->ranges++;
+
+  if (address == ctx->first_file || address == ctx->first_file + page_size)
+  {
+    check_darwin_file_range (details, ctx->paths[0], page_size);
+    ctx->files++;
+  }
+  else if (address == ctx->second_file)
+  {
+    check_darwin_file_range (details, ctx->paths[1], 2 * page_size);
+    ctx->files++;
+  }
+  else
+  {
+    g_assert_null (details->file);
+    g_assert_cmpuint (details->range->size, ==, page_size);
+  }
+
+  return TRUE;
+}
+
+static void
+check_darwin_file_range (const GumRangeDetails * details,
+                         const gchar * path,
+                         gsize size)
+{
+  const gsize page_size = vm_kernel_page_size;
+  gchar * name;
+
+  g_assert_nonnull (details->file);
+  name = g_path_get_basename (path);
+  g_assert_true (g_str_has_suffix (details->file->path, name));
+  g_free (name);
+  g_assert_cmpuint (details->file->offset, ==, page_size);
+  g_assert_cmpuint (details->file->size, ==, 3 * page_size);
+  g_assert_cmpuint (details->range->size, ==, size);
+}
+
 static gboolean
 process_potential_export_search_result (const GumExportDetails * details,
                                         gpointer user_data)
@@ -1179,6 +2067,29 @@ process_potential_export_search_result (const GumExportDetails * details,
     search->result = details->address;
     return FALSE;
   }
+
+  return TRUE;
+}
+
+static gboolean
+check_function_range_starts_at_symbol (const GumSymbolDetails * details,
+                                       gpointer user_data)
+{
+  TestFunctionRangeCheck * check = user_data;
+  gboolean is_text_symbol;
+  GumMemoryRange range;
+
+  is_text_symbol = details->type == GUM_SYMBOL_SECTION &&
+      g_str_has_suffix (details->section->id, ".__TEXT.__text") &&
+      details->address != check->image_base;
+  if (!is_text_symbol)
+    return TRUE;
+
+  g_assert_true (gum_process_find_function_range (
+      GSIZE_TO_POINTER (details->address), &range));
+  g_assert_cmphex (range.base_address, ==, details->address);
+
+  check->num_functions++;
 
   return TRUE;
 }
@@ -1303,6 +2214,18 @@ import_found_cb (const GumImportDetails * details,
 }
 
 static gboolean
+collect_export (const GumExportDetails * details,
+                gpointer user_data)
+{
+  GHashTable * exports = user_data;
+
+  g_hash_table_insert (exports, g_strdup (details->name),
+      g_memdup2 (&details->address, sizeof (GumAddress)));
+
+  return TRUE;
+}
+
+static gboolean
 export_found_cb (const GumExportDetails * details,
                  gpointer user_data)
 {
@@ -1310,7 +2233,12 @@ export_found_cb (const GumExportDetails * details,
 
   ctx->number_of_calls++;
 
-#ifdef HAVE_DARWIN
+#if defined (HAVE_WINDOWS)
+  if (strcmp (details->name, "NtClose") == 0)
+    g_assert_cmpint (details->type, ==, GUM_EXPORT_FUNCTION);
+  else if (strcmp (details->name, "KiUserInvertedFunctionTable") == 0)
+    g_assert_cmpint (details->type, ==, GUM_EXPORT_VARIABLE);
+#elif defined (HAVE_DARWIN)
   if (strcmp (details->name, "malloc") == 0)
     g_assert_cmpint (details->type, ==, GUM_EXPORT_FUNCTION);
   else if (g_str_has_prefix (details->name, "OBJC_CLASS_"))

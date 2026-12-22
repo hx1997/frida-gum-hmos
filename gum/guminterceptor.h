@@ -1,5 +1,5 @@
 /*
- * Copyright (C) 2008-2025 Ole André Vadla Ravnås <oleavr@nowsecure.com>
+ * Copyright (C) 2008-2026 Ole André Vadla Ravnås <oleavr@nowsecure.com>
  * Copyright (C) 2008 Christian Berentsen <jc.berentsen@gmail.com>
  * Copyright (C) 2024 Francesco Tamagni <mrmacete@protonmail.ch>
  *
@@ -24,50 +24,108 @@ typedef GArray GumInvocationStack;
 typedef guint GumInvocationState;
 typedef void (* GumInterceptorLockedFunc) (gpointer user_data);
 
-typedef enum
+typedef enum {
+  GUM_INTERCEPTOR_SCENARIO_DEFAULT,
+  GUM_INTERCEPTOR_SCENARIO_ONLINE,
+  GUM_INTERCEPTOR_SCENARIO_OFFLINE,
+} GumInterceptorScenario;
+
+typedef enum {
+  GUM_INVOCATION_IGNORABLE,
+  GUM_INVOCATION_UNIGNORABLE,
+} GumInvocationIgnorability;
+
+typedef enum _GumRedirectWriteResult {
+  GUM_REDIRECT_WRITTEN,
+  GUM_REDIRECT_DECLINED,
+} GumRedirectWriteResult;
+
+typedef struct _GumInterceptorOptions GumInterceptorOptions;
+typedef struct _GumAttachOptions GumAttachOptions;
+typedef struct _GumReplaceOptions GumReplaceOptions;
+typedef struct _GumRedirectWriteDetails GumRedirectWriteDetails;
+
+typedef GumRedirectWriteResult (* GumWriteRedirectFunc) (
+    const GumRedirectWriteDetails * details, gpointer user_data);
+
+struct _GumInterceptorOptions
 {
-  GUM_ATTACH_FLAGS_NONE        = 0,
-  GUM_ATTACH_FLAGS_UNIGNORABLE = (1 << 0),
-} GumAttachFlags;
+  gint scratch_register;
+  GumInterceptorScenario scenario;
+  GumRelocationPolicy relocation_policy;
+  GumWriteRedirectFunc write_redirect;
+  gpointer write_redirect_data;
+  guint redirect_space_hint;
+};
+
+struct _GumAttachOptions
+{
+  GumInterceptorOptions instrumentation;
+  gpointer listener_function_data;
+  GumInvocationIgnorability ignorability;
+};
+
+struct _GumReplaceOptions
+{
+  GumInterceptorOptions instrumentation;
+  gpointer replacement_data;
+};
+
+struct _GumRedirectWriteDetails
+{
+  gpointer writer;
+  gpointer target;
+  gint scratch_register;
+  guint capacity;
+};
 
 typedef enum
 {
-  GUM_ATTACH_OK               =  0,
-  GUM_ATTACH_WRONG_SIGNATURE  = -1,
-  GUM_ATTACH_ALREADY_ATTACHED = -2,
-  GUM_ATTACH_POLICY_VIOLATION = -3,
-  GUM_ATTACH_WRONG_TYPE       = -4,
+  GUM_ATTACH_OK                  =  0,
+  GUM_ATTACH_INVALID_INSTRUCTION = -1,
+  GUM_ATTACH_WRONG_SIGNATURE     = -2,
+  GUM_ATTACH_ALREADY_ATTACHED    = -3,
+  GUM_ATTACH_POLICY_VIOLATION    = -4,
+  GUM_ATTACH_WRONG_TYPE          = -5,
 } GumAttachReturn;
 
 typedef enum
 {
-  GUM_REPLACE_OK               =  0,
-  GUM_REPLACE_WRONG_SIGNATURE  = -1,
-  GUM_REPLACE_ALREADY_REPLACED = -2,
-  GUM_REPLACE_POLICY_VIOLATION = -3,
-  GUM_REPLACE_WRONG_TYPE       = -4,
+  GUM_REPLACE_OK                  =  0,
+  GUM_REPLACE_INVALID_INSTRUCTION = -1,
+  GUM_REPLACE_WRONG_SIGNATURE     = -2,
+  GUM_REPLACE_ALREADY_REPLACED    = -3,
+  GUM_REPLACE_POLICY_VIOLATION    = -4,
+  GUM_REPLACE_WRONG_TYPE          = -5,
 } GumReplaceReturn;
 
 GUM_API GumInterceptor * gum_interceptor_obtain (void);
 
+GUM_API void gum_interceptor_set_default_options (GumInterceptor * self,
+    const GumInterceptorOptions * options);
+
 GUM_API GumAttachReturn gum_interceptor_attach (GumInterceptor * self,
-    gpointer function_address, GumInvocationListener * listener,
-    gpointer listener_function_data, GumAttachFlags flags);
+    gpointer target, GumInvocationListener * listener,
+    const GumAttachOptions * options);
 GUM_API void gum_interceptor_detach (GumInterceptor * self,
     GumInvocationListener * listener);
 
 GUM_API GumReplaceReturn gum_interceptor_replace (GumInterceptor * self,
     gpointer function_address, gpointer replacement_function,
-    gpointer replacement_data, gpointer * original_function);
+    gpointer * original_function, const GumReplaceOptions * options);
 GumReplaceReturn gum_interceptor_replace_fast (GumInterceptor * self,
     gpointer function_address, gpointer replacement_function,
-    gpointer * original_function);
+    gpointer * original_function, const GumInterceptorOptions * options);
 GUM_API void gum_interceptor_revert (GumInterceptor * self,
-    gpointer function_address);
+    gpointer target);
 
 GUM_API void gum_interceptor_begin_transaction (GumInterceptor * self);
 GUM_API void gum_interceptor_end_transaction (GumInterceptor * self);
 GUM_API gboolean gum_interceptor_flush (GumInterceptor * self);
+GUM_API gboolean gum_interceptor_flush_function (GumInterceptor * self,
+    gconstpointer function_address);
+GUM_API gboolean gum_interceptor_flush_listener (GumInterceptor * self,
+    GumInvocationListener * listener);
 
 GUM_API GumInvocationContext * gum_interceptor_get_current_invocation (void);
 GUM_API GumInvocationContext * gum_interceptor_get_live_replacement_invocation (

@@ -1,5 +1,5 @@
 /*
- * Copyright (C) 2010-2022 Ole André Vadla Ravnås <oleavr@nowsecure.com>
+ * Copyright (C) 2010-2026 Ole André Vadla Ravnås <oleavr@nowsecure.com>
  *
  * Licence: wxWindows Library Licence, Version 3.1
  */
@@ -17,6 +17,9 @@
 G_BEGIN_DECLS
 
 typedef struct _GumArmWriter GumArmWriter;
+typedef guint GumArmAddressing;
+typedef struct _GumArmReference GumArmReference;
+typedef guint GumArmReferenceKind;
 
 struct _GumArmWriter
 {
@@ -34,6 +37,30 @@ struct _GumArmWriter
   GumMetalArray label_refs;
   GumMetalArray literal_refs;
   const guint32 * earliest_literal_insn;
+  guint literal_commit_inhibit;
+
+  GumMetalArray * reference_log;
+  GumArmAddressing call_addressing;
+};
+
+enum _GumArmAddressing
+{
+  GUM_ARM_ADDRESSING_RELATIVE,
+  GUM_ARM_ADDRESSING_ABSOLUTE,
+};
+
+struct _GumArmReference
+{
+  GumArmReferenceKind kind;
+  GumAddress pc;
+  GumAddress target;
+};
+
+enum _GumArmReferenceKind
+{
+  GUM_ARM_REFERENCE_ADDRESS_LITERAL,
+  GUM_ARM_REFERENCE_INTEGER_LITERAL,
+  GUM_ARM_REFERENCE_PC_RELATIVE,
 };
 
 GUM_API GumArmWriter * gum_arm_writer_new (gpointer code_address);
@@ -52,6 +79,7 @@ GUM_API guint gum_arm_writer_offset (GumArmWriter * self);
 GUM_API void gum_arm_writer_skip (GumArmWriter * self, guint n_bytes);
 
 GUM_API gboolean gum_arm_writer_flush (GumArmWriter * self);
+GUM_API void gum_arm_writer_commit_literals (GumArmWriter * self);
 
 GUM_API gboolean gum_arm_writer_put_label (GumArmWriter * self,
     gconstpointer id);
@@ -109,6 +137,10 @@ GUM_API gboolean gum_arm_writer_put_ldr_reg_reg_offset (GumArmWriter * self,
 GUM_API gboolean gum_arm_writer_put_ldr_cond_reg_reg_offset (
     GumArmWriter * self, arm_cc cc, arm_reg dst_reg, arm_reg src_reg,
     gssize src_offset);
+GUM_API gboolean gum_arm_writer_put_ldrh_reg_reg_offset (GumArmWriter * self,
+    arm_reg dst_reg, arm_reg src_reg, gssize src_offset);
+GUM_API gboolean gum_arm_writer_put_vldr_reg_reg_offset (GumArmWriter * self,
+    arm_reg dst_reg, arm_reg src_reg, gssize src_offset);
 GUM_API void gum_arm_writer_put_ldmia_reg_mask (GumArmWriter * self,
     arm_reg reg, guint16 mask);
 GUM_API void gum_arm_writer_put_ldmia_reg_mask_wb (GumArmWriter * self,
@@ -127,6 +159,10 @@ GUM_API void gum_arm_writer_put_mov_reg_reg_shift (GumArmWriter * self,
     guint16 shift_value);
 GUM_API void gum_arm_writer_put_mov_reg_cpsr (GumArmWriter * self, arm_reg reg);
 GUM_API void gum_arm_writer_put_mov_cpsr_reg (GumArmWriter * self, arm_reg reg);
+GUM_API void gum_arm_writer_put_mrc (GumArmWriter * self, guint8 coproc,
+    guint8 opc1, arm_reg dst_reg, guint8 crn, guint8 crm, guint8 opc2);
+GUM_API void gum_arm_writer_put_rev_reg_reg (GumArmWriter * self,
+    arm_reg dst_reg, arm_reg src_reg);
 GUM_API void gum_arm_writer_put_add_reg_u16 (GumArmWriter * self,
     arm_reg dst_reg, guint16 val);
 GUM_API void gum_arm_writer_put_add_reg_u32 (GumArmWriter * self,

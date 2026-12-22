@@ -1,5 +1,5 @@
 /*
- * Copyright (C) 2009-2017 Ole André Vadla Ravnås <oleavr@nowsecure.com>
+ * Copyright (C) 2009-2026 Ole André Vadla Ravnås <oleavr@nowsecure.com>
  *
  * Licence: wxWindows Library Licence, Version 3.1
  */
@@ -32,6 +32,8 @@ struct _GumX86Relocator
 
   gboolean eob;
   gboolean eoi;
+
+  gpointer scratch_spill_slot;
 };
 
 GUM_API GumX86Relocator * gum_x86_relocator_new (gconstpointer input_code,
@@ -45,6 +47,8 @@ GUM_API void gum_x86_relocator_clear (GumX86Relocator * relocator);
 
 GUM_API void gum_x86_relocator_reset (GumX86Relocator * relocator,
     gconstpointer input_code, GumX86Writer * output);
+GUM_API void gum_x86_relocator_set_scratch_spill_slot (
+    GumX86Relocator * self, gpointer slot);
 
 GUM_API guint gum_x86_relocator_read_one (GumX86Relocator * self,
     const cs_insn ** instruction);
@@ -63,7 +67,7 @@ GUM_API gboolean gum_x86_relocator_eob (GumX86Relocator * self);
 GUM_API gboolean gum_x86_relocator_eoi (GumX86Relocator * self);
 
 GUM_API gboolean gum_x86_relocator_can_relocate (gpointer address,
-    guint min_bytes, guint * maximum);
+    guint min_bytes, GumRelocationScenario scenario, guint * maximum);
 GUM_API guint gum_x86_relocator_relocate (gpointer from, guint min_bytes,
     gpointer to);
 

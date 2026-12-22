@@ -1,5 +1,5 @@
 /*
- * Copyright (C) 2010-2025 Ole André Vadla Ravnås <oleavr@nowsecure.com>
+ * Copyright (C) 2010-2026 Ole André Vadla Ravnås <oleavr@nowsecure.com>
  *
  * Licence: wxWindows Library Licence, Version 3.1
  */
@@ -74,6 +74,7 @@ struct GumV8ModuleFilter
 GUMJS_DECLARE_FUNCTION (gumjs_module_load)
 GUMJS_DECLARE_FUNCTION (gumjs_module_find_global_export_by_name)
 GUMJS_DECLARE_GETTER (gumjs_module_get_name)
+GUMJS_DECLARE_GETTER (gumjs_module_get_version)
 GUMJS_DECLARE_GETTER (gumjs_module_get_path)
 GUMJS_DECLARE_GETTER (gumjs_module_get_base)
 GUMJS_DECLARE_GETTER (gumjs_module_get_size)
@@ -133,6 +134,7 @@ static const GumV8Function gumjs_module_static_functions[] =
 static const GumV8Property gumjs_module_values[] =
 {
   { "name", gumjs_module_get_name, NULL },
+  { "version", gumjs_module_get_version, NULL },
   { "path", gumjs_module_get_path, NULL },
   { "base", gumjs_module_get_base, NULL },
   { "size", gumjs_module_get_size, NULL },
@@ -183,7 +185,7 @@ _gum_v8_module_init (GumV8Module * self,
 
   self->core = core;
 
-  auto module = External::New (isolate, self);
+  auto module = External::New (isolate, self, kExternalPointerTypeTagDefault);
 
   auto klass = _gum_v8_create_class ("Module", nullptr, scope, module, isolate);
   _gum_v8_class_add_static (klass, gumjs_module_static_functions, module,
@@ -333,6 +335,16 @@ GUMJS_DEFINE_CLASS_GETTER (gumjs_module_get_name, GumV8ModuleValue)
   info.GetReturnValue ().Set (
       String::NewFromUtf8 (isolate, gum_module_get_name (self->handle))
       .ToLocalChecked ());
+}
+
+GUMJS_DEFINE_CLASS_GETTER (gumjs_module_get_version, GumV8ModuleValue)
+{
+  auto version = gum_module_get_version (self->handle);
+  auto retval = info.GetReturnValue ();
+  if (version != NULL)
+    retval.Set (String::NewFromUtf8 (isolate, version).ToLocalChecked ());
+  else
+    retval.SetNull ();
 }
 
 GUMJS_DEFINE_CLASS_GETTER (gumjs_module_get_path, GumV8ModuleValue)
@@ -490,6 +502,9 @@ gum_emit_export (const GumExportDetails * details,
   exp->Set (context, ec->address,
       _gum_v8_native_pointer_new (GSIZE_TO_POINTER (details->address), core))
       .FromJust ();
+
+  if (details->size != -1)
+    _gum_v8_object_set_uint (exp, "size", details->size, core);
 
   return ec->Collect (exp);
 }
@@ -694,7 +709,8 @@ _gum_v8_module_new_take_handle (GumModule * handle,
   value->handle = handle;
   value->module = parent;
 
-  object->SetAlignedPointerInInternalField (0, value);
+  object->SetAlignedPointerInInternalField (0, value,
+      kEmbedderDataTypeTagDefault);
 
   g_hash_table_add (parent->values, value);
 
@@ -752,7 +768,8 @@ GUMJS_DEFINE_CONSTRUCTOR (gumjs_module_map_construct)
   }
 
   auto map = gum_v8_module_map_new (wrapper, handle, module);
-  wrapper->SetAlignedPointerInInternalField (0, map);
+  wrapper->SetAlignedPointerInInternalField (0, map,
+      kEmbedderDataTypeTagDefault);
 }
 
 GUMJS_DEFINE_CLASS_GETTER (gumjs_module_map_get_handle, GumV8ModuleMap)

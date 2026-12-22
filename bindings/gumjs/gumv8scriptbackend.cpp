@@ -1,5 +1,5 @@
 /*
- * Copyright (C) 2010-2022 Ole André Vadla Ravnås <oleavr@nowsecure.com>
+ * Copyright (C) 2010-2026 Ole André Vadla Ravnås <oleavr@nowsecure.com>
  * Copyright (C) 2013 Karl Trygve Kalleberg <karltk@boblycat.org>
  * Copyright (C) 2020 Francesco Tamagni <mrmacete@protonmail.ch>
  *
@@ -15,24 +15,12 @@
 #include <gum/guminterceptor.h>
 #include <string.h>
 
-#if defined (HAVE_DARWIN) && (defined (HAVE_ARM) || defined (HAVE_ARM64))
-# define GUM_V8_PLATFORM_FLAGS \
-    "--write-protect-code-memory " \
-    "--wasm-write-protect-code-memory "
-#else
-# define GUM_V8_PLATFORM_FLAGS
-#endif
-
 #define GUM_V8_FLAGS \
-    GUM_V8_PLATFORM_FLAGS \
     "--no-freeze-flags-after-init " \
     "--turbo-instruction-scheduling " \
     "--use-strict " \
     "--expose-gc " \
-    "--wasm-staging " \
-    "--experimental-wasm-eh " \
-    "--experimental-wasm-simd " \
-    "--experimental-wasm-return-call"
+    "--wasm-staging"
 
 #define GUM_V8_SCRIPT_BACKEND_LOCK(o) g_mutex_lock (&(o)->mutex)
 #define GUM_V8_SCRIPT_BACKEND_UNLOCK(o) g_mutex_unlock (&(o)->mutex)
@@ -44,7 +32,7 @@ struct _GumV8ScriptBackend
 {
   GObject parent;
 
-  gboolean scope_mutex_trapped;
+  volatile gint scope_mutex_trap_depth;
 
   GMutex mutex;
   GHashTable * live_scripts;
@@ -208,7 +196,7 @@ gum_v8_script_backend_iface_init (gpointer g_iface,
 static void
 gum_v8_script_backend_init (GumV8ScriptBackend * self)
 {
-  self->scope_mutex_trapped = FALSE;
+  self->scope_mutex_trap_depth = 0;
 
   g_mutex_init (&self->mutex);
   self->live_scripts = g_hash_table_new (NULL, NULL);
@@ -649,7 +637,9 @@ gum_create_snapshot (const gchar * embed_script,
                      GumV8Platform * platform,
                      GError ** error)
 {
-  SnapshotCreator creator;
+  Isolate::CreateParams params;
+  params.array_buffer_allocator = platform->GetArrayBufferAllocator ();
+  SnapshotCreator creator (params);
 
   StartupData blob = {};
   auto isolate = creator.GetIsolate ();
@@ -684,7 +674,10 @@ gum_warm_up_snapshot (StartupData cold,
                       GumV8Platform * platform,
                       GError ** error)
 {
-  SnapshotCreator creator (nullptr, &cold);
+  Isolate::CreateParams params;
+  params.snapshot_blob = &cold;
+  params.array_buffer_allocator = platform->GetArrayBufferAllocator ();
+  SnapshotCreator creator (params);
 
   StartupData blob = {};
   auto isolate = creator.GetIsolate ();
@@ -704,7 +697,8 @@ gum_warm_up_snapshot (StartupData cold,
     {
       {
         HandleScope handle_scope (isolate);
-        isolate->ContextDisposedNotification (false);
+        isolate->ContextDisposedNotification (
+            ContextDependants::kNoDependants);
         auto context = Context::New (isolate);
         creator.SetDefaultContext (context);
       }
@@ -775,7 +769,7 @@ gum_v8_script_backend_with_lock_held (GumScriptBackend * backend,
 {
   auto self = GUM_V8_SCRIPT_BACKEND (backend);
 
-  if (self->scope_mutex_trapped)
+  if (g_atomic_int_get (&self->scope_mutex_trap_depth) != 0)
   {
     func (user_data);
     return;
@@ -810,7 +804,7 @@ gum_v8_script_backend_is_locked (GumScriptBackend * backend)
 {
   auto self = GUM_V8_SCRIPT_BACKEND (backend);
 
-  if (self->scope_mutex_trapped)
+  if (g_atomic_int_get (&self->scope_mutex_trap_depth) != 0)
     return FALSE;
 
   GUM_V8_SCRIPT_BACKEND_LOCK (self);
@@ -842,13 +836,19 @@ gum_v8_script_backend_is_locked (GumScriptBackend * backend)
 gboolean
 gum_v8_script_backend_is_scope_mutex_trapped (GumV8ScriptBackend * self)
 {
-  return self->scope_mutex_trapped;
+  return g_atomic_int_get (&self->scope_mutex_trap_depth) != 0;
 }
 
 void
 gum_v8_script_backend_mark_scope_mutex_trapped (GumV8ScriptBackend * self)
 {
-  self->scope_mutex_trapped = TRUE;
+  g_atomic_int_inc (&self->scope_mutex_trap_depth);
+}
+
+void
+gum_v8_script_backend_unmark_scope_mutex_trapped (GumV8ScriptBackend * self)
+{
+  g_atomic_int_add (&self->scope_mutex_trap_depth, -1);
 }
 
 static void

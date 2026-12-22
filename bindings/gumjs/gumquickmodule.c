@@ -1,5 +1,5 @@
 /*
- * Copyright (C) 2020-2025 Ole André Vadla Ravnås <oleavr@nowsecure.com>
+ * Copyright (C) 2020-2026 Ole André Vadla Ravnås <oleavr@nowsecure.com>
  *
  * Licence: wxWindows Library Licence, Version 3.1
  */
@@ -32,6 +32,7 @@ GUMJS_DECLARE_FUNCTION (gumjs_module_find_global_export_by_name)
 GUMJS_DECLARE_CONSTRUCTOR (gumjs_module_construct)
 GUMJS_DECLARE_FINALIZER (gumjs_module_finalize)
 GUMJS_DECLARE_GETTER (gumjs_module_get_name)
+GUMJS_DECLARE_GETTER (gumjs_module_get_version)
 GUMJS_DECLARE_GETTER (gumjs_module_get_path)
 GUMJS_DECLARE_GETTER (gumjs_module_get_base)
 GUMJS_DECLARE_GETTER (gumjs_module_get_size)
@@ -93,6 +94,7 @@ static const JSCFunctionListEntry gumjs_module_static_entries[] =
 static const JSCFunctionListEntry gumjs_module_entries[] =
 {
   JS_CGETSET_DEF ("name", gumjs_module_get_name, NULL),
+  JS_CGETSET_DEF ("version", gumjs_module_get_version, NULL),
   JS_CGETSET_DEF ("path", gumjs_module_get_path, NULL),
   JS_CGETSET_DEF ("base", gumjs_module_get_base, NULL),
   JS_CGETSET_DEF ("size", gumjs_module_get_size, NULL),
@@ -277,6 +279,21 @@ GUMJS_DEFINE_GETTER (gumjs_module_get_name)
   return JS_NewString (ctx, gum_module_get_name (self));
 }
 
+GUMJS_DEFINE_GETTER (gumjs_module_get_version)
+{
+  GumModule * self;
+  const gchar * version;
+
+  if (!gum_module_entry_get (ctx, this_val, core, &self))
+    return JS_EXCEPTION;
+
+  version = gum_module_get_version (self);
+  if (version == NULL)
+    return JS_NULL;
+
+  return JS_NewString (ctx, version);
+}
+
 GUMJS_DEFINE_GETTER (gumjs_module_get_path)
 {
   GumModule * self;
@@ -431,6 +448,13 @@ gum_emit_export (const GumExportDetails * details,
       _gum_quick_native_pointer_new (ctx, GSIZE_TO_POINTER (details->address),
           core),
       JS_PROP_C_W_E);
+  if (details->size != -1)
+  {
+    JS_DefinePropertyValue (ctx, exp,
+        GUM_QUICK_CORE_ATOM (core, size),
+        JS_NewInt64 (ctx, details->size),
+        JS_PROP_C_W_E);
+  }
 
   return gum_quick_enumerate_context_collect (ec, exp);
 }

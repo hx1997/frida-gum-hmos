@@ -1,5 +1,5 @@
 /*
- * Copyright (C) 2017-2023 Ole André Vadla Ravnås <oleavr@nowsecure.com>
+ * Copyright (C) 2017-2026 Ole André Vadla Ravnås <oleavr@nowsecure.com>
  * Copyright (C) 2024 Francesco Tamagni <mrmacete@protonmail.ch>
  *
  * Licence: wxWindows Library Licence, Version 3.1
@@ -56,6 +56,20 @@
 
 typedef struct _GumCloakedRange GumCloakedRange;
 
+typedef void (* GumCloakObserverThreadFunc) (GumCloakObserver * observer,
+    GumThreadId id);
+
+typedef enum
+{
+  GUM_KERNEL_CLOAK_ADD_THREAD = 1,
+  GUM_KERNEL_CLOAK_REMOVE_THREAD,
+  GUM_KERNEL_CLOAK_ADD_RANGE,
+  GUM_KERNEL_CLOAK_REMOVE_RANGE,
+  GUM_KERNEL_CLOAK_ADD_FD,
+  GUM_KERNEL_CLOAK_REMOVE_FD,
+  GUM_KERNEL_CLOAK_PING = 32,
+} GumKernelCloakOp;
+
 struct _GumCloak
 {
   guint8 dummy;
@@ -67,6 +81,8 @@ struct _GumCloakedRange
   const guint8 * end;
 };
 
+static void gum_cloak_notify_observers (GumCloakObserverThreadFunc func,
+    GumThreadId id);
 static gint gum_cloak_index_of_thread (GumThreadId id);
 static gint gum_thread_id_compare (gconstpointer element_a,
     gconstpointer element_b);
@@ -76,10 +92,16 @@ static gint gum_fd_compare (gconstpointer element_a, gconstpointer element_b);
 static void gum_cloak_add_range_unlocked (const GumMemoryRange * range);
 static void gum_cloak_remove_range_unlocked (const GumMemoryRange * range);
 
+static void gum_kernel_cloak_init (void);
+static void gum_kernel_cloak (GumKernelCloakOp op, gsize arg1, gsize arg2);
+
 static GumSpinlock cloak_lock = GUM_SPINLOCK_INIT;
 static GumMetalArray cloaked_threads;
 static GumMetalArray cloaked_ranges;
 static GumMetalArray cloaked_fds;
+static GumMetalArray cloak_observers;
+
+G_DEFINE_INTERFACE (GumCloakObserver, gum_cloak_observer, G_TYPE_OBJECT)
 
 void
 _gum_cloak_init (void)
@@ -87,11 +109,15 @@ _gum_cloak_init (void)
   gum_metal_array_init (&cloaked_threads, sizeof (GumThreadId));
   gum_metal_array_init (&cloaked_ranges, sizeof (GumCloakedRange));
   gum_metal_array_init (&cloaked_fds, sizeof (gint));
+  gum_metal_array_init (&cloak_observers, sizeof (GumCloakObserver *));
+
+  gum_kernel_cloak_init ();
 }
 
 void
 _gum_cloak_deinit (void)
 {
+  gum_metal_array_free (&cloak_observers);
   gum_metal_array_free (&cloaked_fds);
   gum_metal_array_free (&cloaked_ranges);
   gum_metal_array_free (&cloaked_threads);
@@ -130,6 +156,10 @@ gum_cloak_add_thread (GumThreadId id)
   *element = id;
 
   gum_spinlock_release (&cloak_lock);
+
+  gum_kernel_cloak (GUM_KERNEL_CLOAK_ADD_THREAD, id, 0);
+
+  gum_cloak_notify_observers (gum_cloak_observer_thread_added, id);
 }
 
 /**
@@ -151,6 +181,36 @@ gum_cloak_remove_thread (GumThreadId id)
     gum_metal_array_remove_at (&cloaked_threads, index_);
 
   gum_spinlock_release (&cloak_lock);
+
+  gum_kernel_cloak (GUM_KERNEL_CLOAK_REMOVE_THREAD, id, 0);
+
+  gum_cloak_notify_observers (gum_cloak_observer_thread_removed, id);
+}
+
+static void
+gum_cloak_notify_observers (GumCloakObserverThreadFunc func,
+                            GumThreadId id)
+{
+  guint length, i;
+  GumCloakObserver ** observers;
+
+  gum_spinlock_acquire (&cloak_lock);
+
+  length = cloak_observers.length;
+  observers = g_alloca (length * sizeof (GumCloakObserver *));
+  for (i = 0; i != length; i++)
+  {
+    observers[i] = g_object_ref (*((GumCloakObserver **)
+        gum_metal_array_element_at (&cloak_observers, i)));
+  }
+
+  gum_spinlock_release (&cloak_lock);
+
+  for (i = 0; i != length; i++)
+  {
+    func (observers[i], id);
+    g_object_unref (observers[i]);
+  }
 }
 
 /**
@@ -263,6 +323,9 @@ gum_cloak_add_range (const GumMemoryRange * range)
   gum_cloak_add_range_unlocked (range);
 
   gum_spinlock_release (&cloak_lock);
+
+  gum_kernel_cloak (GUM_KERNEL_CLOAK_ADD_RANGE, range->base_address,
+      range->size);
 }
 
 /**
@@ -280,6 +343,9 @@ gum_cloak_remove_range (const GumMemoryRange * range)
   gum_cloak_remove_range_unlocked (range);
 
   gum_spinlock_release (&cloak_lock);
+
+  gum_kernel_cloak (GUM_KERNEL_CLOAK_REMOVE_RANGE, range->base_address,
+      range->size);
 }
 
 static void
@@ -629,6 +695,8 @@ gum_cloak_add_file_descriptor (gint fd)
   *element = fd;
 
   gum_spinlock_release (&cloak_lock);
+
+  gum_kernel_cloak (GUM_KERNEL_CLOAK_ADD_FD, fd, 0);
 }
 
 /**
@@ -650,6 +718,8 @@ gum_cloak_remove_file_descriptor (gint fd)
     gum_metal_array_remove_at (&cloaked_fds, index_);
 
   gum_spinlock_release (&cloak_lock);
+
+  gum_kernel_cloak (GUM_KERNEL_CLOAK_REMOVE_FD, fd, 0);
 }
 
 /**
@@ -737,6 +807,13 @@ gum_fd_compare (gconstpointer element_a,
   return 1;
 }
 
+/**
+ * gum_cloak_with_lock_held:
+ * @func: (scope call): function to call while holding the lock
+ * @user_data: data to pass to @func
+ *
+ * Calls @func while holding the cloak lock.
+ */
 void
 gum_cloak_with_lock_held (GumCloakLockedFunc func,
                           gpointer user_data)
@@ -755,3 +832,117 @@ gum_cloak_is_locked (void)
   gum_spinlock_release (&cloak_lock);
   return FALSE;
 }
+
+/**
+ * gum_cloak_add_observer:
+ * @observer: the observer to add
+ *
+ * Starts notifying `observer` whenever a thread gets cloaked or uncloaked.
+ */
+void
+gum_cloak_add_observer (GumCloakObserver * observer)
+{
+  gum_spinlock_acquire (&cloak_lock);
+
+  *((GumCloakObserver **) gum_metal_array_append (&cloak_observers)) =
+      g_object_ref (observer);
+
+  gum_spinlock_release (&cloak_lock);
+}
+
+/**
+ * gum_cloak_remove_observer:
+ * @observer: the observer to remove
+ *
+ * Stops notifying `observer` about cloak changes.
+ */
+void
+gum_cloak_remove_observer (GumCloakObserver * observer)
+{
+  GumCloakObserver ** elements;
+  guint i;
+
+  gum_spinlock_acquire (&cloak_lock);
+
+  elements = cloak_observers.data;
+  for (i = 0; i != cloak_observers.length; i++)
+  {
+    if (elements[i] == observer)
+    {
+      gum_metal_array_remove_at (&cloak_observers, i);
+      break;
+    }
+  }
+
+  gum_spinlock_release (&cloak_lock);
+
+  g_object_unref (observer);
+}
+
+static void
+gum_cloak_observer_default_init (GumCloakObserverInterface * iface)
+{
+}
+
+void
+gum_cloak_observer_thread_added (GumCloakObserver * self,
+                                 GumThreadId id)
+{
+  GUM_CLOAK_OBSERVER_GET_IFACE (self)->thread_added (self, id);
+}
+
+void
+gum_cloak_observer_thread_removed (GumCloakObserver * self,
+                                   GumThreadId id)
+{
+  GUM_CLOAK_OBSERVER_GET_IFACE (self)->thread_removed (self, id);
+}
+
+#ifdef HAVE_LINUX
+
+# include <unistd.h>
+# include <sys/syscall.h>
+
+/* Must match FRIDA_CONTROL_{MAGIC,TOKEN} in the Frida kernel module. */
+# define GUM_KERNEL_CLOAK_MAGIC 0x46524944
+# define GUM_KERNEL_CLOAK_TOKEN 0x1d5f9e6b2c7a4038ULL
+
+static gboolean gum_kernel_cloak_available = FALSE;
+
+static void
+gum_kernel_cloak_init (void)
+{
+  long reply;
+
+  reply = syscall (SYS_prctl, GUM_KERNEL_CLOAK_MAGIC,
+      GUM_KERNEL_CLOAK_PING, 0, 0, GUM_KERNEL_CLOAK_TOKEN);
+  gum_kernel_cloak_available = reply == GUM_KERNEL_CLOAK_MAGIC;
+}
+
+static void
+gum_kernel_cloak (GumKernelCloakOp op,
+                  gsize arg1,
+                  gsize arg2)
+{
+  if (!gum_kernel_cloak_available)
+    return;
+
+  syscall (SYS_prctl, GUM_KERNEL_CLOAK_MAGIC, op, arg1, arg2,
+      GUM_KERNEL_CLOAK_TOKEN);
+}
+
+#else
+
+static void
+gum_kernel_cloak_init (void)
+{
+}
+
+static void
+gum_kernel_cloak (GumKernelCloakOp op,
+                  gsize arg1,
+                  gsize arg2)
+{
+}
+
+#endif

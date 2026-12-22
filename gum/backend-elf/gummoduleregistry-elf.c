@@ -1,5 +1,5 @@
 /*
- * Copyright (C) 2025 Ole André Vadla Ravnås <oleavr@nowsecure.com>
+ * Copyright (C) 2025-2026 Ole André Vadla Ravnås <oleavr@nowsecure.com>
  *
  * Licence: wxWindows Library Licence, Version 3.1
  */
@@ -104,6 +104,7 @@ gum_hook_rtld_notifier (const GumRtldNotifierDetails * details,
 #endif
   gsize offset = 0;
   GumInvocationListener ** handler;
+  GumAttachOptions options = { .ignorability = GUM_INVOCATION_UNIGNORABLE };
 
 #if defined (HAVE_I386)
   first_instruction = gum_x86_reader_disassemble_instruction_at (impl);
@@ -132,8 +133,13 @@ gum_hook_rtld_notifier (const GumRtldNotifierDetails * details,
     }
   }
 
-  gum_interceptor_attach (gum_rtld_interceptor, impl + offset,
-      *handler, NULL, GUM_ATTACH_FLAGS_UNIGNORABLE);
+  if (gum_interceptor_attach (gum_rtld_interceptor, impl + offset, *handler,
+        &options) == GUM_ATTACH_WRONG_SIGNATURE)
+  {
+    options.instrumentation.relocation_policy = GUM_RELOCATION_FORCED;
+    gum_interceptor_attach (gum_rtld_interceptor, impl + offset, *handler,
+        &options);
+  }
 }
 
 static void
@@ -147,33 +153,44 @@ gum_module_registry_on_rtld_notification (GumInvocationContext * ic,
 static void
 gum_module_registry_synchronize_modules (void)
 {
-  GHashTable * modules;
-  GHashTableIter iter;
-  gpointer base_address;
+  GPtrArray * modules;
+  GHashTable * loaded_modules;
+  guint i;
   GumModule * module;
+  gpointer base_address;
   GQueue added = G_QUEUE_INIT;
+  GHashTableIter iter;
   GQueue removed = G_QUEUE_INIT;
 
-  modules = g_hash_table_new_full (NULL, NULL, NULL, g_object_unref);
+  modules = g_ptr_array_new_with_free_func (g_object_unref);
   _gum_module_registry_enumerate_loaded_modules (gum_store_module, modules);
+
+  loaded_modules = g_hash_table_new_full (NULL, NULL, NULL, g_object_unref);
 
   gum_module_registry_lock (gum_registry);
 
-  g_hash_table_iter_init (&iter, modules);
-  while (g_hash_table_iter_next (&iter, &base_address, (gpointer *) &module))
+  for (i = 0; i != modules->len; i++)
   {
-    GumModule * previous = g_hash_table_lookup (gum_current_modules, base_address);
+    GumModule * previous;
+
+    module = g_ptr_array_index (modules, i);
+    base_address =
+        GSIZE_TO_POINTER (gum_module_get_range (module)->base_address);
+
+    previous = g_hash_table_lookup (gum_current_modules, base_address);
 
     if (previous == NULL ||
         gum_module_get_range (previous)->size != gum_module_get_range (module)->size ||
         g_strcmp0 (gum_module_get_path (previous), gum_module_get_path (module)) != 0)
       g_queue_push_tail (&added, g_object_ref (module));
+
+    g_hash_table_insert (loaded_modules, base_address, g_object_ref (module));
   }
 
   g_hash_table_iter_init (&iter, gum_current_modules);
   while (g_hash_table_iter_next (&iter, &base_address, (gpointer *) &module))
   {
-    GumModule * current = g_hash_table_lookup (modules, base_address);
+    GumModule * current = g_hash_table_lookup (loaded_modules, base_address);
 
     /* A different library may reuse the address of an unloaded module. */
     if (current == NULL ||
@@ -183,9 +200,11 @@ gum_module_registry_synchronize_modules (void)
   }
 
   g_hash_table_unref (gum_current_modules);
-  gum_current_modules = modules;
+  gum_current_modules = loaded_modules;
 
   gum_module_registry_unlock (gum_registry);
+
+  g_ptr_array_unref (modules);
 
   while ((base_address = g_queue_pop_head (&removed)) != NULL)
     _gum_module_registry_unregister (gum_registry, GUM_ADDRESS (base_address));
@@ -201,11 +220,9 @@ static gboolean
 gum_store_module (GumModule * module,
                   gpointer user_data)
 {
-  GHashTable * modules = user_data;
+  GPtrArray * modules = user_data;
 
-  g_hash_table_insert (modules,
-      GSIZE_TO_POINTER (gum_module_get_range (module)->base_address),
-      g_object_ref (module));
+  g_ptr_array_add (modules, g_object_ref (module));
 
   return TRUE;
 }

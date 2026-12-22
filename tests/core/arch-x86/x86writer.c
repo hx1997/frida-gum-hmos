@@ -1,5 +1,5 @@
 /*
- * Copyright (C) 2009-2022 Ole André Vadla Ravnås <oleavr@nowsecure.com>
+ * Copyright (C) 2009-2026 Ole André Vadla Ravnås <oleavr@nowsecure.com>
  *
  * Licence: wxWindows Library Licence, Version 3.1
  */
@@ -8,6 +8,7 @@
 
 TESTLIST_BEGIN (x86writer)
   TESTENTRY (jump_label)
+  TESTENTRY (loop_label)
   TESTENTRY (call_label)
   TESTENTRY (call_indirect)
   TESTENTRY (call_indirect_label)
@@ -26,20 +27,33 @@ TESTLIST_BEGIN (x86writer)
   TESTENTRY (jmp_r8)
   TESTENTRY (jmp_rsp_ptr)
   TESTENTRY (jmp_r8_ptr)
+  TESTENTRY (jmp_r12_ptr)
+  TESTENTRY (jmp_r13_ptr)
+  TESTENTRY (jmp_rbp_ptr)
   TESTENTRY (jmp_near_ptr_for_ia32)
   TESTENTRY (jmp_near_ptr_for_amd64)
 
   TESTENTRY (add_eax_ecx)
   TESTENTRY (add_rax_rcx)
   TESTENTRY (add_r8_rcx)
+  TESTENTRY (add_reg_near_ptr_for_ia32)
+  TESTENTRY (add_reg_near_ptr_for_amd64)
+  TESTENTRY (sub_reg_near_ptr_for_ia32)
+  TESTENTRY (sub_reg_near_ptr_for_amd64)
   TESTENTRY (inc_ecx)
   TESTENTRY (inc_rcx)
   TESTENTRY (dec_ecx)
   TESTENTRY (dec_rcx)
+  TESTENTRY (inc_dword_r12_ptr)
+  TESTENTRY (dec_qword_r13_ptr)
+  TESTENTRY (inc_dword_ecx_ptr_for_ia32)
+  TESTENTRY (inc_dec_extended_reg_ptr_for_ia32)
 
   TESTENTRY (lock_xadd_rcx_ptr_eax)
   TESTENTRY (lock_xadd_rcx_ptr_rax)
   TESTENTRY (lock_xadd_r15_ptr_eax)
+  TESTENTRY (lock_xadd_r12_ptr_eax)
+  TESTENTRY (lock_xadd_r13_ptr_rcx)
   TESTENTRY (lock_inc_dec_imm32_ptr)
 
   TESTENTRY (and_ecx_edx)
@@ -49,14 +63,31 @@ TESTLIST_BEGIN (x86writer)
   TESTENTRY (and_r13_u32)
   TESTENTRY (shl_eax_u8)
   TESTENTRY (shl_rax_u8)
+  TESTENTRY (bswap_eax)
+  TESTENTRY (bswap_rax)
+  TESTENTRY (bswap_r10)
+  TESTENTRY (mov_r10_u32_ptr)
+  TESTENTRY (mov_u32_ptr_r13)
+  TESTENTRY (mov_eax_u32_ptr_for_ia32)
+  TESTENTRY (mov_r10_gs_u32_ptr)
+  TESTENTRY (mov_fs_u32_ptr_r13)
+  TESTENTRY (mov_fs_rcx_ptr_rax)
+  TESTENTRY (mov_rax_fs_rcx_ptr)
 
   TESTENTRY (mov_ecx_rsi_offset_ptr)
+  TESTENTRY (mov_r12_r12_offset_ptr)
   TESTENTRY (mov_rcx_rsi_offset_ptr)
   TESTENTRY (mov_r10d_rsi_offset_ptr)
   TESTENTRY (mov_r10_rsi_offset_ptr)
   TESTENTRY (mov_ecx_r11_offset_ptr)
   TESTENTRY (mov_r11_offset_ptr_ecx)
   TESTENTRY (mov_rcx_offset_ptr_r15)
+  TESTENTRY (mov_r13_ptr_eax)
+  TESTENTRY (mov_r12_ptr_u32)
+  TESTENTRY (mov_r13_ptr_u32)
+  TESTENTRY (mov_r9_offset_ptr_u32)
+  TESTENTRY (xchg_rax_r12_ptr)
+  TESTENTRY (xchg_rax_r13_ptr)
   TESTENTRY (mov_reg_near_ptr_for_ia32)
   TESTENTRY (mov_reg_near_ptr_for_amd64)
   TESTENTRY (mov_near_ptr_reg_for_ia32)
@@ -74,6 +105,8 @@ TESTLIST_BEGIN (x86writer)
   TESTENTRY (cmp_r12_i8_offset_ptr_rcx)
   TESTENTRY (cmp_rsp_i8_offset_ptr_rcx)
   TESTENTRY (cmp_rsp_i32_offset_ptr_rcx)
+  TESTENTRY (cmp_rax_i8_offset_ptr_ecx)
+  TESTENTRY (cmp_r12_i8_offset_ptr_r9d)
 
   TESTENTRY (fxsave_xsp)
   TESTENTRY (fxsave_xcx)
@@ -82,6 +115,23 @@ TESTLIST_BEGIN (x86writer)
   TESTENTRY (fxrstor_xsp)
   TESTENTRY (fxrstor_r11)
   TESTENTRY (fxrstor_r12)
+  TESTENTRY (fxsave_r13)
+  TESTENTRY (fxrstor_rbp)
+  TESTENTRY (vmovdqu64_zmm0_r13_ptr)
+  TESTENTRY (kmovq_k1_r13_ptr)
+
+  TESTENTRY (endbr_for_ia32)
+  TESTENTRY (endbr_for_amd64)
+
+  TESTENTRY (reference_log_for_amd64)
+  TESTENTRY (reference_log_for_ia32)
+  TESTENTRY (reference_log_should_leave_out_labels)
+  TESTENTRY (absolute_addressing_for_amd64)
+  TESTENTRY (absolute_addressing_for_ia32)
+  TESTENTRY (slotted_addressing_for_amd64)
+  TESTENTRY (slotted_addressing_should_keep_local_targets_relative)
+  TESTENTRY (slotted_addressing_for_ia32)
+  TESTENTRY (reset_should_restore_relative_addressing)
 TESTLIST_END ()
 
 TESTCASE (jump_label)
@@ -120,6 +170,34 @@ TESTCASE (jump_label)
 
   gum_x86_writer_put_label (&fixture->cw, handle_error_lbl);
   gum_x86_writer_put_breakpoint (&fixture->cw);
+
+  gum_x86_writer_put_label (&fixture->cw, beach_lbl);
+  gum_x86_writer_put_nop (&fixture->cw);
+  gum_x86_writer_put_jmp_short_label (&fixture->cw, start_lbl);
+
+  assert_output_equals (expected_code);
+}
+
+TESTCASE (loop_label)
+{
+  const guint8 expected_code[] = {
+    0xe2, 0x04,                   /* loop   beach */
+    0xe1, 0x02,                   /* loope  beach */
+    0xe0, 0x00,                   /* loopne beach */
+  /* beach: */
+    0x90,                         /* nop          */
+    0xeb, 0xf7                    /* jmp start    */
+  };
+  const gchar * start_lbl = "start";
+  const gchar * beach_lbl = "beach";
+
+  gum_x86_writer_put_label (&fixture->cw, start_lbl);
+  gum_x86_writer_put_jcc_short_label (&fixture->cw, X86_INS_LOOP, beach_lbl,
+      GUM_NO_HINT);
+  gum_x86_writer_put_jcc_short_label (&fixture->cw, X86_INS_LOOPE, beach_lbl,
+      GUM_NO_HINT);
+  gum_x86_writer_put_jcc_short_label (&fixture->cw, X86_INS_LOOPNE, beach_lbl,
+      GUM_NO_HINT);
 
   gum_x86_writer_put_label (&fixture->cw, beach_lbl);
   gum_x86_writer_put_nop (&fixture->cw);
@@ -313,10 +391,12 @@ TESTCASE (call_sysapi_r12_plus_i32_offset_ptr_with_xcx_argument_for_amd64)
 TESTCASE (call_with_arguments_should_be_compatible_with_native_abi)
 {
   gpointer page;
+  gsize page_size;
   GumX86Writer cw;
   GCallback func;
 
-  page = gum_alloc_n_pages (1, GUM_PAGE_RW);
+  page_size = gum_query_page_size ();
+  page = gum_memory_allocate (NULL, page_size, page_size, GUM_PAGE_RW);
 
   gum_x86_writer_init (&cw, page);
   gum_x86_writer_put_call_address_with_arguments (&cw, GUM_CALL_CAPI,
@@ -328,12 +408,12 @@ TESTCASE (call_with_arguments_should_be_compatible_with_native_abi)
   gum_x86_writer_put_ret (&cw);
   gum_x86_writer_clear (&cw);
 
-  gum_mprotect (page, gum_query_page_size (), GUM_PAGE_RX);
+  gum_mprotect (page, page_size, GUM_PAGE_RX);
 
   func = GUM_POINTER_TO_FUNCPTR (GCallback, page);
   func ();
 
-  gum_free_pages (page);
+  gum_memory_free (page, page_size);
 }
 
 #endif
@@ -383,6 +463,27 @@ TESTCASE (jmp_r8_ptr)
   /* jmp qword ptr [r8]; ud2 */
   const guint8 expected_code[] = { 0x41, 0xff, 0x20, 0x0f, 0x0b };
   gum_x86_writer_put_jmp_reg_ptr (&fixture->cw, GUM_X86_R8);
+  assert_output_equals (expected_code);
+}
+
+TESTCASE (jmp_r12_ptr)
+{
+  const guint8 expected_code[] = { 0x41, 0xff, 0x24, 0x24, 0x0f, 0x0b };
+  gum_x86_writer_put_jmp_reg_ptr (&fixture->cw, GUM_X86_R12);
+  assert_output_equals (expected_code);
+}
+
+TESTCASE (jmp_r13_ptr)
+{
+  const guint8 expected_code[] = { 0x41, 0xff, 0x65, 0x00, 0x0f, 0x0b };
+  gum_x86_writer_put_jmp_reg_ptr (&fixture->cw, GUM_X86_R13);
+  assert_output_equals (expected_code);
+}
+
+TESTCASE (jmp_rbp_ptr)
+{
+  const guint8 expected_code[] = { 0xff, 0x65, 0x00, 0x0f, 0x0b };
+  gum_x86_writer_put_jmp_reg_ptr (&fixture->cw, GUM_X86_RBP);
   assert_output_equals (expected_code);
 }
 
@@ -456,6 +557,41 @@ TESTCASE (dec_rcx)
   assert_output_equals (expected_code);
 }
 
+TESTCASE (inc_dword_r12_ptr)
+{
+  const guint8 expected_code[] = { 0x41, 0xff, 0x04, 0x24 };
+  gum_x86_writer_put_inc_reg_ptr (&fixture->cw, GUM_X86_PTR_DWORD,
+      GUM_X86_R12);
+  assert_output_equals (expected_code);
+}
+
+TESTCASE (dec_qword_r13_ptr)
+{
+  const guint8 expected_code[] = { 0x49, 0xff, 0x4d, 0x00 };
+  gum_x86_writer_put_dec_reg_ptr (&fixture->cw, GUM_X86_PTR_QWORD,
+      GUM_X86_R13);
+  assert_output_equals (expected_code);
+}
+
+TESTCASE (inc_dword_ecx_ptr_for_ia32)
+{
+  const guint8 expected_code[] = { 0xff, 0x01 };
+  gum_x86_writer_set_target_cpu (&fixture->cw, GUM_CPU_IA32);
+  g_assert_true (gum_x86_writer_put_inc_reg_ptr (&fixture->cw,
+      GUM_X86_PTR_DWORD, GUM_X86_ECX));
+  assert_output_equals (expected_code);
+}
+
+TESTCASE (inc_dec_extended_reg_ptr_for_ia32)
+{
+  gum_x86_writer_set_target_cpu (&fixture->cw, GUM_CPU_IA32);
+  g_assert_false (gum_x86_writer_put_inc_reg_ptr (&fixture->cw,
+      GUM_X86_PTR_DWORD, GUM_X86_R12));
+  g_assert_false (gum_x86_writer_put_dec_reg_ptr (&fixture->cw,
+      GUM_X86_PTR_DWORD, GUM_X86_R13));
+  g_assert_cmpuint (gum_x86_writer_offset (&fixture->cw), ==, 0);
+}
+
 TESTCASE (lock_xadd_rcx_ptr_eax)
 {
   const guint8 expected_code[] = { 0xf0, 0x0f, 0xc1, 0x01 };
@@ -477,6 +613,22 @@ TESTCASE (lock_xadd_r15_ptr_eax)
   const guint8 expected_code[] = { 0xf0, 0x41, 0x0f, 0xc1, 0x07 };
   gum_x86_writer_put_lock_xadd_reg_ptr_reg (&fixture->cw, GUM_X86_R15,
       GUM_X86_EAX);
+  assert_output_equals (expected_code);
+}
+
+TESTCASE (lock_xadd_r12_ptr_eax)
+{
+  const guint8 expected_code[] = { 0xf0, 0x41, 0x0f, 0xc1, 0x04, 0x24 };
+  gum_x86_writer_put_lock_xadd_reg_ptr_reg (&fixture->cw, GUM_X86_R12,
+      GUM_X86_EAX);
+  assert_output_equals (expected_code);
+}
+
+TESTCASE (lock_xadd_r13_ptr_rcx)
+{
+  const guint8 expected_code[] = { 0xf0, 0x49, 0x0f, 0xc1, 0x4d, 0x00 };
+  gum_x86_writer_put_lock_xadd_reg_ptr_reg (&fixture->cw, GUM_X86_R13,
+      GUM_X86_RCX);
   assert_output_equals (expected_code);
 }
 
@@ -556,6 +708,103 @@ TESTCASE (shl_rax_u8)
   assert_output_equals (expected_code);
 }
 
+TESTCASE (bswap_eax)
+{
+  const guint8 expected_code[] = { 0x0f, 0xc8 };
+  gum_x86_writer_put_bswap_reg (&fixture->cw, GUM_X86_EAX);
+  assert_output_equals (expected_code);
+}
+
+TESTCASE (bswap_rax)
+{
+  const guint8 expected_code[] = { 0x48, 0x0f, 0xc8 };
+  gum_x86_writer_put_bswap_reg (&fixture->cw, GUM_X86_RAX);
+  assert_output_equals (expected_code);
+}
+
+TESTCASE (bswap_r10)
+{
+  const guint8 expected_code[] = { 0x49, 0x0f, 0xca };
+  gum_x86_writer_put_bswap_reg (&fixture->cw, GUM_X86_R10);
+  assert_output_equals (expected_code);
+}
+
+TESTCASE (mov_r10_u32_ptr)
+{
+  const guint8 expected_code[] = {
+    0x4c, 0x8b, 0x14, 0x25, 0x40, 0x10, 0x00, 0x80
+  };
+  g_assert_true (gum_x86_writer_put_mov_reg_u32_ptr (&fixture->cw,
+      GUM_X86_R10, 0x80001040));
+  assert_output_equals (expected_code);
+}
+
+TESTCASE (mov_u32_ptr_r13)
+{
+  const guint8 expected_code[] = {
+    0x4c, 0x89, 0x2c, 0x25, 0x40, 0x10, 0x00, 0x80
+  };
+  g_assert_true (gum_x86_writer_put_mov_u32_ptr_reg (&fixture->cw,
+      0x80001040, GUM_X86_R13));
+  assert_output_equals (expected_code);
+}
+
+TESTCASE (mov_eax_u32_ptr_for_ia32)
+{
+  const guint8 expected_code[] = {
+    0x8b, 0x04, 0x25, 0x40, 0x10, 0x00, 0xc0,
+    0x89, 0x0c, 0x25, 0x48, 0x10, 0x00, 0xc0
+  };
+  gum_x86_writer_set_target_cpu (&fixture->cw, GUM_CPU_IA32);
+  g_assert_true (gum_x86_writer_put_mov_reg_u32_ptr (&fixture->cw,
+      GUM_X86_EAX, 0xc0001040));
+  g_assert_true (gum_x86_writer_put_mov_u32_ptr_reg (&fixture->cw,
+      0xc0001048, GUM_X86_ECX));
+  assert_output_equals (expected_code);
+}
+
+TESTCASE (mov_r10_gs_u32_ptr)
+{
+  const guint8 expected_code[] = {
+    0x65, 0x4c, 0x8b, 0x14, 0x25, 0x18, 0x00, 0x00, 0x00
+  };
+  gum_x86_writer_put_mov_reg_gs_u32_ptr (&fixture->cw, GUM_X86_R10, 0x18);
+  assert_output_equals (expected_code);
+}
+
+TESTCASE (mov_fs_u32_ptr_r13)
+{
+  const guint8 expected_code[] = {
+    0x64, 0x4c, 0x89, 0x2c, 0x25, 0x18, 0x00, 0x00, 0x00
+  };
+  gum_x86_writer_put_mov_fs_u32_ptr_reg (&fixture->cw, 0x18, GUM_X86_R13);
+  assert_output_equals (expected_code);
+}
+
+TESTCASE (mov_fs_rcx_ptr_rax)
+{
+  const guint8 expected_code[] = { 0x64, 0x48, 0x89, 0x01 };
+  gum_x86_writer_put_mov_fs_reg_ptr_reg (&fixture->cw, GUM_X86_RCX,
+      GUM_X86_RAX);
+  assert_output_equals (expected_code);
+}
+
+TESTCASE (mov_rax_fs_rcx_ptr)
+{
+  const guint8 expected_code[] = { 0x64, 0x48, 0x8b, 0x41, 0x00 };
+  gum_x86_writer_put_mov_reg_fs_reg_ptr (&fixture->cw, GUM_X86_RAX,
+      GUM_X86_RCX);
+  assert_output_equals (expected_code);
+}
+
+TESTCASE (mov_r12_r12_offset_ptr)
+{
+  const guint8 expected_code[] = { 0x4d, 0x8b, 0x64, 0x24, 0x08 };
+  gum_x86_writer_put_mov_reg_reg_offset_ptr (&fixture->cw, GUM_X86_R12,
+      GUM_X86_R12, 8);
+  assert_output_equals (expected_code);
+}
+
 TESTCASE (mov_ecx_rsi_offset_ptr)
 {
   const guint8 expected_code[] = { 0x8b, 0x8e, 0x37, 0x13, 0x00, 0x00 };
@@ -610,6 +859,139 @@ TESTCASE (mov_rcx_offset_ptr_r15)
   gum_x86_writer_put_mov_reg_offset_ptr_reg (&fixture->cw, GUM_X86_RCX, 0x1337,
       GUM_X86_R15);
   assert_output_equals (expected_code);
+}
+
+TESTCASE (mov_r13_ptr_eax)
+{
+  const guint8 expected_code[] = { 0x41, 0x89, 0x45, 0x00 };
+  gum_x86_writer_put_mov_reg_ptr_reg (&fixture->cw, GUM_X86_R13, GUM_X86_EAX);
+  assert_output_equals (expected_code);
+}
+
+TESTCASE (mov_r12_ptr_u32)
+{
+  const guint8 expected_code[] = {
+    0x41, 0xc7, 0x04, 0x24, 0x78, 0x56, 0x34, 0x12
+  };
+  gum_x86_writer_put_mov_reg_ptr_u32 (&fixture->cw, GUM_X86_R12, 0x12345678);
+  assert_output_equals (expected_code);
+}
+
+TESTCASE (mov_r13_ptr_u32)
+{
+  const guint8 expected_code[] = {
+    0x41, 0xc7, 0x45, 0x00, 0x78, 0x56, 0x34, 0x12
+  };
+  gum_x86_writer_put_mov_reg_ptr_u32 (&fixture->cw, GUM_X86_R13, 0x12345678);
+  assert_output_equals (expected_code);
+}
+
+TESTCASE (mov_r9_offset_ptr_u32)
+{
+  const guint8 expected_code[] = {
+    0x41, 0xc7, 0x41, 0x08, 0x78, 0x56, 0x34, 0x12
+  };
+  gum_x86_writer_put_mov_reg_offset_ptr_u32 (&fixture->cw, GUM_X86_R9, 8,
+      0x12345678);
+  assert_output_equals (expected_code);
+}
+
+TESTCASE (xchg_rax_r12_ptr)
+{
+  const guint8 expected_code[] = { 0x49, 0x87, 0x04, 0x24 };
+  gum_x86_writer_put_xchg_reg_reg_ptr (&fixture->cw, GUM_X86_RAX,
+      GUM_X86_R12);
+  assert_output_equals (expected_code);
+}
+
+TESTCASE (xchg_rax_r13_ptr)
+{
+  const guint8 expected_code[] = { 0x49, 0x87, 0x45, 0x00 };
+  gum_x86_writer_put_xchg_reg_reg_ptr (&fixture->cw, GUM_X86_RAX,
+      GUM_X86_R13);
+  assert_output_equals (expected_code);
+}
+
+TESTCASE (add_reg_near_ptr_for_ia32)
+{
+  const guint8 expected_code[] = { 0x03, 0x0d, 0x78, 0x56, 0x34, 0x12 };
+
+  gum_x86_writer_set_target_cpu (&fixture->cw, GUM_CPU_IA32);
+  gum_x86_writer_put_add_reg_near_ptr (&fixture->cw, GUM_X86_ECX, 0x12345678);
+  assert_output_equals (expected_code);
+}
+
+TESTCASE (add_reg_near_ptr_for_amd64)
+{
+  gum_x86_writer_set_target_cpu (&fixture->cw, GUM_CPU_AMD64);
+
+  {
+    const guint8 expected_code[] = { 0x48, 0x03, 0x05, 0x15, 0x00, 0x00, 0x00 };
+    gum_x86_writer_put_add_reg_near_ptr (&fixture->cw, GUM_X86_RAX,
+        GUM_ADDRESS (fixture->output + 28));
+    assert_output_equals (expected_code);
+  }
+
+  gum_x86_writer_reset (&fixture->cw, fixture->output);
+  gum_x86_writer_set_target_cpu (&fixture->cw, GUM_CPU_AMD64);
+
+  {
+    const guint8 expected_code[] = { 0x4c, 0x03, 0x05, 0x15, 0x00, 0x00, 0x00 };
+    gum_x86_writer_put_add_reg_near_ptr (&fixture->cw, GUM_X86_R8,
+        GUM_ADDRESS (fixture->output + 28));
+    assert_output_equals (expected_code);
+  }
+
+  gum_x86_writer_reset (&fixture->cw, fixture->output);
+  gum_x86_writer_set_target_cpu (&fixture->cw, GUM_CPU_AMD64);
+
+  {
+    const guint8 expected_code[] = { 0x44, 0x03, 0x15, 0x15, 0x00, 0x00, 0x00 };
+    gum_x86_writer_put_add_reg_near_ptr (&fixture->cw, GUM_X86_R10D,
+        GUM_ADDRESS (fixture->output + 28));
+    assert_output_equals (expected_code);
+  }
+}
+
+TESTCASE (sub_reg_near_ptr_for_ia32)
+{
+  const guint8 expected_code[] = { 0x2b, 0x0d, 0x78, 0x56, 0x34, 0x12 };
+
+  gum_x86_writer_set_target_cpu (&fixture->cw, GUM_CPU_IA32);
+  gum_x86_writer_put_sub_reg_near_ptr (&fixture->cw, GUM_X86_ECX, 0x12345678);
+  assert_output_equals (expected_code);
+}
+
+TESTCASE (sub_reg_near_ptr_for_amd64)
+{
+  gum_x86_writer_set_target_cpu (&fixture->cw, GUM_CPU_AMD64);
+
+  {
+    const guint8 expected_code[] = { 0x48, 0x2b, 0x05, 0x15, 0x00, 0x00, 0x00 };
+    gum_x86_writer_put_sub_reg_near_ptr (&fixture->cw, GUM_X86_RAX,
+        GUM_ADDRESS (fixture->output + 28));
+    assert_output_equals (expected_code);
+  }
+
+  gum_x86_writer_reset (&fixture->cw, fixture->output);
+  gum_x86_writer_set_target_cpu (&fixture->cw, GUM_CPU_AMD64);
+
+  {
+    const guint8 expected_code[] = { 0x4c, 0x2b, 0x05, 0x15, 0x00, 0x00, 0x00 };
+    gum_x86_writer_put_sub_reg_near_ptr (&fixture->cw, GUM_X86_R8,
+        GUM_ADDRESS (fixture->output + 28));
+    assert_output_equals (expected_code);
+  }
+
+  gum_x86_writer_reset (&fixture->cw, fixture->output);
+  gum_x86_writer_set_target_cpu (&fixture->cw, GUM_CPU_AMD64);
+
+  {
+    const guint8 expected_code[] = { 0x44, 0x2b, 0x15, 0x15, 0x00, 0x00, 0x00 };
+    gum_x86_writer_put_sub_reg_near_ptr (&fixture->cw, GUM_X86_R10D,
+        GUM_ADDRESS (fixture->output + 28));
+    assert_output_equals (expected_code);
+  }
 }
 
 TESTCASE (mov_reg_near_ptr_for_ia32)
@@ -821,6 +1203,22 @@ TESTCASE (cmp_rsp_i32_offset_ptr_rcx)
   assert_output_equals (expected_code);
 }
 
+TESTCASE (cmp_rax_i8_offset_ptr_ecx)
+{
+  const guint8 expected_code[] = { 0x39, 0x48, 0x0a };
+  gum_x86_writer_put_cmp_reg_offset_ptr_reg (&fixture->cw, GUM_X86_RAX, 0x0a,
+      GUM_X86_ECX);
+  assert_output_equals (expected_code);
+}
+
+TESTCASE (cmp_r12_i8_offset_ptr_r9d)
+{
+  const guint8 expected_code[] = { 0x45, 0x39, 0x4c, 0x24, 0x0a };
+  gum_x86_writer_put_cmp_reg_offset_ptr_reg (&fixture->cw, GUM_X86_R12, 0x0a,
+      GUM_X86_R9D);
+  assert_output_equals (expected_code);
+}
+
 TESTCASE (fxsave_xsp)
 {
   const guint8 expected_code[] = { 0x0f, 0xae, 0x04, 0x24 };
@@ -872,6 +1270,387 @@ TESTCASE (fxrstor_r12)
   gum_x86_writer_set_target_cpu (&fixture->cw, GUM_CPU_AMD64);
   gum_x86_writer_put_fxrstor_reg_ptr (&fixture->cw, GUM_X86_R12);
   assert_output_equals (expected_code);
+}
+
+TESTCASE (fxsave_r13)
+{
+  const guint8 expected_code[] = { 0x41, 0x0f, 0xae, 0x45, 0x00 };
+  gum_x86_writer_put_fxsave_reg_ptr (&fixture->cw, GUM_X86_R13);
+  assert_output_equals (expected_code);
+}
+
+TESTCASE (fxrstor_rbp)
+{
+  const guint8 expected_code[] = { 0x0f, 0xae, 0x4d, 0x00 };
+  gum_x86_writer_put_fxrstor_reg_ptr (&fixture->cw, GUM_X86_RBP);
+  assert_output_equals (expected_code);
+}
+
+TESTCASE (vmovdqu64_zmm0_r13_ptr)
+{
+  const guint8 expected_code[] = { 0x62, 0xd1, 0xfe, 0x48, 0x6f, 0x45, 0x00 };
+  gum_x86_writer_put_vmovdqu64_zmm_reg_offset_ptr (&fixture->cw, 0,
+      GUM_X86_R13, 0);
+  assert_output_equals (expected_code);
+}
+
+TESTCASE (kmovq_k1_r13_ptr)
+{
+  const guint8 expected_code[] = { 0xc4, 0xc1, 0xf8, 0x90, 0x4d, 0x00 };
+  gum_x86_writer_put_kmovq_kreg_reg_offset_ptr (&fixture->cw, 1,
+      GUM_X86_R13, 0);
+  assert_output_equals (expected_code);
+}
+
+TESTCASE (endbr_for_ia32)
+{
+  const guint8 expected_code[] = { 0xf3, 0x0f, 0x1e, 0xfb };
+  gum_x86_writer_set_target_cpu (&fixture->cw, GUM_CPU_IA32);
+  gum_x86_writer_put_endbr (&fixture->cw);
+  assert_output_equals (expected_code);
+}
+
+TESTCASE (endbr_for_amd64)
+{
+  const guint8 expected_code[] = { 0xf3, 0x0f, 0x1e, 0xfa };
+  gum_x86_writer_set_target_cpu (&fixture->cw, GUM_CPU_AMD64);
+  gum_x86_writer_put_endbr (&fixture->cw);
+  assert_output_equals (expected_code);
+}
+
+TESTCASE (reference_log_for_amd64)
+{
+  GumX86Writer * cw = &fixture->cw;
+  const GumAddress base = GUM_ADDRESS (fixture->output);
+  GumMetalArray log;
+
+  gum_metal_array_init (&log, sizeof (GumX86Reference));
+  cw->reference_log = &log;
+
+  gum_x86_writer_put_call_address (cw, base + 0x1000);
+  gum_x86_writer_put_mov_reg_address (cw, GUM_X86_RCX,
+      G_GUINT64_CONSTANT (0x1122334455667788));
+  gum_x86_writer_put_jmp_near_ptr (cw, base + 0x2000);
+  gum_x86_writer_put_jcc_short (cw, X86_INS_JE, GSIZE_TO_POINTER (base + 0x40),
+      GUM_NO_HINT);
+  gum_x86_writer_flush (cw);
+
+  g_assert_cmpuint (log.length, ==, 4);
+  assert_reference_equals (&log, 0, GUM_X86_REFERENCE_PC_RELATIVE, 4,
+      base + 1, base + 5, base + 0x1000);
+  assert_reference_equals (&log, 1, GUM_X86_REFERENCE_ADDRESS, 8,
+      base + 7, base + 15, G_GUINT64_CONSTANT (0x1122334455667788));
+  assert_reference_equals (&log, 2, GUM_X86_REFERENCE_PC_RELATIVE, 4,
+      base + 17, base + 21, base + 0x2000);
+  assert_reference_equals (&log, 3, GUM_X86_REFERENCE_PC_RELATIVE, 1,
+      base + 24, base + 25, base + 0x40);
+
+  cw->reference_log = NULL;
+  gum_metal_array_free (&log);
+}
+
+TESTCASE (reference_log_for_ia32)
+{
+  GumX86Writer * cw = &fixture->cw;
+  const GumAddress base = GUM_ADDRESS (fixture->output);
+  const gchar * table_lbl = "table";
+  GumAddress mov_end, call_end;
+  GumMetalArray log;
+
+  gum_metal_array_init (&log, sizeof (GumX86Reference));
+  cw->reference_log = &log;
+
+  gum_x86_writer_set_target_cpu (cw, GUM_CPU_IA32);
+  gum_x86_writer_put_call_address_with_arguments (cw, GUM_CALL_CAPI,
+      base + 0x1000, 1,
+      GUM_ARG_ADDRESS, GUM_ADDRESS (0x12345678));
+  gum_x86_writer_put_mov_reg_near_ptr (cw, GUM_X86_EAX, 0x11223344);
+  mov_end = cw->pc;
+  gum_x86_writer_put_call_indirect_label (cw, table_lbl);
+  call_end = cw->pc;
+  gum_x86_writer_put_label (cw, table_lbl);
+  gum_x86_writer_flush (cw);
+
+  g_assert_cmpuint (log.length, ==, 4);
+  assert_reference_equals (&log, 0, GUM_X86_REFERENCE_ADDRESS, 4,
+      base + 1, base + 5, 0x12345678);
+  assert_reference_equals (&log, 1, GUM_X86_REFERENCE_PC_RELATIVE, 4,
+      base + 6, base + 10, base + 0x1000);
+  assert_reference_equals (&log, 2, GUM_X86_REFERENCE_ADDRESS, 4,
+      mov_end - 4, mov_end, 0x11223344);
+  assert_reference_equals (&log, 3, GUM_X86_REFERENCE_ADDRESS, 4,
+      call_end - 4, call_end, call_end);
+
+  cw->reference_log = NULL;
+  gum_metal_array_free (&log);
+}
+
+TESTCASE (reference_log_should_leave_out_labels)
+{
+  GumX86Writer * cw = &fixture->cw;
+  const gchar * next_lbl = "next";
+  const gchar * table_lbl = "table";
+  GumMetalArray log;
+
+  gum_metal_array_init (&log, sizeof (GumX86Reference));
+  cw->reference_log = &log;
+
+  gum_x86_writer_put_jmp_short_label (cw, next_lbl);
+  gum_x86_writer_put_jmp_near_label (cw, next_lbl);
+  gum_x86_writer_put_jcc_short_label (cw, X86_INS_JE, next_lbl, GUM_NO_HINT);
+  gum_x86_writer_put_jcc_near_label (cw, X86_INS_JE, next_lbl, GUM_NO_HINT);
+  gum_x86_writer_put_call_near_label (cw, next_lbl);
+  gum_x86_writer_put_call_indirect_label (cw, table_lbl);
+  gum_x86_writer_put_label (cw, next_lbl);
+  gum_x86_writer_put_label (cw, table_lbl);
+  g_assert_true (gum_x86_writer_flush (cw));
+
+  g_assert_cmpuint (log.length, ==, 0);
+
+  cw->reference_log = NULL;
+  gum_metal_array_free (&log);
+}
+
+TESTCASE (absolute_addressing_for_amd64)
+{
+  GumX86Writer * cw = &fixture->cw;
+  const GumAddress base = GUM_ADDRESS (fixture->output);
+  const GumAddress target = base + 0x40;
+  guint8 expected_code[] = {
+    0xff, 0x15, 0x02, 0x00, 0x00, 0x00, /* call qword [rip + 2] */
+    0xeb, 0x08,                         /* jmp +8               */
+    0x00, 0x00, 0x00, 0x00,             /* <target>             */
+    0x00, 0x00, 0x00, 0x00,
+    0xff, 0x25, 0x02, 0x00, 0x00, 0x00, /* jmp qword [rip + 2]  */
+    0x0f, 0x0b,                         /* ud2                  */
+    0x00, 0x00, 0x00, 0x00,             /* <target>             */
+    0x00, 0x00, 0x00, 0x00,
+  };
+  GumMetalArray log;
+
+  *((guint64 *) (gpointer) (expected_code + 8)) = GUINT64_TO_LE (target);
+  *((guint64 *) (gpointer) (expected_code + 24)) = GUINT64_TO_LE (target);
+
+  gum_metal_array_init (&log, sizeof (GumX86Reference));
+  cw->reference_log = &log;
+  cw->addressing = GUM_X86_ADDRESSING_ABSOLUTE;
+
+  g_assert_true (gum_x86_writer_put_call_address (cw, target));
+  g_assert_true (gum_x86_writer_put_jmp_address (cw, target));
+  assert_output_equals (expected_code);
+
+  g_assert_cmpuint (log.length, ==, 2);
+  assert_reference_equals (&log, 0, GUM_X86_REFERENCE_ADDRESS, 8,
+      base + 8, base + 16, target);
+  assert_reference_equals (&log, 1, GUM_X86_REFERENCE_ADDRESS, 8,
+      base + 24, base + 32, target);
+
+  cw->reference_log = NULL;
+  gum_metal_array_free (&log);
+}
+
+TESTCASE (absolute_addressing_for_ia32)
+{
+  GumX86Writer * cw = &fixture->cw;
+  const GumAddress target = GUM_ADDRESS (fixture->output) + 0x10;
+  const guint8 expected_code[] = {
+    0xe8, 0x0b, 0x00, 0x00, 0x00, /* call <target> */
+    0xe9, 0x06, 0x00, 0x00, 0x00, /* jmp <target>  */
+  };
+
+  gum_x86_writer_set_target_cpu (cw, GUM_CPU_IA32);
+  cw->addressing = GUM_X86_ADDRESSING_ABSOLUTE;
+
+  g_assert_true (gum_x86_writer_put_call_address (cw, target));
+  g_assert_true (gum_x86_writer_put_jmp_address (cw, target));
+  assert_output_equals (expected_code);
+}
+
+TESTCASE (slotted_addressing_for_amd64)
+{
+  GumX86Writer * cw = &fixture->cw;
+  const GumAddress base = GUM_ADDRESS (fixture->output);
+  const GumAddress function = G_GUINT64_CONSTANT (0x7f0011223344);
+  const GumAddress variable = G_GUINT64_CONSTANT (0x7f0055667788);
+  TestSlotPool pool;
+  guint8 expected_code[] = {
+    0xff, 0x15, 0x00, 0x00, 0x00, 0x00, /* call qword [rip + <slot 0>] */
+    0xff, 0x25, 0x00, 0x00, 0x00, 0x00, /* jmp qword [rip + <slot 1>]  */
+    0x0f, 0x0b,                         /* ud2                         */
+    0x48, 0x8b, 0x0d, 0x00, 0x00, 0x00, /* mov rcx, [rip + <slot 2>]   */
+    0x00,
+    0x48, 0x8b, 0x15, 0x00, 0x00, 0x00, /* mov rdx, [rip + <slot 3>]   */
+    0x00,
+  };
+  GumMetalArray log;
+
+  test_slot_pool_init (&pool, fixture);
+  put_s32 (expected_code + 2, pool.base - (base + 6));
+  put_s32 (expected_code + 8, pool.base + 8 - (base + 12));
+  put_s32 (expected_code + 17, pool.base + 16 - (base + 21));
+  put_s32 (expected_code + 24, pool.base + 24 - (base + 28));
+
+  gum_metal_array_init (&log, sizeof (GumX86Reference));
+  cw->reference_log = &log;
+  cw->addressing = GUM_X86_ADDRESSING_SLOTTED;
+  cw->slot_func = test_slot_pool_take;
+  cw->slot_data = &pool;
+
+  g_assert_true (gum_x86_writer_put_call_address (cw, function));
+  g_assert_true (gum_x86_writer_put_jmp_address (cw, function));
+  gum_x86_writer_put_mov_reg_address (cw, GUM_X86_RCX, variable);
+  gum_x86_writer_put_mov_reg_address (cw, GUM_X86_RDX, variable + 8);
+  assert_output_equals (expected_code);
+
+  g_assert_cmpuint (pool.n_values, ==, 4);
+  g_assert_cmphex (pool.values[0], ==, function);
+  g_assert_cmphex (pool.values[1], ==, function);
+  g_assert_cmphex (pool.values[2], ==, variable);
+  g_assert_cmphex (pool.values[3], ==, variable + 8);
+
+  g_assert_cmpuint (log.length, ==, 4);
+  assert_reference_equals (&log, 0, GUM_X86_REFERENCE_PC_RELATIVE, 4,
+      base + 2, base + 6, pool.base);
+  assert_reference_equals (&log, 1, GUM_X86_REFERENCE_PC_RELATIVE, 4,
+      base + 8, base + 12, pool.base + 8);
+  assert_reference_equals (&log, 2, GUM_X86_REFERENCE_PC_RELATIVE, 4,
+      base + 17, base + 21, pool.base + 16);
+  assert_reference_equals (&log, 3, GUM_X86_REFERENCE_PC_RELATIVE, 4,
+      base + 24, base + 28, pool.base + 24);
+
+  cw->reference_log = NULL;
+  gum_metal_array_free (&log);
+}
+
+TESTCASE (slotted_addressing_should_keep_local_targets_relative)
+{
+  GumX86Writer * cw = &fixture->cw;
+  const GumAddress base = GUM_ADDRESS (fixture->output);
+  const GumAddress local = base + 0x800;
+  const GumAddress function = G_GUINT64_CONSTANT (0x7f0011223344);
+  TestSlotPool pool;
+  guint8 expected_code[] = {
+    0x48, 0x8d, 0x3d, 0x00, 0x00, 0x00, /* lea rdi, [rip + <local>]    */
+    0x00,
+    0xff, 0x15, 0x00, 0x00, 0x00, 0x00, /* call qword [rip + <slot 0>] */
+    0xe8, 0x00, 0x00, 0x00, 0x00,       /* call <local>                */
+    0xe9, 0x00, 0x00, 0x00, 0x00,       /* jmp <local>                 */
+  };
+
+  test_slot_pool_init (&pool, fixture);
+  put_s32 (expected_code + 3, local - (base + 7));
+  put_s32 (expected_code + 9, pool.base - (base + 13));
+  put_s32 (expected_code + 14, local - (base + 18));
+  put_s32 (expected_code + 19, local - (base + 23));
+
+  gum_x86_writer_set_target_abi (cw, GUM_ABI_UNIX);
+  cw->addressing = GUM_X86_ADDRESSING_SLOTTED;
+  cw->slot_func = test_slot_pool_take;
+  cw->slot_data = &pool;
+
+  g_assert_true (gum_x86_writer_put_call_address_with_arguments (cw,
+      GUM_CALL_CAPI, function, 1,
+      GUM_ARG_ADDRESS, local));
+  g_assert_true (gum_x86_writer_put_call_address (cw, local));
+  g_assert_true (gum_x86_writer_put_jmp_address (cw, local));
+  assert_output_equals (expected_code);
+
+  g_assert_cmpuint (pool.n_values, ==, 1);
+  g_assert_cmphex (pool.values[0], ==, function);
+}
+
+TESTCASE (reset_should_restore_relative_addressing)
+{
+  TestSlotPool pool;
+
+  test_slot_pool_init (&pool, fixture);
+  fixture->cw.addressing = GUM_X86_ADDRESSING_SLOTTED;
+  fixture->cw.slot_func = test_slot_pool_take;
+  fixture->cw.slot_data = &pool;
+
+  gum_x86_writer_reset (&fixture->cw, fixture->output);
+
+  g_assert_cmpuint (fixture->cw.addressing, ==, GUM_X86_ADDRESSING_RELATIVE);
+  g_assert_null (fixture->cw.slot_func);
+  g_assert_null (fixture->cw.slot_data);
+}
+
+TESTCASE (slotted_addressing_for_ia32)
+{
+  GumX86Writer * cw = &fixture->cw;
+  const GumAddress target = GUM_ADDRESS (fixture->output) + 0x10;
+  const guint8 expected_code[] = {
+    0xb9, 0x44, 0x33, 0x22, 0x11, /* mov ecx, 0x11223344 */
+    0xe8, 0x06, 0x00, 0x00, 0x00, /* call <target>       */
+  };
+  TestSlotPool pool;
+
+  test_slot_pool_init (&pool, fixture);
+
+  gum_x86_writer_set_target_cpu (cw, GUM_CPU_IA32);
+  cw->addressing = GUM_X86_ADDRESSING_SLOTTED;
+  cw->slot_func = test_slot_pool_take;
+  cw->slot_data = &pool;
+
+  gum_x86_writer_put_mov_reg_address (cw, GUM_X86_ECX, 0x11223344);
+  g_assert_true (gum_x86_writer_put_call_address (cw, target));
+  assert_output_equals (expected_code);
+
+  g_assert_cmpuint (pool.n_values, ==, 0);
+}
+
+static void
+test_slot_pool_init (TestSlotPool * pool,
+                     TestCodeWriterFixture * fixture)
+{
+  pool->base = GUM_ADDRESS (fixture->output) + 0x1000;
+  pool->local_start = GUM_ADDRESS (fixture->output);
+  pool->local_end = pool->local_start + 0x1000;
+  pool->n_values = 0;
+}
+
+static GumAddress
+test_slot_pool_take (GumX86Writer * writer,
+                     GumAddress value,
+                     gpointer user_data)
+{
+  TestSlotPool * pool = user_data;
+  guint index;
+
+  if (value >= pool->local_start && value < pool->local_end)
+    return 0;
+
+  index = pool->n_values++;
+  pool->values[index] = value;
+
+  return pool->base + (index * sizeof (GumAddress));
+}
+
+static void
+assert_reference_equals (GumMetalArray * log,
+                         guint index,
+                         GumX86ReferenceKind kind,
+                         guint size,
+                         GumAddress field,
+                         GumAddress pc,
+                         GumAddress target)
+{
+  const GumX86Reference * reference = gum_metal_array_element_at (log, index);
+
+  g_assert_cmpuint (reference->kind, ==, kind);
+  g_assert_cmpuint (reference->size, ==, size);
+  g_assert_cmphex (reference->field, ==, field);
+  g_assert_cmphex (reference->pc, ==, pc);
+  g_assert_cmphex (reference->target, ==, target);
+}
+
+static void
+put_s32 (guint8 * code,
+         gint64 value)
+{
+  gint32 raw = GINT32_TO_LE ((gint32) value);
+
+  memcpy (code, &raw, sizeof (raw));
 }
 
 #ifdef HAVE_I386

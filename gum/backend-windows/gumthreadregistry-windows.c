@@ -1,5 +1,5 @@
 /*
- * Copyright (C) 2025 Ole André Vadla Ravnås <oleavr@nowsecure.com>
+ * Copyright (C) 2025-2026 Ole André Vadla Ravnås <oleavr@nowsecure.com>
  *
  * Licence: wxWindows Library Licence, Version 3.1
  */
@@ -18,6 +18,8 @@
 # define GUM_THREAD_PARAM_DETECT_MAGIC G_GUINT64_CONSTANT (0x1122334455667788)
 #endif
 
+typedef DWORD (WINAPI * GumGetThreadIdFunc) (HANDLE thread);
+
 static gboolean gum_add_existing_thread (const GumThreadDetails * thread,
     gpointer user_data);
 static void gum_thread_registry_on_thread_start (GumInvocationContext * ic,
@@ -33,12 +35,14 @@ static GumInterceptor * gum_thread_interceptor;
 static GumInvocationListener * gum_start_handler;
 static GumInvocationListener * gum_terminate_handler;
 static GumInvocationListener * gum_rename_handler = NULL;
+static GumGetThreadIdFunc gum_get_thread_id;
 
 void
 _gum_thread_registry_activate (GumThreadRegistry * self)
 {
   GumModule * ntdll, * kernel32;
   gpointer set_description_impl;
+  GumAttachOptions options = { .ignorability = GUM_INVOCATION_UNIGNORABLE };
 
   gum_thread_interceptor = gum_interceptor_obtain ();
 
@@ -54,6 +58,8 @@ _gum_thread_registry_activate (GumThreadRegistry * self)
       gum_thread_registry_on_thread_terminate, self, NULL);
   if (set_description_impl != NULL)
   {
+    gum_get_thread_id = GSIZE_TO_POINTER (
+        gum_module_find_export_by_name (kernel32, "GetThreadId"));
     gum_rename_handler = gum_make_probe_listener (
         gum_thread_registry_on_set_thread_description, self, NULL);
   }
@@ -63,15 +69,15 @@ _gum_thread_registry_activate (GumThreadRegistry * self)
   gum_interceptor_attach (gum_thread_interceptor,
       GSIZE_TO_POINTER (gum_module_find_export_by_name (kernel32,
           "BaseThreadInitThunk")),
-      gum_start_handler, NULL, GUM_ATTACH_FLAGS_UNIGNORABLE);
+      gum_start_handler, &options);
   gum_interceptor_attach (gum_thread_interceptor,
       GSIZE_TO_POINTER (gum_module_find_export_by_name (ntdll,
           "RtlExitUserThread")),
-      gum_terminate_handler, NULL, GUM_ATTACH_FLAGS_UNIGNORABLE);
+      gum_terminate_handler, &options);
   if (set_description_impl != NULL)
   {
     gum_interceptor_attach (gum_thread_interceptor, set_description_impl,
-        gum_rename_handler, NULL, GUM_ATTACH_FLAGS_UNIGNORABLE);
+        gum_rename_handler, &options);
   }
 
   gum_interceptor_end_transaction (gum_thread_interceptor);
@@ -114,7 +120,7 @@ gum_add_existing_thread (const GumThreadDetails * thread,
 {
   GumThreadRegistry * registry = user_data;
 
-  _gum_thread_registry_register (registry, thread);
+  gum_thread_registry_register (registry, thread);
 
   return TRUE;
 }
@@ -136,7 +142,7 @@ gum_thread_registry_on_thread_start (GumInvocationContext * ic,
       GUM_THREAD_FLAGS_ENTRYPOINT_ROUTINE |
       GUM_THREAD_FLAGS_ENTRYPOINT_PARAMETER;
 
-  _gum_thread_registry_register (registry, &thread);
+  gum_thread_registry_register (registry, &thread);
 }
 
 static void
@@ -145,7 +151,7 @@ gum_thread_registry_on_thread_terminate (GumInvocationContext * ic,
 {
   GumThreadRegistry * registry = user_data;
 
-  _gum_thread_registry_unregister (registry,
+  gum_thread_registry_unregister (registry,
       gum_process_get_current_thread_id ());
 }
 
@@ -163,7 +169,7 @@ gum_thread_registry_on_set_thread_description (GumInvocationContext * ic,
   name_utf16 = gum_invocation_context_get_nth_argument (ic, 1);
   name = g_utf16_to_utf8 (name_utf16, -1, NULL, NULL, NULL);
 
-  _gum_thread_registry_rename (registry, GetThreadId (thread), name);
+  gum_thread_registry_rename (registry, gum_get_thread_id (thread), name);
 
   g_free (name);
 }

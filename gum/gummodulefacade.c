@@ -1,5 +1,7 @@
 /*
  * Copyright (C) 2024 Ole André Vadla Ravnås <oleavr@nowsecure.com>
+ * Copyright (C) 2026 Håvard Sørbø <havard@hsorbo.no>
+ * Copyright (C) 2026 lianping <503407184@qq.com>
  *
  * Licence: wxWindows Library Licence, Version 3.1
  */
@@ -18,6 +20,7 @@ static void gum_module_facade_iface_init (gpointer g_iface,
     gpointer iface_data);
 static void gum_module_facade_dispose (GObject * object);
 static const gchar * gum_module_facade_get_name (GumModule * module);
+static const gchar * gum_module_facade_get_version (GumModule * module);
 static const gchar * gum_module_facade_get_path (GumModule * module);
 static const GumMemoryRange * gum_module_facade_get_range (GumModule * module);
 static void gum_module_facade_ensure_initialized (GumModule * module);
@@ -25,6 +28,9 @@ static void gum_module_facade_enumerate_imports (GumModule * module,
     GumFoundImportFunc func, gpointer user_data);
 static void gum_module_facade_enumerate_exports (GumModule * module,
     GumFoundExportFunc func, gpointer user_data);
+static void gum_module_facade_enumerate_exports_with_prefix (
+    GumModule * module, const gchar * prefix, GumFoundExportFunc func,
+    gpointer user_data);
 static void gum_module_facade_enumerate_symbols (GumModule * module,
     GumFoundSymbolFunc func, gpointer user_data);
 static void gum_module_facade_enumerate_ranges (GumModule * module,
@@ -60,11 +66,14 @@ gum_module_facade_iface_init (gpointer g_iface,
   GumModuleInterface * iface = g_iface;
 
   iface->get_name = gum_module_facade_get_name;
+  iface->get_version = gum_module_facade_get_version;
   iface->get_path = gum_module_facade_get_path;
   iface->get_range = gum_module_facade_get_range;
   iface->ensure_initialized = gum_module_facade_ensure_initialized;
   iface->enumerate_imports = gum_module_facade_enumerate_imports;
   iface->enumerate_exports = gum_module_facade_enumerate_exports;
+  iface->enumerate_exports_with_prefix =
+      gum_module_facade_enumerate_exports_with_prefix;
   iface->enumerate_symbols = gum_module_facade_enumerate_symbols;
   iface->enumerate_ranges = gum_module_facade_enumerate_ranges;
   iface->enumerate_sections = gum_module_facade_enumerate_sections;
@@ -115,6 +124,12 @@ gum_module_facade_get_name (GumModule * module)
 }
 
 static const gchar *
+gum_module_facade_get_version (GumModule * module)
+{
+  return gum_module_get_version (GUM_MODULE_FACADE (module)->module);
+}
+
+static const gchar *
 gum_module_facade_get_path (GumModule * module)
 {
   return gum_module_get_path (GUM_MODULE_FACADE (module)->module);
@@ -148,6 +163,16 @@ gum_module_facade_enumerate_exports (GumModule * module,
 {
   gum_module_enumerate_exports (GUM_MODULE_FACADE (module)->module, func,
       user_data);
+}
+
+static void
+gum_module_facade_enumerate_exports_with_prefix (GumModule * module,
+                                                 const gchar * prefix,
+                                                 GumFoundExportFunc func,
+                                                 gpointer user_data)
+{
+  gum_module_enumerate_exports_with_prefix (GUM_MODULE_FACADE (module)->module,
+      prefix, func, user_data);
 }
 
 static void

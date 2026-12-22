@@ -26,9 +26,11 @@ struct _GumITBlock
   guint8 offset;
   guint8 size;
   guint8 else_region_size;
+  gboolean tests_each_child;
 
   gpointer then_label;
   gpointer end_label;
+  gpointer skip_label;
 };
 
 struct _GumThumbRelocator
@@ -51,6 +53,10 @@ struct _GumThumbRelocator
 
   GumITBlock it_block;
   GumITBranchType it_branch_type;
+
+  arm_reg scratch_regs[16];
+  guint n_scratch_regs;
+  guint16 clobbered_regs;
 };
 
 enum _GumITBranchType
@@ -74,6 +80,10 @@ GUM_API void gum_thumb_relocator_reset (GumThumbRelocator * relocator,
     gconstpointer input_code, GumThumbWriter * output);
 void gum_thumb_relocator_set_it_branch_type (GumThumbRelocator * self,
     GumITBranchType type);
+GUM_API void gum_thumb_relocator_set_scratch_regs (GumThumbRelocator * self,
+    const arm_reg * regs, guint n_regs);
+GUM_API guint16 gum_thumb_relocator_get_clobbered_regs (
+    GumThumbRelocator * self);
 
 GUM_API guint gum_thumb_relocator_read_one (GumThumbRelocator * self,
     const cs_insn ** instruction);
