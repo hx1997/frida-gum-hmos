@@ -1285,6 +1285,10 @@ _gum_process_enumerate_threads (GumFoundThreadFunc func,
   GDir * dir;
   const gchar * name;
   gboolean carry_on = TRUE;
+#ifdef __OHOS__
+  GumThreadFlags required = flags & (GUM_THREAD_FLAGS_NAME |
+      GUM_THREAD_FLAGS_STATE | GUM_THREAD_FLAGS_CPU_CONTEXT);
+#endif
 
   dir = g_dir_open ("/proc/self/task", 0, NULL);
   g_assert (dir != NULL);
@@ -1314,7 +1318,12 @@ _gum_process_enumerate_threads (GumFoundThreadFunc func,
             &details.cpu_context, GUM_MODIFY_THREAD_FLAGS_ABORT_SAFELY))
       details.flags |= GUM_THREAD_FLAGS_CPU_CONTEXT;
 
-    carry_on = func (&details, user_data);
+#ifdef __OHOS__
+    /* A task may exit between readdir() and the individual probes. Do not
+     * expose a partial snapshot when the caller requested these fields. */
+    if ((details.flags & required) == required)
+#endif
+      carry_on = func (&details, user_data);
 
     g_free (thread_name);
   }

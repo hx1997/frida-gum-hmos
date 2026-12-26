@@ -7,6 +7,9 @@
 #include "gumstalkerbackend-priv.h"
 
 #include "gummemory.h"
+#ifdef __OHOS__
+# include "gum-init.h"
+#endif
 #ifdef GUM_HAVE_SEGMENT_BASE_CELLS
 # include "gumprocess.h"
 #endif
@@ -207,6 +210,10 @@ static gssize gum_thread_cells_offset;
 static gboolean gum_last_tls_key_claimed = FALSE;
 #endif
 
+#ifdef __OHOS__
+static void gum_exec_ctx_slot_release (void);
+#endif
+
 void
 _gum_exec_ctx_slot_claim (GumExecCtxSlot * self,
                           guint n_cells)
@@ -215,6 +222,11 @@ _gum_exec_ctx_slot_claim (GumExecCtxSlot * self,
 
   self->n_cells = n_cells;
   self->has_layout = TRUE;
+
+#ifdef __OHOS__
+  g_assert (self == &_gum_stalker_exec_ctx_slot);
+  _gum_register_destructor (gum_exec_ctx_slot_release);
+#endif
 
 #ifdef GUM_HAVE_SEGMENT_BASE_CELLS
   gum_segment_block_key = gum_tls_key_new ();
@@ -258,6 +270,23 @@ _gum_exec_ctx_slot_claim (GumExecCtxSlot * self,
   }
 #endif
 }
+
+#ifdef __OHOS__
+static void
+gum_exec_ctx_slot_release (void)
+{
+  GumExecCtxSlot * self = &_gum_stalker_exec_ctx_slot;
+  guint i;
+
+  /* The Stalker instances are gone by final teardown. Each claimed cell
+   * owns a pthread key, including cells without a usable inline layout. */
+  for (i = 0; i != self->n_cells; i++)
+    gum_tls_key_free (self->cells[i].key);
+
+  self->n_cells = 0;
+  self->has_layout = FALSE;
+}
+#endif
 
 #ifdef GUM_HAVE_SEGMENT_BASE_CELLS
 
