@@ -18,11 +18,13 @@ gum_module_load (const gchar * module_name,
   GumGenericDlopenImpl dlopen_impl = dlopen;
   gpointer handle;
 
-#ifdef HAVE_ANDROID
+#if defined (HAVE_ANDROID) || defined (__OHOS__)
   module = gum_process_find_module_by_name (module_name);
   if (module != NULL)
     return module;
+#endif
 
+#ifdef HAVE_ANDROID
   if (gum_android_get_linker_flavor () == GUM_ANDROID_LINKER_NATIVE)
     gum_android_find_unrestricted_dlopen (&dlopen_impl);
 #endif

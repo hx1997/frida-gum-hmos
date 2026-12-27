@@ -660,6 +660,13 @@ gum_process_find_thread_by_id (GumThreadId thread_id,
                                GumThreadFlags flags)
 {
   GumThreadDetails * details = NULL;
+#ifdef __OHOS__
+  if (!gum_process_has_thread (thread_id))
+    return NULL;
+
+  details = g_slice_new0 (GumThreadDetails);
+  details->id = thread_id;
+#else
   const GumLinuxPThreadSpec * spec;
   GumLinuxPThreadIter iter;
   pthread_t thread;
@@ -683,6 +690,8 @@ gum_process_find_thread_by_id (GumThreadId thread_id,
 
   if (details == NULL)
     return NULL;
+
+#endif
 
   if (!gum_fill_thread_details (details, flags))
     goto fill_failed;
@@ -4402,8 +4411,10 @@ gum_linux_unlock_pthread_list (const GumLinuxPThreadSpec * spec)
 static gboolean
 gum_detect_pthread_internals (GumLinuxPThreadSpec * spec)
 {
+#ifndef __OHOS__
   int main_tid;
   GumLinuxPThread * cur;
+#endif
   GumModule * libc;
   gpointer create_prologue;
 #ifdef HAVE_ARM
@@ -4415,6 +4426,7 @@ gum_detect_pthread_internals (GumLinuxPThreadSpec * spec)
   size_t size;
   uint64_t addr;
 
+#ifndef __OHOS__
   main_tid = getpid ();
   for (cur = (GumLinuxPThread *) pthread_self ();
       cur->tid != main_tid;
@@ -4422,6 +4434,7 @@ gum_detect_pthread_internals (GumLinuxPThreadSpec * spec)
   {
   }
   spec->main_thread = cur;
+#endif
 
   libc = gum_process_get_libc_module ();
 
@@ -4497,6 +4510,10 @@ gum_detect_pthread_internals (GumLinuxPThreadSpec * spec)
                 potential_start_funcs->len - 1);
             spec->start_c11_impl = g_ptr_array_index (potential_start_funcs,
                 potential_start_funcs->len - 2);
+#ifdef __OHOS__
+            g_ptr_array_unref (potential_start_funcs);
+            goto beach;
+#endif
           }
 
           break;
@@ -4650,7 +4667,7 @@ gum_detect_pthread_internals (GumLinuxPThreadSpec * spec)
 
           break;
         }
-        /*
+#ifdef __OHOS__
         case ARM64_INS_ADRP:
         {
           const cs_arm64_op * dst = &arm64->operands[0];
@@ -4686,7 +4703,7 @@ gum_detect_pthread_internals (GumLinuxPThreadSpec * spec)
 
           break;
         }
-        */
+#endif
         case ARM64_INS_ADR:
         {
           const cs_arm64_op * dst = &arm64->operands[0];
@@ -4704,6 +4721,22 @@ gum_detect_pthread_internals (GumLinuxPThreadSpec * spec)
               g_hash_table_lookup (regvals, GUINT_TO_POINTER (n->reg));
           spec->start_c11_impl =
               g_hash_table_lookup (regvals, GUINT_TO_POINTER (m->reg));
+#ifdef __OHOS__
+          {
+            GumPageProtection a, b;
+
+            /* Earlier CSELs may select data pointers, not the start wrappers. */
+            if (gum_memory_query_protection (spec->start_impl, &a) &&
+                gum_memory_query_protection (spec->start_c11_impl, &b) &&
+                (a & GUM_PAGE_EXECUTE) != 0 && (b & GUM_PAGE_EXECUTE) != 0)
+            {
+              g_hash_table_unref (regvals);
+              goto beach;
+            }
+            spec->start_impl = NULL;
+            spec->start_c11_impl = NULL;
+          }
+#endif
 
           break;
         }
@@ -4736,7 +4769,11 @@ beach:
 
   cs_close (&capstone);
 
+#ifdef __OHOS__
+  if (spec->start_impl == NULL)
+#else
   if (spec->tl_unlock == NULL || spec->start_impl == NULL)
+#endif
     return FALSE;
 
   spec->terminate_impl = GSIZE_TO_POINTER (gum_module_find_export_by_name (libc,

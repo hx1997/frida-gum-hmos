@@ -4900,6 +4900,7 @@ TESTCASE (sqlite_statement_can_read_float_columns)
 TESTCASE (external_sqlite_database_can_be_queried)
 {
   TestScriptMessageItem * item;
+  gchar * path;
 
   if (!g_test_slow ())
   {
@@ -4907,8 +4908,11 @@ TESTCASE (external_sqlite_database_can_be_queried)
     return;
   }
 
+  path = g_build_filename (g_get_tmp_dir (), "gum-test.db", NULL);
+  g_unlink (path);
+
   COMPILE_AND_LOAD_SCRIPT (
-      "const db = SqliteDatabase.open('/tmp/gum-test.db');\n"
+      "const db = SqliteDatabase.open(Process.getTmpDir() + '/gum-test.db');\n"
       "db.exec(\""
           "PRAGMA foreign_keys=OFF;"
           "BEGIN TRANSACTION;"
@@ -4927,23 +4931,31 @@ TESTCASE (external_sqlite_database_can_be_queried)
       "db.close();\n");
 
   item = test_script_fixture_pop_message (fixture);
+  g_assert_true (g_str_has_prefix (item->message, "{\"type\":\"send\",\"payload\":"));
   g_print ("%s\n", item->message);
   test_script_message_item_free (item);
+  g_unlink (path);
+  g_free (path);
 }
 
 TESTCASE (external_sqlite_database_can_be_opened_with_flags)
 {
+  gchar * path;
+
   if (!g_test_slow ())
   {
     g_print ("<skipping, run in slow mode> ");
     return;
   }
 
+  path = g_build_filename (g_get_tmp_dir (), "gum-test-can-write.db", NULL);
+  g_unlink (path);
+
   COMPILE_AND_LOAD_SCRIPT (
       "let db = null;\n"
 
       "try {\n"
-          "db = SqliteDatabase.open('/tmp/gum-test-dont-create.db',"
+          "db = SqliteDatabase.open(Process.getTmpDir() + '/gum-test-dont-create.db',"
             "{ flags: ['readwrite'] });\n"
           "send('fail');\n"
           "db.close();\n"
@@ -4952,7 +4964,7 @@ TESTCASE (external_sqlite_database_can_be_opened_with_flags)
       "}\n"
 
       "try {\n"
-          "db = SqliteDatabase.open('/tmp/gum-test-dont-create2.db',"
+          "db = SqliteDatabase.open(Process.getTmpDir() + '/gum-test-dont-create2.db',"
             "{ flags: ['readonly'] });\n"
           "send('fail');\n"
           "db.close();\n"
@@ -4961,7 +4973,7 @@ TESTCASE (external_sqlite_database_can_be_opened_with_flags)
       "}\n"
 
       "try {\n"
-          "db = SqliteDatabase.open('/tmp/gum-test-dont-write.db',"
+          "db = SqliteDatabase.open(Process.getTmpDir() + '/gum-test-dont-write.db',"
             "{ flags: ['readonly', 'create'] });\n"
           "send('fail');\n"
           "db.close();\n"
@@ -4969,7 +4981,7 @@ TESTCASE (external_sqlite_database_can_be_opened_with_flags)
           "send('invalid flags');\n"
       "}\n"
 
-      "db = SqliteDatabase.open('/tmp/gum-test-can-write.db',"
+      "db = SqliteDatabase.open(Process.getTmpDir() + '/gum-test-can-write.db',"
         "{ flags: ['readwrite', 'create'] });\n"
       "try {\n"
           "db.exec(\""
@@ -4997,6 +5009,8 @@ TESTCASE (external_sqlite_database_can_be_opened_with_flags)
   EXPECT_SEND_MESSAGE_WITH ("\"invalid flags\"");
   EXPECT_SEND_MESSAGE_WITH ("\"can write\"");
   EXPECT_NO_MESSAGES ();
+  g_unlink (path);
+  g_free (path);
 }
 
 # if !defined (HAVE_WINDOWS) && !defined (HAVE_QNX)
@@ -10832,7 +10846,7 @@ TESTCASE (module_symbol_can_be_found_by_name)
 TESTCASE (module_can_be_loaded)
 {
   COMPILE_AND_LOAD_SCRIPT (
-      "const moduleName = '%s';"
+      "const moduleName = Process.getModuleByName('%s').path;"
       "const moduleExport = '%s';"
       "const m = Module.load(moduleName);"
       "send(m.findExportByName(moduleExport) !== null);"

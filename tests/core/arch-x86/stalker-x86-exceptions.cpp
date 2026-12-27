@@ -32,8 +32,10 @@ static void test_try_and_dont_catch_pp_3 (guint32 * val);
 
 static void (* volatile test_thrower) (guint32 * val) =
     test_throw_test_exception;
+#ifdef HAVE_I386
 static void (* volatile test_activating_thrower) (guint32 * val) =
     test_call_thrower_in_activation;
+#endif
 
 extern "C"
 {
@@ -213,6 +215,8 @@ test_throw_test_exception (guint32 * val)
   throw TestException ();
 }
 
+#ifdef HAVE_I386
+
 __attribute__ ((section (".stalked"))) void
 test_try_and_catch_through_nested_excluded (guint32 * val)
 {
@@ -250,3 +254,5 @@ test_reach_activation_target (guint32 * val)
 {
   test_set_bit ("test_reach_activation_target", val, 6);
 }
+
+#endif

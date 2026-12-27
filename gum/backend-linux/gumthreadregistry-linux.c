@@ -5,6 +5,9 @@
  */
 
 #include "gumthreadregistry-priv.h"
+#ifdef __OHOS__
+# include "gumprocess-priv.h"
+#endif
 
 #include "guminterceptor.h"
 #include "gumlinux-priv.h"
@@ -23,9 +26,16 @@ static void gum_thread_registry_on_pthread_terminate (GumInvocationContext * ic,
 static void gum_thread_registry_on_pthread_setname (GumInvocationContext * ic,
     gpointer user_data);
 
+#ifndef __OHOS__
 static void gum_compute_thread_details_from_pthread (pthread_t thread,
     const GumLinuxPThreadSpec * spec, GumThreadDetails * details,
     gpointer * storage);
+#endif
+
+#ifdef __OHOS__
+static gboolean gum_register_existing_thread (const GumThreadDetails * thread,
+    gpointer user_data);
+#endif
 
 static GumThreadRegistry * gum_registry;
 static const GumLinuxPThreadSpec * gum_pthread;
@@ -38,8 +48,10 @@ static GumInvocationListener * gum_rename_handler = NULL;
 void
 _gum_thread_registry_activate (GumThreadRegistry * self)
 {
+#ifndef __OHOS__
   GumLinuxPThreadIter iter;
   pthread_t thread;
+#endif
   GumAttachOptions options = { .ignorability = GUM_INVOCATION_UNIGNORABLE };
 
   gum_registry = self;
@@ -58,7 +70,9 @@ _gum_thread_registry_activate (GumThreadRegistry * self)
   gum_thread_interceptor = gum_interceptor_obtain ();
   gum_interceptor_begin_transaction (gum_thread_interceptor);
 
+#ifndef __OHOS__
   gum_linux_lock_pthread_list (gum_pthread);
+#endif
 
   gum_interceptor_attach (gum_thread_interceptor, gum_pthread->start_impl,
       gum_start_handler, &options);
@@ -77,6 +91,12 @@ _gum_thread_registry_activate (GumThreadRegistry * self)
 
   gum_interceptor_end_transaction (gum_thread_interceptor);
 
+#ifdef __OHOS__
+  /* OHOS inlines the musl list lock; seed from procfs while lifecycle probes
+   * keep subsequent starts and exits synchronised through the registry lock. */
+  _gum_process_enumerate_threads (gum_register_existing_thread, self,
+      GUM_THREAD_FLAGS_NAME);
+#else
   gum_linux_pthread_iter_init (&iter, gum_pthread);
   while (gum_linux_pthread_iter_next (&iter, &thread))
   {
@@ -91,7 +111,18 @@ _gum_thread_registry_activate (GumThreadRegistry * self)
   }
 
   gum_linux_unlock_pthread_list (gum_pthread);
+#endif
 }
+
+#ifdef __OHOS__
+static gboolean
+gum_register_existing_thread (const GumThreadDetails * thread,
+                               gpointer user_data)
+{
+  gum_thread_registry_register (user_data, thread);
+  return TRUE;
+}
+#endif
 
 void
 _gum_thread_registry_deactivate (GumThreadRegistry * self)
@@ -141,8 +172,23 @@ gum_thread_registry_on_pthread_start (GumInvocationContext * ic,
   GumThreadDetails thread;
   gpointer storage;
 
+#ifdef __OHOS__
+  gpointer * args = gum_invocation_context_get_nth_argument (ic, 0);
+
+  bzero (&thread, sizeof (thread));
+  thread.id = gum_process_get_current_thread_id ();
+  storage = gum_linux_query_thread_name (thread.id);
+  thread.name = storage;
+  if (thread.name != NULL)
+    thread.flags |= GUM_THREAD_FLAGS_NAME;
+  thread.entrypoint.routine = GUM_ADDRESS (args[0]);
+  thread.entrypoint.parameter = GUM_ADDRESS (args[1]);
+  thread.flags |= GUM_THREAD_FLAGS_ENTRYPOINT_ROUTINE |
+      GUM_THREAD_FLAGS_ENTRYPOINT_PARAMETER;
+#else
   gum_compute_thread_details_from_pthread (pthread_self (), gum_pthread,
       &thread, &storage);
+#endif
 
   gum_thread_registry_register (registry, &thread);
 
@@ -175,6 +221,7 @@ gum_thread_registry_on_pthread_setname (GumInvocationContext * ic,
       gum_linux_query_pthread_tid (pthread, gum_pthread), name);
 }
 
+#ifndef __OHOS__
 static void
 gum_compute_thread_details_from_pthread (pthread_t thread,
                                          const GumLinuxPThreadSpec * spec,
@@ -209,3 +256,5 @@ gum_compute_thread_details_from_pthread (pthread_t thread,
         GUM_THREAD_FLAGS_ENTRYPOINT_PARAMETER;
   }
 }
+
+#endif
