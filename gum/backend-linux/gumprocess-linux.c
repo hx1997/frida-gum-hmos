@@ -2802,6 +2802,17 @@ gum_linux_parse_ucontext (const ucontext_t * uc,
   for (i = 0; i + sizeof (struct _aarch64_ctx) <= sizeof (mc->__reserved); )
   {
     struct _aarch64_ctx * head = (struct _aarch64_ctx *) &mc->__reserved[i];
+#ifdef __OHOS__
+    /* The optional context may extend beyond OHOS' mapped signal frame. */
+    struct _aarch64_ctx header;
+    struct iovec local = { &header, sizeof (header) };
+    struct iovec remote = { head, sizeof (header) };
+
+    if (syscall (SYS_process_vm_readv, getpid (), &local, 1, &remote, 1, 0)
+        != sizeof (header))
+      break;
+    head = &header;
+#endif
 
     if (head->magic == 0 || head->size < sizeof (struct _aarch64_ctx) ||
         i + head->size > sizeof (mc->__reserved))
@@ -2811,10 +2822,21 @@ gum_linux_parse_ucontext (const ucontext_t * uc,
     {
       case FPSIMD_MAGIC:
       {
+#ifdef __OHOS__
+        struct fpsimd_context snapshot;
+        struct iovec local = { &snapshot, sizeof (snapshot) };
+        struct iovec remote = { &mc->__reserved[i], sizeof (snapshot) };
+
+        if (head->size < sizeof (snapshot) ||
+            syscall (SYS_process_vm_readv, getpid (), &local, 1, &remote, 1, 0)
+                != sizeof (snapshot))
+          break;
+        memcpy (&ctx->v, &snapshot.vregs, sizeof (ctx->v));
+#else
         struct fpsimd_context * fpsimd = (struct fpsimd_context *) head;
 
         memcpy (&ctx->v, &fpsimd->vregs, sizeof (ctx->v));
-
+#endif
         break;
       }
     }
@@ -2970,6 +2992,17 @@ gum_linux_unparse_ucontext (const GumCpuContext * ctx,
   for (i = 0; i + sizeof (struct _aarch64_ctx) <= sizeof (mc->__reserved); )
   {
     struct _aarch64_ctx * head = (struct _aarch64_ctx *) &mc->__reserved[i];
+#ifdef __OHOS__
+    /* The optional context may extend beyond OHOS' mapped signal frame. */
+    struct _aarch64_ctx header;
+    struct iovec local = { &header, sizeof (header) };
+    struct iovec remote = { head, sizeof (header) };
+
+    if (syscall (SYS_process_vm_readv, getpid (), &local, 1, &remote, 1, 0)
+        != sizeof (header))
+      break;
+    head = &header;
+#endif
 
     if (head->magic == 0 || head->size < sizeof (struct _aarch64_ctx) ||
         i + head->size > sizeof (mc->__reserved))
@@ -2979,10 +3012,20 @@ gum_linux_unparse_ucontext (const GumCpuContext * ctx,
     {
       case FPSIMD_MAGIC:
       {
+#ifdef __OHOS__
+        struct iovec local = { (void *) &ctx->v, sizeof (ctx->v) };
+        struct iovec remote = {
+          &((struct fpsimd_context *) &mc->__reserved[i])->vregs,
+          sizeof (ctx->v)
+        };
+
+        if (head->size >= sizeof (struct fpsimd_context))
+          syscall (SYS_process_vm_writev, getpid (), &local, 1, &remote, 1, 0);
+#else
         struct fpsimd_context * fpsimd = (struct fpsimd_context *) head;
 
         memcpy (&fpsimd->vregs, &ctx->v, sizeof (ctx->v));
-
+#endif
         break;
       }
     }
